@@ -1135,7 +1135,7 @@ impl Page {
                 )),
                 &mut token,
             );
-            // As WebKit with no delegate for them: pages get no permission
+            // Pages get no permission
             // (camera, location, notifications, the clipboard) in the app's
             // name. All but a page's further downloads, should WebView2 ask
             // to let a page start more on its own: each is the app's to save

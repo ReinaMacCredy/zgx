@@ -19,11 +19,11 @@ use objc2_foundation::{
     NSURL, NSURLRequest, NSUUID,
 };
 use objc2_web_kit::{
-    WKContentWorld, WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKScriptMessage,
-    WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask,
-    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKContentWorld, WKDownload, WKDownloadDelegate, WKFrameInfo, WKMediaCaptureType, WKNavigation,
+    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKPermissionDecision,
+    WKScriptMessage, WKScriptMessageHandler, WKSecurityOrigin, WKUIDelegate, WKURLSchemeHandler,
+    WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
     WKWebViewConfiguration, WKWebsiteDataStore, WKWindowFeatures,
 };
 use std::{
@@ -577,6 +577,12 @@ define_class!(
                 Some(web) => web.choose_files(multiple, folder, answer),
                 None => answer(None),
             }
+        }
+        /// The camera or microphone: refused, as WebView2 refuses it (WebKit's
+        /// own answer with no delegate is a prompt in the app's name).
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn media_capture(&self, _view: &WKWebView, _origin: &WKSecurityOrigin, _frame: &WKFrameInfo, _kind: WKMediaCaptureType, decision: &block2::DynBlock<dyn Fn(WKPermissionDecision)>) {
+            decision.call((WKPermissionDecision::Deny,));
         }
     }
     unsafe impl WKDownloadDelegate for Observer {
@@ -1673,6 +1679,16 @@ mod tests {
                 on
             })
             .collect()
+    }
+
+    /// A probe's ask was refused before it reached the delegate (its process
+    /// holds no microphone), so this checks the delegate is there.
+    #[test]
+    fn a_page_asking_for_the_camera_or_microphone_is_answered_by_the_app() {
+        use objc2::{ClassType, sel};
+        assert!(super::Observer::class().responds_to(sel!(
+            webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:
+        )));
     }
 
     #[test]

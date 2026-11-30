@@ -694,8 +694,8 @@ Unlike macOS:
   `https://zgx-file.invalid/` along with the files of its folder (WebView2
   asks the app for no `file:` request), so its origin is that host.
 
-As with WebKit without delegates for them, pages get no permission (camera,
-microphone, location, notifications, clipboard reads). A download is the app's
+Pages get no permission (camera, microphone, location, notifications,
+clipboard reads); on macOS zgx refuses the camera and microphone too. A download is the app's
 (`WebView::set_download_handler`): saved where it says, with WebView2's
 download bar hidden, or cancelled, as with no handler.
 
