@@ -2947,6 +2947,34 @@ fn web_view_of(spec: &crate::node::WebSpec, vm: &Rc<Vm>, low: &Rc<Lowering>) -> 
         }
         None => view,
     };
+    // The page's script dialogs, the script's to answer; the window's own
+    // without it (`WebView::set_dialog_handler`).
+    let view = match spec.on_dialog.clone() {
+        Some(on_dialog) => {
+            let (web, vm) = (web.clone(), Rc::downgrade(vm));
+            view.on_mount(move |_| {
+                let vm = vm.clone();
+                web.set_dialog_handler(move |request, responder| {
+                    let Some(vm) = vm.upgrade() else { return };
+                    let dialog = crate::node::DialogUd::new(request, responder);
+                    vm.runtime.clone().batch(|| {
+                        let d = match vm.lua.create_userdata(dialog) {
+                            Ok(d) => d,
+                            Err(e) => return vm.report(e),
+                        };
+                        if let Err(e) = vm.call::<()>(&on_dialog, d.clone()) {
+                            // The page waits on the answer: a handler that failed gives it now.
+                            if let Ok(d) = d.borrow::<crate::node::DialogUd>() {
+                                d.cancel();
+                            }
+                            vm.report(e);
+                        }
+                    });
+                });
+            })
+        }
+        None => view,
+    };
     let handlers = [
         spec.on_navigate.clone(),
         spec.on_load.clone(),

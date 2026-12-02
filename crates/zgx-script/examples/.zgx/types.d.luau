@@ -1564,6 +1564,21 @@ declare extern type Download with
 	function save_temp(self, opts: DownloadOptions?): Promise<File?>
 	function cancel(self): ()
 end
+-- `on_dialog`'s dialog: the page's `alert`, `confirm` or `prompt`. Answer it
+-- once, now or later; the page's script waits until then. One collected
+-- unanswered is cancelled.
+declare extern type PageDialog with
+	kind: "alert" | "confirm" | "prompt"
+	message: string
+	-- A prompt's default text; "" for the others.
+	default_text: string
+	-- The asking frame's origin, as `on_message`'s.
+	origin: string
+	-- OK: a prompt answers `text` ("" when nil); the others ignore it.
+	function ok(self, text: string?): ()
+	-- Cancel: a confirm is false, a prompt null.
+	function cancel(self): ()
+end
 declare extern type Web with
 	url: string
 	title: string
@@ -21769,6 +21784,9 @@ export type WebViewProps = {
 	-- A download the page started: save it (`d:save_to`, `d:ask`) or
 	-- not. Without this, none is saved.
 	on_download: ((d: Download) -> ...unknown)?,
+	-- The page's `alert`, `confirm` and `prompt`: answer them in place of
+	-- the window's own dialog, which shows without this.
+	on_dialog: ((d: PageDialog) -> ...unknown)?,
 }
 export type TerminalProps = {
 	-- Size and position.

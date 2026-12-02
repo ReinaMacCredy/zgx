@@ -34,9 +34,9 @@ use std::{
     rc::Rc,
 };
 use zgx::web_view::{
-    NavigationKind, NavigationRequest, SchemeHandler, SchemeRequest, SchemeResponder,
-    SchemeResponse, ScriptResult, WeakWebView, WebProfile, WebView, WebViewBackend, WebViewCommand,
-    WebViewEvent,
+    DialogKind, DialogRequest, DialogResponder, NavigationKind, NavigationRequest, SchemeHandler,
+    SchemeRequest, SchemeResponder, SchemeResponse, ScriptResult, WeakWebView, WebProfile, WebView,
+    WebViewBackend, WebViewCommand, WebViewEvent,
 };
 
 // SAFETY: declares nothing; it only links WebKit, whose classes objc2-web-kit names.
@@ -148,6 +148,53 @@ fn page_dialog(
         }));
     });
     alert.beginSheetModalForWindow_completionHandler(&window, Some(&done));
+}
+/// A page's script dialog, the app's to answer (`WebView::dialog`), else
+/// the window's alert sheet (`page_dialog`).
+fn ask_dialog(
+    web: &WeakWebView,
+    view: &WKWebView,
+    frame: &WKFrameInfo,
+    message: &NSString,
+    dialog: Dialog,
+    answer: impl FnOnce(Option<String>) + 'static,
+) {
+    let (kind, default) = match &dialog {
+        Dialog::Alert => (DialogKind::Alert, String::new()),
+        Dialog::Confirm => (DialogKind::Confirm, String::new()),
+        Dialog::Prompt(text) => (DialogKind::Prompt, text.clone()),
+    };
+    let request = DialogRequest::new(kind, message.to_string(), default, origin_of(frame));
+    let responder = DialogResponder::new(answer);
+    let responder = match web.upgrade() {
+        Some(web) => web.dialog(request, responder),
+        None => Some(responder),
+    };
+    if let Some(responder) = responder {
+        page_dialog(view, frame, message, dialog, move |answer| match answer {
+            Some(text) => responder.ok(text),
+            None => responder.cancel(),
+        });
+    }
+}
+/// The origin of a frame that posted a message or opened a dialog:
+/// `https://example.com`, `myapp://settings` (a port only when it is not
+/// the scheme's own).
+fn origin_of(frame: &WKFrameInfo) -> String {
+    // SAFETY: getters of a frame WebKit passed, on the main thread.
+    let (scheme, host, port) = unsafe {
+        let origin = frame.securityOrigin();
+        (
+            origin.protocol().to_string(),
+            origin.host().to_string(),
+            origin.port(),
+        )
+    };
+    if port == 0 {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
 }
 /// `fullscreenState`, observed where WKWebView has it (macOS 13).
 fn full_screen_key(view: &WKWebView) -> Option<&'static &'static str> {
@@ -532,17 +579,17 @@ define_class!(
             }
             None
         }
-        /// `alert(message)`: an alert sheet with OK.
+        /// `alert(message)`: the app's handler, else an alert sheet with OK.
         #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn alert(&self, view: &WKWebView, message: &NSString, frame: &WKFrameInfo, completion: &block2::DynBlock<dyn Fn()>) {
             let completion = completion.copy();
-            page_dialog(view, frame, message, Dialog::Alert, move |_| completion.call(()));
+            ask_dialog(&self.ivars().web, view, frame, message, Dialog::Alert, move |_| completion.call(()));
         }
-        /// `confirm(message)`: OK (true) or Cancel (false).
+        /// `confirm(message)`: OK (true) or Cancel (false), the app's or the sheet's.
         #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn confirm(&self, view: &WKWebView, message: &NSString, frame: &WKFrameInfo, completion: &block2::DynBlock<dyn Fn(objc2::runtime::Bool)>) {
             let completion = completion.copy();
-            page_dialog(view, frame, message, Dialog::Confirm, move |answer| {
+            ask_dialog(&self.ivars().web, view, frame, message, Dialog::Confirm, move |answer| {
                 completion.call((objc2::runtime::Bool::new(answer.is_some()),))
             });
         }
@@ -551,7 +598,7 @@ define_class!(
         fn prompt(&self, view: &WKWebView, message: &NSString, default: Option<&NSString>, frame: &WKFrameInfo, completion: &block2::DynBlock<dyn Fn(*mut NSString)>) {
             let completion = completion.copy();
             let default = default.map(|text| text.to_string()).unwrap_or_default();
-            page_dialog(view, frame, message, Dialog::Prompt(default), move |answer| {
+            ask_dialog(&self.ivars().web, view, frame, message, Dialog::Prompt(default), move |answer| {
                 let text = answer.map(|text| NSString::from_str(&text));
                 completion.call((text.as_ref().map_or(std::ptr::null_mut(), |text| Retained::as_ptr(text).cast_mut()),))
             });
@@ -667,18 +714,8 @@ define_class!(
             };
             // Who sent it: any page, any frame, can.
             // SAFETY: as above: getters on the message, each result retained.
-            let (origin, main_frame) = unsafe {
-                let frame = message.frameInfo();
-                let origin = frame.securityOrigin();
-                let (scheme, host, port) =
-                    (origin.protocol().to_string(), origin.host().to_string(), origin.port());
-                let origin = if port == 0 {
-                    format!("{scheme}://{host}")
-                } else {
-                    format!("{scheme}://{host}:{port}")
-                };
-                (origin, frame.isMainFrame())
-            };
+            let frame = unsafe { message.frameInfo() };
+            let (origin, main_frame) = (origin_of(&frame), unsafe { frame.isMainFrame() });
             self.post(move |web| {
                 web.emit(WebViewEvent::Message {
                     body,

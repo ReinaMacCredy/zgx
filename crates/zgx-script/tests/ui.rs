@@ -4110,6 +4110,55 @@ fn web_views_load_their_source_and_report_page_events() {
 }
 
 #[test]
+fn a_pages_dialogs_are_the_scripts_to_answer() {
+    use zgx::{
+        native_view::NativeContent,
+        web_view::{DialogKind, DialogRequest, DialogResponder},
+    };
+    let mut h = Harness::inline(
+        r##"local log = ui.state("log", "")
+        local held = nil
+        return ui.column {
+            ui.webview { id = "page", w = 100, h = 50, on_dialog = function(d)
+                log:set(log:get() .. `{d.kind} {d.message} [{d.default_text}] {d.origin};`)
+                if d.kind == "prompt" then d:ok(d.default_text .. "!")
+                elseif d.kind == "confirm" then held = d
+                else error("no answer") end
+            end },
+            ui.button { id = "answer", w = 20, h = 20, on_click = function() held:ok() end },
+            ui.text { "{log}", id = "log" },
+        }"##,
+    );
+    let page = h.find("page").unwrap();
+    let Some(NativeContent::Web(web)) = h.natives.content(page) else {
+        panic!("no page")
+    };
+    let answers: Rc<RefCell<Vec<Option<String>>>> = Rc::default();
+    let ask = |kind, message: &str, default: &str| {
+        let answers = answers.clone();
+        web.dialog(
+            DialogRequest::new(kind, message, default, "https://a.test"),
+            DialogResponder::new(move |answer| answers.borrow_mut().push(answer)),
+        )
+    };
+    assert!(ask(DialogKind::Prompt, "Name?", "Ada").is_none());
+    assert!(ask(DialogKind::Confirm, "Sure?", "").is_none());
+    assert_eq!(*answers.borrow(), [Some("Ada!".to_string())]);
+    h.click("answer");
+    assert!(ask(DialogKind::Alert, "Hi", "").is_none());
+    h.settle();
+    assert_eq!(
+        *answers.borrow(),
+        [Some("Ada!".to_string()), Some(String::new()), None],
+        "answered later, and at once when the handler fails"
+    );
+    assert_eq!(
+        h.text("log"),
+        "prompt Name? [Ada] https://a.test;confirm Sure? [] https://a.test;alert Hi [] https://a.test;"
+    );
+}
+
+#[test]
 fn longhand_properties_refine_their_shorthand_in_any_table_order() {
     // Lua tables have no order: `p = 0, px = 20` must pad the sides
     // whatever order the keys come out in, so vary the keys around them.

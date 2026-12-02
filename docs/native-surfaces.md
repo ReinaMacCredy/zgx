@@ -37,7 +37,7 @@ A web view (`zgx::web_view`, `ui.webview`) is the platform's own page, laid out 
 | Files dropped on it, drags within it | the platform's | the platform's | the page's `dragover` and `drop`: its own drags' data, zgx's text, other apps' files as `File`s |
 | Downloads (`WebView::set_download_handler`, Luau `on_download`) | the app's: saved where it says (`WKDownload`), else none | the app's: saved where it says, WebView2's download bar hidden, else none | the app's: saved where it says (`WebKitDownload`), else none |
 | Context menu (a right click) | WebKit's | WebView2's | WebKit's items for what's clicked (a link, an image, media, a selection, a field, the page) as a zgx menu where the click was; spelling, font and media-control items left out |
-| Script dialogs (`alert`, `confirm`, `prompt`) | alert sheets on the window, the page's origin under the message | WebView2's dialogs | WebKit's, drawn in the page |
+| Script dialogs (`alert`, `confirm`, `prompt`) | the app's (`WebView::set_dialog_handler`, Luau `on_dialog`), else alert sheets on the window, the page's origin under the message | WebView2's dialogs | WebKit's, drawn in the page |
 | Full screen (`requestFullscreen`) | WebKit's window over the screen | the element fills the node | the element fills the node |
 | File inputs (`<input type=file>`) | the window's file dialog, a sheet | WebView2's picker | the window's file dialog (the desktop portal's, or zenity's) |
 | Printing (`WebView::print`, the page's `window.print()`) | the print panel, a sheet on the window | WebView2's print preview | GTK's print dialog, transient for the window on X11 |

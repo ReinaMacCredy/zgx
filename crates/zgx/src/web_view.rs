@@ -208,6 +208,81 @@ impl std::fmt::Debug for DownloadResponder {
     }
 }
 
+/// Which script dialog a page opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DialogKind {
+    /// `alert(message)`: OK alone.
+    Alert,
+    /// `confirm(message)`: OK or Cancel.
+    Confirm,
+    /// `prompt(message, default)`: text for OK, or Cancel.
+    Prompt,
+}
+/// A script dialog a page opened (`alert`, `confirm`, `prompt`), for the
+/// app to answer in its place ([`WebView::set_dialog_handler`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DialogRequest {
+    /// Which dialog.
+    pub kind: DialogKind,
+    /// What the page says in it.
+    pub message: String,
+    /// A prompt's default text; empty for the others.
+    pub default_text: String,
+    /// The asking frame's origin (`https://example.com`), as
+    /// [`WebViewEvent::Message`]'s.
+    pub origin: String,
+}
+impl DialogRequest {
+    /// A `kind` dialog saying `message` (for hosts).
+    pub fn new(
+        kind: DialogKind,
+        message: impl Into<String>,
+        default_text: impl Into<String>,
+        origin: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            default_text: default_text.into(),
+            origin: origin.into(),
+        }
+    }
+}
+/// Answers one [`DialogRequest`], once, on the UI thread, now or later: the
+/// page's script waits until it does, as behind a browser's dialog.
+/// Dropping it unanswered cancels: an alert is dismissed, a confirm is
+/// false, a prompt null.
+pub struct DialogResponder(Option<Box<dyn FnOnce(Option<String>)>>);
+impl DialogResponder {
+    /// `deliver` gets `Some` with a prompt's text (empty for the others)
+    /// for OK, `None` for Cancel (for hosts).
+    pub fn new(deliver: impl FnOnce(Option<String>) + 'static) -> Self {
+        Self(Some(Box::new(deliver)))
+    }
+    /// OK, a prompt answering `text` (the others ignore it).
+    pub fn ok(mut self, text: impl Into<String>) {
+        if let Some(deliver) = self.0.take() {
+            deliver(Some(text.into()));
+        }
+    }
+    /// Cancel.
+    pub fn cancel(self) {}
+}
+impl Drop for DialogResponder {
+    fn drop(&mut self) {
+        if let Some(deliver) = self.0.take() {
+            deliver(None);
+        }
+    }
+}
+impl std::fmt::Debug for DialogResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DialogResponder")
+    }
+}
+
 /// Serves a URL scheme of the app's own (`myapp://…`) to pages: `serve` is
 /// called on the UI thread for each request and may answer later, from
 /// another thread, through its responder.
@@ -654,6 +729,7 @@ pub fn site_matches(host: &str, record: &str) -> bool {
 type Listener = Rc<RefCell<dyn FnMut(&WebViewEvent)>>;
 type Policy = Rc<dyn Fn(&NavigationRequest) -> bool>;
 type DownloadHandler = Rc<dyn Fn(DownloadRequest, DownloadResponder)>;
+type DialogHandler = Rc<dyn Fn(DialogRequest, DialogResponder)>;
 struct Inner {
     id: u64,
     options: WebViewOptions,
@@ -673,6 +749,7 @@ struct Inner {
     /// What answers the page's file inputs: the latest node showing it.
     chooser: RefCell<Option<Chooser>>,
     downloads: RefCell<Option<DownloadHandler>>,
+    dialogs: RefCell<Option<DialogHandler>>,
     chain: Cell<ScrollChain>,
 }
 /// The window's file dialogs and the component that waits on them, from
@@ -762,6 +839,7 @@ impl WebView {
             policy: RefCell::new(None),
             chooser: RefCell::new(None),
             downloads: RefCell::new(None),
+            dialogs: RefCell::new(None),
             chain: Cell::new(ScrollChain::default()),
         }))
     }
@@ -1066,6 +1144,31 @@ impl WebView {
         match handler {
             Some(handler) => handler(request, responder),
             None => responder.cancel(),
+        }
+    }
+    /// Answer the page's script dialogs (`alert`, `confirm`, `prompt`) in
+    /// place of the window's own: `handler` gets each, and a responder the
+    /// page's script waits on. Without a handler the window shows its own
+    /// (an alert sheet on macOS).
+    pub fn set_dialog_handler(&self, handler: impl Fn(DialogRequest, DialogResponder) + 'static) {
+        *self.0.dialogs.borrow_mut() = Some(Rc::new(handler));
+    }
+    /// A script dialog the page opened, for the app's handler (for hosts):
+    /// the responder comes back when there is none, for the host's own
+    /// dialog to answer.
+    #[must_use]
+    pub fn dialog(
+        &self,
+        request: DialogRequest,
+        responder: DialogResponder,
+    ) -> Option<DialogResponder> {
+        let handler = self.0.dialogs.borrow().clone();
+        match handler {
+            Some(handler) => {
+                handler(request, responder);
+                None
+            }
+            None => Some(responder),
         }
     }
     /// Open Web Inspector, when [`WebViewOptions::inspectable`].
@@ -1419,5 +1522,44 @@ mod tests {
         web.set_navigation_policy(|r| !r.url.starts_with("file:"));
         assert!(web.allows(&request("https://a.test/")));
         assert!(!web.allows(&request("file:///etc/passwd")));
+    }
+
+    #[test]
+    fn a_dialog_goes_to_the_handler_and_back_to_the_host_without_one() {
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        let answers = Rc::new(RefCell::new(Vec::new()));
+        let responder = |answers: &Rc<RefCell<Vec<Option<String>>>>| {
+            let answers = answers.clone();
+            DialogResponder::new(move |answer| answers.borrow_mut().push(answer))
+        };
+        let request = |kind| DialogRequest::new(kind, "Name?", "Ada", "https://a.test");
+        let back = web.dialog(request(DialogKind::Prompt), responder(&answers));
+        assert!(back.is_some(), "no handler: the host's own dialog answers");
+        back.unwrap().ok("Grace");
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let kept = Rc::new(RefCell::new(None));
+        let (heard, keep) = (asked.clone(), kept.clone());
+        web.set_dialog_handler(move |request, responder| {
+            heard.borrow_mut().push(request);
+            *keep.borrow_mut() = Some(responder);
+        });
+        assert!(
+            web.dialog(request(DialogKind::Prompt), responder(&answers))
+                .is_none()
+        );
+        assert_eq!(asked.borrow()[0].default_text, "Ada");
+        assert_eq!(asked.borrow()[0].origin, "https://a.test");
+        kept.borrow_mut().take().unwrap().ok("Linus");
+        assert!(
+            web.dialog(request(DialogKind::Confirm), responder(&answers))
+                .is_none()
+        );
+        kept.borrow_mut().take();
+        assert_eq!(
+            *answers.borrow(),
+            [Some("Grace".into()), Some("Linus".into()), None],
+            "answered later, and cancelled when dropped"
+        );
     }
 }

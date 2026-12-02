@@ -171,6 +171,7 @@ pub(crate) struct WebSpec {
     pub on_error: Option<Function>,
     pub on_new_window: Option<Function>,
     pub on_download: Option<Function>,
+    pub on_dialog: Option<Function>,
 }
 
 /// `ui.web(opts)`: a web view's controller, usable before and after its
@@ -473,6 +474,58 @@ impl UserData for WebUd {
                 }
             })?;
             Ok(crate::calls::PromiseUd(promise))
+        });
+    }
+}
+/// `on_dialog`'s `d`: a script dialog the page opened (`alert`, `confirm`,
+/// `prompt`), the script's to answer once (`d:ok(text)`, `d:cancel()`), now
+/// or later; the page's script waits until it does. One collected
+/// unanswered is cancelled.
+pub(crate) struct DialogUd {
+    request: zgx::web_view::DialogRequest,
+    responder: RefCell<Option<zgx::web_view::DialogResponder>>,
+}
+impl DialogUd {
+    pub(crate) fn new(
+        request: zgx::web_view::DialogRequest,
+        responder: zgx::web_view::DialogResponder,
+    ) -> Self {
+        Self {
+            request,
+            responder: RefCell::new(Some(responder)),
+        }
+    }
+    /// Cancelled now, unless answered already.
+    pub(crate) fn cancel(&self) {
+        self.responder.borrow_mut().take();
+    }
+}
+impl UserData for DialogUd {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        use zgx::web_view::DialogKind;
+        fields.add_field_method_get("kind", |_, d| {
+            Ok(match d.request.kind {
+                DialogKind::Confirm => "confirm",
+                DialogKind::Prompt => "prompt",
+                _ => "alert",
+            })
+        });
+        fields.add_field_method_get("message", |_, d| Ok(d.request.message.clone()));
+        fields.add_field_method_get("default_text", |_, d| Ok(d.request.default_text.clone()));
+        fields.add_field_method_get("origin", |_, d| Ok(d.request.origin.clone()));
+    }
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("ok", |_, d, text: Option<String>| {
+            let responder =
+                d.responder.borrow_mut().take().ok_or_else(|| {
+                    mlua::Error::runtime("d:ok: this dialog was answered already")
+                })?;
+            responder.ok(text.unwrap_or_default());
+            Ok(())
+        });
+        methods.add_method("cancel", |_, d, ()| {
+            d.cancel();
+            Ok(())
         });
     }
 }
@@ -7146,6 +7199,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 on_error: handler("on_error")?,
                 on_new_window: handler("on_new_window")?,
                 on_download: handler("on_download")?,
+                on_dialog: handler("on_dialog")?,
             };
             // What the constructor read is not a style.
             for key in [
@@ -7168,6 +7222,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 "on_error",
                 "on_new_window",
                 "on_download",
+                "on_dialog",
             ] {
                 table.raw_set(key, mlua::Value::Nil)?;
             }
