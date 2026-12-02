@@ -1603,6 +1603,10 @@ declare extern type Web with
 	-- The script's value as Luau data (JSON's shape, whatever the page
 	-- returns: `any`), or nil and the error.
 	function eval(self, js: string, reply: ((value: any, err: string?) -> ...unknown)?): ()
+	-- `eval` in the frame that sent a message (`on_message`'s `frame`),
+	-- a cross-origin iframe too, in the app's world when `isolated`; nil
+	-- and why when that frame is gone or not known (macOS).
+	function eval_in(self, frame: number, js: string, reply: ((value: any, err: string?) -> ...unknown)?): ()
 	-- Forget url's site, as a browser's "Remove site data": what this
 	-- page's profile keeps for its domain and those under it (cookies,
 	-- storage, caches, service workers), for every web on the profile.
@@ -1627,11 +1631,12 @@ export type WebOptions = {
 	-- (no backdrop-filter, no 3D perspective). macOS and Windows ignore it.
 	accelerated: boolean?,
 	-- macOS: the app's side of the page in a JavaScript world of its own:
-	-- these scripts (run at document start, before the page's), `run`,
-	-- `eval` and `window.zgx` share the page's DOM, never its globals, and
-	-- the page's scripts can't post. Elsewhere the channel stays in the
+	-- these scripts (run at document start, before the page's, in the top
+	-- frame, or every frame with `all_frames`), `run`, `eval` and
+	-- `window.zgx` share the page's DOM, never its globals, and the
+	-- page's scripts can't post. Elsewhere the channel stays in the
 	-- page's world and the scripts don't run (`web.isolated` is false).
-	isolated: (boolean | { string })?,
+	isolated: (boolean | { string | { source: string, all_frames: boolean? } })?,
 	[number]: never,
 }
 export type WebEvent = { kind: "started" | "committed" | "finished" | "failed" | "changed", url: string }
@@ -3867,8 +3872,9 @@ export type WebViewProps = Merge<Props, Merge<WebOptions, {
 	on_title: ((title: string) -> ...unknown)?,
 	-- What the page posted, as Luau data: JSON from the page, so `any`.
 	-- `origin` is the sending frame's (any page, any iframe, can post):
-	-- check it before acting on a message.
-	on_message: ((value: any, origin: string, main_frame: boolean) -> ...unknown)?,
+	-- check it before acting on a message. `frame` names the sending frame
+	-- for `web:eval_in` (0 where the platform can't target one).
+	on_message: ((value: any, origin: string, main_frame: boolean, frame: number) -> ...unknown)?,
 	on_error: ((url: string, err: string) -> ...unknown)?,
 	on_new_window: ((url: string) -> ...unknown)?,
 	-- A download the page started: save it (`d:save_to`, `d:ask`) or

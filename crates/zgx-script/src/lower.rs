@@ -3064,11 +3064,13 @@ fn web_view_of(spec: &crate::node::WebSpec, vm: &Rc<Vm>, low: &Rc<Lowering>) -> 
                     body,
                     origin,
                     main_frame,
+                    frame,
                 } => {
                     if let Some(f) = &message {
                         let value = crate::node::json_value(body);
                         // Who sent it: check before acting on it.
-                        if let Err(e) = vm.call::<()>(f, (value, origin.as_str(), *main_frame)) {
+                        let sender = (value, origin.as_str(), *main_frame, *frame as f64);
+                        if let Err(e) = vm.call::<()>(f, sender) {
                             vm.report(e);
                         }
                     }

@@ -400,7 +400,8 @@ pub struct WebViewOptions {
     pub scripts: Vec<UserScript>,
     /// The app's side of the page in a JavaScript world of its own (macOS 11
     /// and later: a `WKContentWorld`). These scripts, run at document start
-    /// before the page's own (`window.zgx` already there), the message
+    /// before the page's own (`window.zgx` already there, in every frame for
+    /// those not `main_frame_only`), the message
     /// channel and [`WebView::evaluate_js`] share the page's DOM but none of
     /// its globals, and the page's own scripts find no `window.zgx` nor its
     /// WebKit handler, so they can neither post to the app nor hook what the
@@ -529,6 +530,10 @@ pub enum WebViewEvent {
         origin: String,
         /// Sent by the top frame, not an iframe.
         main_frame: bool,
+        /// The sending frame, to evaluate in ([`WebView::evaluate_js_in_frame`]):
+        /// one number for a frame's messages while its document lasts; 0
+        /// where the platform can't target a frame.
+        frame: u64,
     },
     /// A page asked to open a window (see [`WebViewOptions::new_windows`]);
     /// nothing opened.
@@ -693,6 +698,15 @@ pub trait WebViewBackend {
         let _ = url;
         done(Err(
             "this platform's web view can't clear a site's data".into()
+        ));
+    }
+    /// Evaluate `script` in a frame that sent a message (see
+    /// `WebView::evaluate_js_in_frame`), calling `reply` once, on the UI
+    /// thread. One that can't says so.
+    fn evaluate_in_frame(&self, frame: u64, script: String, reply: Box<dyn FnOnce(ScriptResult)>) {
+        let _ = (frame, script);
+        reply(Err(
+            "this platform's web view can't evaluate in a frame".into()
         ));
     }
 }
@@ -1132,6 +1146,22 @@ impl WebView {
     pub fn print(&self) {
         if let Some(backend) = self.backend() {
             backend.print();
+        }
+    }
+    /// Evaluate `script` in the frame that sent a message
+    /// ([`WebViewEvent::Message`]'s `frame`), cross-origin ones included, in
+    /// the app's own world when [`WebView::isolated`]; `reply` gets its
+    /// result as [`WebView::evaluate_js`]'s does, or why it couldn't run (a
+    /// frame gone, or one that sent nothing since its page loaded).
+    pub fn evaluate_js_in_frame(
+        &self,
+        frame: u64,
+        script: impl Into<String>,
+        reply: impl FnOnce(ScriptResult) + 'static,
+    ) {
+        match self.backend() {
+            Some(backend) => backend.evaluate_in_frame(frame, script.into(), Box::new(reply)),
+            None => reply(Err("the page isn't showing yet".into())),
         }
     }
     /// Find `text` in the page, as a browser's find bar does: the next
@@ -1576,6 +1606,34 @@ mod tests {
         web.set_navigation_policy(|r| !r.url.starts_with("file:"));
         assert!(web.allows(&request("https://a.test/")));
         assert!(!web.allows(&request("file:///etc/passwd")));
+    }
+
+    #[test]
+    fn a_frame_evaluation_says_why_it_cannot_run() {
+        struct Plain;
+        impl WebViewBackend for Plain {
+            fn run(&self, _: WebViewCommand) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let take = |got: &Rc<RefCell<Vec<ScriptResult>>>| {
+            let got = got.clone();
+            move |result| got.borrow_mut().push(result)
+        };
+        web.evaluate_js_in_frame(2, "1", take(&got));
+        web.attach(Rc::new(Plain));
+        web.evaluate_js_in_frame(2, "1", take(&got));
+        assert_eq!(
+            *got.borrow(),
+            [
+                Err("the page isn't showing yet".into()),
+                Err("this platform's web view can't evaluate in a frame".into()),
+            ]
+        );
     }
 
     #[test]

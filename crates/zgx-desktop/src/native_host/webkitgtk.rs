@@ -3384,6 +3384,7 @@ unsafe extern "C" fn on_message(_: Ptr, result: Ptr, data: Ptr) {
             body,
             origin,
             main_frame,
+            frame: 0,
         })
     });
 }

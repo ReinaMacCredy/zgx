@@ -175,6 +175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     body,
                     origin,
                     main_frame,
+                    ..
                 } => {
                     println!("PAGE {body} origin={origin} main={main_frame}")
                 }

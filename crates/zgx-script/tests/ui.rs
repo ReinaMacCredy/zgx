@@ -4031,6 +4031,17 @@ impl zgx::web_view::WebViewBackend for Page {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+    fn evaluate_in_frame(
+        &self,
+        frame: u64,
+        script: String,
+        reply: Box<dyn FnOnce(zgx::web_view::ScriptResult)>,
+    ) {
+        self.0
+            .borrow_mut()
+            .push(format!("EvaluateInFrame({frame}, {script:?})"));
+        zgx::native_view::post(move || reply(Ok(r#""framed""#.into())));
+    }
 }
 
 #[test]
@@ -4048,13 +4059,16 @@ fn web_views_load_their_source_and_report_page_events() {
                 on_navigate = function(e) note(e.kind .. " " .. e.url) end,
                 on_load = function(url) note("load " .. url) end,
                 on_title = function(t) note("title " .. t) end,
-                on_message = function(m, origin, top) note(`message {m.kind} {m.count} from {origin} {top}`) end,
+                on_message = function(m, origin, top, frame) note(`message {m.kind} {m.count} from {origin} {top} {frame}`) end,
                 on_error = function(url, err) note("error " .. err) end,
             },
             ui.text { function() return web.title end, id = "title" },
             ui.button { id = "b", w = 20, h = 20, on_click = function() tab:set("b") end },
             ui.button { id = "eval", w = 20, h = 20, on_click = function()
                 web:eval("x", function(v) note("eval " .. v.n .. " " .. v.tags[2]) end)
+            end },
+            ui.button { id = "eval_in", w = 20, h = 20, on_click = function()
+                web:eval_in(7, "y", function(v) note("in frame " .. v) end)
             end },
             ui.text { "{log}", id = "log" },
         }"##,
@@ -4091,6 +4105,7 @@ fn web_views_load_their_source_and_report_page_events() {
         body: r#"{"kind":"ping","count":3}"#.into(),
         origin: "https://b.test".into(),
         main_frame: true,
+        frame: 7,
     });
     web.emit(WebViewEvent::NavigationFailed {
         url: "https://c.test/".into(),
@@ -4101,12 +4116,45 @@ fn web_views_load_their_source_and_report_page_events() {
     assert_eq!(
         h.text("log"),
         "started https://b.test/;finished https://b.test/;load https://b.test/;title B;\
-         message ping 3 from https://b.test true;failed https://c.test/;error offline;"
+         message ping 3 from https://b.test true 7;failed https://c.test/;error offline;"
     );
     h.click("eval");
     zgx::native_view::deliver_posted();
     h.settle();
     assert!(h.text("log").ends_with("eval 42 b;"), "{}", h.text("log"));
+    h.click("eval_in");
+    zgx::native_view::deliver_posted();
+    h.settle();
+    assert_eq!(
+        backend.0.borrow().last().unwrap(),
+        "EvaluateInFrame(7, \"y\")"
+    );
+    assert!(
+        h.text("log").ends_with("in frame framed;"),
+        "{}",
+        h.text("log")
+    );
+}
+
+#[test]
+fn isolated_scripts_run_in_the_top_frame_or_every_frame() {
+    use zgx::{native_view::NativeContent, web_view::UserScript};
+    let mut h = Harness::inline(
+        r##"return ui.webview { id = "page", w = 100, h = 50,
+            isolated = { "top()", { source = "every()", all_frames = true } } }"##,
+    );
+    let page = h.find("page").unwrap();
+    let Some(NativeContent::Web(web)) = h.natives.content(page) else {
+        panic!("no page")
+    };
+    let script = |source: &str, main_frame_only| UserScript {
+        source: source.into(),
+        main_frame_only,
+    };
+    assert_eq!(
+        web.options().isolated,
+        Some(vec![script("top()", true), script("every()", false)])
+    );
 }
 
 #[test]

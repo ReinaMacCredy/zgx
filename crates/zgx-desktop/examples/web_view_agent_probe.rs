@@ -1,16 +1,24 @@
 //! What an app needs to drive a page for an agent, on a real web view
-//! (WKWebView on macOS): the page's script dialogs answered by the app, and
-//! its file input given a file by the app.
+//! (WKWebView on macOS): the page's script dialogs answered by the app, its
+//! file input given a file by the app, and a script run in a cross-origin
+//! iframe, in the app's own world.
 //!
 //! `ZGX_OFFSCREEN=1 cargo run -p zgx-desktop --example web_view_agent_probe`
-//! opens two pages served by the app: `probe://top/`, whose dialogs the app
-//! answers, printing `DIALOG <kind> <message> [<default>] <origin>` for
-//! each, and `probe://plain/`, with no handler, whose dialogs go to the
-//! window's own (off-screen, dismissed at once); and `probe://files/`,
-//! whose file input the app clicks and answers with a file it wrote,
-//! printing `FILES <multiple> <folder>`. It prints `PAGE <json>`
-//! for what each page heard back, then `AGENT_DONE` and exits (non-zero,
-//! after `AGENT_FAIL <why>`, when a check fails or nothing came in time).
+//! opens pages the app serves (`probe://<step>/`), one per step:
+//!
+//! - `top`: its dialogs answered by the app, `DIALOG <kind> <message>
+//!   [<default>] <origin>` printed for each;
+//! - `plain`: no handler, its dialogs the window's own (off-screen,
+//!   dismissed at once);
+//! - `files`: its file input clicked and answered with a file the app
+//!   wrote, `FILES <multiple> <folder>` printed;
+//! - `frames`: an iframe from `probe://other/`, which says hello twice from
+//!   the app's world; the app evaluates there by the frame it named,
+//!   `FRAME …` printed.
+//!
+//! It prints `PAGE <json>` for each message, then `AGENT_DONE` and exits
+//! (non-zero, after `AGENT_FAIL <why>`, when a check fails or nothing came
+//! in time).
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -19,11 +27,22 @@ use std::{
 use zgx::{
     compose::prelude::*,
     web_view::{
-        DialogKind, SchemeHandler, SchemeResponse, WebView, WebViewEvent, WebViewOptions, web_view,
+        DialogKind, SchemeHandler, SchemeResponse, UserScript, WebView, WebViewEvent,
+        WebViewOptions, web_view,
     },
 };
 use zgx_desktop::{Application, WindowOptions};
 
+const DIALOGS: &str = r#"<!doctype html><meta charset="utf-8"><title>probe</title>
+<body style="margin:0;background:#0000ff">
+<script>
+addEventListener("load", () => {
+  const name = prompt("Name?", "Ada");
+  const sure = confirm("Sure?");
+  alert("Hi");
+  window.zgx.postMessage({ step: location.host, name, sure });
+});
+</script>"#;
 const FILES: &str = r#"<!doctype html><meta charset="utf-8"><title>files</title>
 <body style="margin:0;background:#00ff00"><input id="f" type="file" multiple>
 <script>
@@ -35,19 +54,19 @@ input.addEventListener("change", async () => {
 });
 addEventListener("load", () => window.zgx.postMessage({ step: "files-ready" }));
 </script>"#;
+const FRAMES: &str = r#"<!doctype html><meta charset="utf-8"><title>frames</title>
+<body style="margin:0"><script>window.pageSecret = 1</script>
+<iframe src="probe://other/" style="border:0;width:200px;height:100px"></iframe>"#;
+const OTHER: &str = r#"<!doctype html><meta charset="utf-8"><title>other</title>
+<body style="margin:0;background:#ff00ff"><script>window.pageSecret = 2</script>"#;
+/// The app's world in every frame of `frames`: a marker the page can't see,
+/// and a hello as the document loads and again once it has.
+const HELLO: &str = r#"window.appMarker = location.host;
+const hello = () => window.zgx.postMessage({ step: "hello", host: location.host });
+addEventListener("DOMContentLoaded", hello);
+addEventListener("load", hello);"#;
 
-const PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>probe</title>
-<body style="margin:0;background:#0000ff">
-<script>
-addEventListener("load", () => {
-  const name = prompt("Name?", "Ada");
-  const sure = confirm("Sure?");
-  alert("Hi");
-  window.zgx.postMessage({ step: location.host, name, sure });
-});
-</script>"#;
-
-/// What each step's message must say.
+/// What each step's result must say.
 fn check(step: &str, value: &serde_json::Value) -> Result<(), String> {
     let expect = |ok: bool, what: &str| if ok { Ok(()) } else { Err(what.to_string()) };
     match step {
@@ -63,17 +82,31 @@ fn check(step: &str, value: &serde_json::Value) -> Result<(), String> {
             value["names"][0] == "zgx-agent-probe.txt" && value["texts"][0] == "from the app",
             "the app's file, read by the page",
         ),
+        "frames" => expect(
+            value["same"] == true
+                && value["result"]["origin"] == "probe://other"
+                && value["result"]["page"] == "undefined"
+                && value["result"]["marker"] == "other"
+                && value["stale"].is_string(),
+            "one frame number for both hellos, the iframe's origin, the app's world, \
+             and an error for a frame not kept",
+        ),
         _ => Err(format!("no step {step}")),
     }
 }
-const STEPS: [&str; 3] = ["top", "plain", "files"];
+const STEPS: [&str; 4] = ["top", "plain", "files", "frames"];
 
-fn page(runtime: &zgx::reactive::Runtime) -> WebView {
+fn page(runtime: &zgx::reactive::Runtime, isolated: Option<Vec<UserScript>>) -> WebView {
     let pages = SchemeHandler::new("probe", |request, responder| {
-        let body = if request.url.starts_with("probe://files/") {
-            FILES
-        } else {
-            PAGE
+        let host = request
+            .url
+            .trim_start_matches("probe://")
+            .trim_end_matches('/');
+        let body = match host {
+            "files" => FILES,
+            "frames" => FRAMES,
+            "other" => OTHER,
+            _ => DIALOGS,
         };
         responder.respond(SchemeResponse {
             status: 200,
@@ -85,6 +118,7 @@ fn page(runtime: &zgx::reactive::Runtime) -> WebView {
         runtime,
         WebViewOptions {
             schemes: vec![pages],
+            isolated,
             ..Default::default()
         },
     )
@@ -101,11 +135,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         })
         .run(move |cx| {
+            let runtime = &cx.ui.runtime;
             let (top, plain, files) = (
-                page(&cx.ui.runtime),
-                page(&cx.ui.runtime),
-                page(&cx.ui.runtime),
+                page(runtime, None),
+                page(runtime, None),
+                page(runtime, None),
             );
+            let frames = page(
+                runtime,
+                Some(vec![UserScript {
+                    source: HELLO.into(),
+                    main_frame_only: false,
+                }]),
+            );
+            // Each step's result, checked; the window closes after the last.
+            let done = Rc::new(RefCell::new(Vec::new()));
+            let finish: Rc<dyn Fn(&str, &serde_json::Value)> = {
+                let (window, fail) = (cx.window.clone(), failure.clone());
+                Rc::new(move |step: &str, value: &serde_json::Value| {
+                    if let Err(why) = check(step, value) {
+                        println!("AGENT_FAIL {step}: {why} ({value})");
+                        fail.set(true);
+                        window.close();
+                        return;
+                    }
+                    done.borrow_mut().push(step.to_string());
+                    if STEPS
+                        .iter()
+                        .all(|step| done.borrow().iter().any(|s| s == step))
+                    {
+                        println!("AGENT_DONE");
+                        window.close();
+                    }
+                })
+            };
             let given = std::env::temp_dir().join("zgx-agent-probe.txt");
             std::fs::write(&given, "from the app").expect("a file to give");
             files.set_file_chooser(move |request, responder| {
@@ -133,42 +196,75 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             });
-            let done = Rc::new(RefCell::new(Vec::new()));
-            let heard = [&top, &plain, &files].map(|web| {
-                let (window, fail, done) = (cx.window.clone(), failure.clone(), done.clone());
+            // The iframe's hellos: its frame number each time, then a script
+            // run there by that number, and by one never kept.
+            let hellos = Rc::new(RefCell::new(Vec::new()));
+            let heard = [&top, &plain, &files, &frames].map(|web| {
+                let (finish, hellos) = (finish.clone(), hellos.clone());
                 let page = web.downgrade();
                 web.on_event(move |event| {
-                    let WebViewEvent::Message { body, .. } = event else {
+                    let WebViewEvent::Message {
+                        body,
+                        origin,
+                        main_frame,
+                        frame,
+                    } = event
+                    else {
                         return;
                     };
-                    println!("PAGE {body}");
+                    println!("PAGE {body} from {origin} main={main_frame} frame={frame}");
                     let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-                    let step = value["step"].as_str().unwrap_or_default().to_string();
-                    if step == "files-ready" {
-                        if let Some(web) = page.upgrade() {
-                            web.run_js("document.getElementById('f').click()");
+                    let (Some(web), Some(step)) = (page.upgrade(), value["step"].as_str()) else {
+                        return;
+                    };
+                    match step {
+                        "files-ready" => web.run_js("document.getElementById('f').click()"),
+                        "hello" if !main_frame => {
+                            hellos.borrow_mut().push(*frame);
+                            if hellos.borrow().len() < 2 {
+                                return;
+                            }
+                            let (first, last) = (hellos.borrow()[0], hellos.borrow()[1]);
+                            let stale = Rc::new(RefCell::new(serde_json::Value::Null));
+                            let kept = stale.clone();
+                            web.evaluate_js_in_frame(last + 1000, "1", move |result| {
+                                *kept.borrow_mut() = match result {
+                                    Ok(value) => serde_json::Value::String(format!("ran: {value}")),
+                                    Err(error) => serde_json::Value::String(error),
+                                };
+                            });
+                            let finish = finish.clone();
+                            web.evaluate_js_in_frame(
+                                last,
+                                "({ origin: location.origin, page: typeof window.pageSecret, \
+                                 marker: window.appMarker })",
+                                move |result| {
+                                    println!(
+                                        "FRAME {first} {last} {result:?} stale {}",
+                                        stale.borrow()
+                                    );
+                                    let result: serde_json::Value = result
+                                        .ok()
+                                        .and_then(|json| serde_json::from_str(&json).ok())
+                                        .unwrap_or_default();
+                                    let value = serde_json::json!({
+                                        "same": first == last,
+                                        "result": result,
+                                        "stale": stale.borrow().clone(),
+                                    });
+                                    finish("frames", &value);
+                                },
+                            );
                         }
-                        return;
-                    }
-                    if let Err(why) = check(&step, &value) {
-                        println!("AGENT_FAIL {step}: {why}");
-                        fail.set(true);
-                        window.close();
-                        return;
-                    }
-                    done.borrow_mut().push(step);
-                    if STEPS
-                        .iter()
-                        .all(|step| done.borrow().iter().any(|s| s == step))
-                    {
-                        println!("AGENT_DONE");
-                        window.close();
+                        "hello" => {}
+                        step => finish(step, &value),
                     }
                 })
             });
             top.load_url("probe://top/");
             plain.load_url("probe://plain/");
             files.load_url("probe://files/");
+            frames.load_url("probe://frames/");
             let (window, fail) = (cx.window.clone(), failure.clone());
             cx.tasks.spawn(async move {
                 let _heard = heard;
@@ -179,9 +275,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             cx.render(
                 row()
-                    .child(web_view(&top).w(260.).h(300.))
-                    .child(web_view(&plain).w(260.).h(300.))
-                    .child(web_view(&files).w(260.).h(300.)),
+                    .child(web_view(&top).w(200.).h(300.))
+                    .child(web_view(&plain).w(200.).h(300.))
+                    .child(web_view(&files).w(200.).h(300.))
+                    .child(web_view(&frames).w(200.).h(300.)),
             );
         })?;
     if failed.get() {

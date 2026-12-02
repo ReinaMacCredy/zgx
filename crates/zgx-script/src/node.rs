@@ -438,21 +438,18 @@ impl UserData for WebUd {
         });
         // `web:eval(js, function(value, err) … end)`: the result as Luau data.
         methods.add_method("eval", |lua, w, (js, reply): (String, Option<Function>)| {
-            let vm = env(lua)?.vm.clone();
-            w.0.evaluate_js(js, move |result| {
-                let (Some(reply), Some(vm)) = (reply, vm.upgrade()) else {
-                    return;
-                };
-                let outcome = match result {
-                    Ok(json) => vm.call::<()>(&reply, (json_value(&json), mlua::Value::Nil)),
-                    Err(error) => vm.call::<()>(&reply, (Value::Nil, error)),
-                };
-                if let Err(e) = outcome {
-                    vm.report(e);
-                }
-            });
+            w.0.evaluate_js(js, eval_reply(lua, reply)?);
             Ok(())
         });
+        // `web:eval_in(frame, js, function(value, err) … end)`: `eval` in the
+        // frame that sent a message (`on_message`'s fourth argument).
+        methods.add_method(
+            "eval_in",
+            |lua, w, (frame, js, reply): (f64, String, Option<Function>)| {
+                w.0.evaluate_js_in_frame(frame as u64, js, eval_reply(lua, reply)?);
+                Ok(())
+            },
+        );
         // `web:clear_site_data(url)`: a promise of how many of the
         // platform's records for the url's site went (`WebView::clear_site_data`).
         methods.add_method("clear_site_data", |lua, w, url: String| {
@@ -477,6 +474,26 @@ impl UserData for WebUd {
             Ok(crate::calls::PromiseUd(promise))
         });
     }
+}
+/// What hands a page script's result to `reply(value, err)`: the value as
+/// Luau data, or nil and the error.
+fn eval_reply(
+    lua: &Lua,
+    reply: Option<Function>,
+) -> mlua::Result<impl FnOnce(zgx::web_view::ScriptResult) + 'static> {
+    let vm = env(lua)?.vm.clone();
+    Ok(move |result: zgx::web_view::ScriptResult| {
+        let (Some(reply), Some(vm)) = (reply, vm.upgrade()) else {
+            return;
+        };
+        let outcome = match result {
+            Ok(json) => vm.call::<()>(&reply, (json_value(&json), mlua::Value::Nil)),
+            Err(error) => vm.call::<()>(&reply, (Value::Nil, error)),
+        };
+        if let Err(e) = outcome {
+            vm.report(e);
+        }
+    })
 }
 /// `on_dialog`'s `d`: a script dialog the page opened (`alert`, `confirm`,
 /// `prompt`), the script's to answer once (`d:ok(text)`, `d:cancel()`), now
@@ -591,13 +608,10 @@ fn web_options(table: &Table) -> mlua::Result<zgx::web_view::WebViewOptions> {
             mlua::Value::Boolean(true) => Some(Vec::new()),
             _ => Some(
                 table
-                    .get::<Vec<String>>("isolated")?
+                    .get::<Vec<mlua::Value>>("isolated")?
                     .into_iter()
-                    .map(|source| zgx::web_view::UserScript {
-                        source,
-                        main_frame_only: true,
-                    })
-                    .collect(),
+                    .map(isolated_script)
+                    .collect::<mlua::Result<_>>()?,
             ),
         },
         // Page-world scripts and schemes are set from Rust, not from Luau.
@@ -605,6 +619,24 @@ fn web_options(table: &Table) -> mlua::Result<zgx::web_view::WebViewOptions> {
     })
 }
 
+/// One of `isolated`'s scripts: its source, run in the top frame, or
+/// `{ source, all_frames = true }`, run in every frame, iframes too.
+fn isolated_script(script: mlua::Value) -> mlua::Result<zgx::web_view::UserScript> {
+    match script {
+        mlua::Value::Table(script) => Ok(zgx::web_view::UserScript {
+            source: script.get("source")?,
+            main_frame_only: !script.get::<Option<bool>>("all_frames")?.unwrap_or(false),
+        }),
+        mlua::Value::String(source) => Ok(zgx::web_view::UserScript {
+            source: source.to_str()?.to_string(),
+            main_frame_only: true,
+        }),
+        other => Err(mlua::Error::runtime(format!(
+            "`isolated` takes scripts, as strings or {{ source, all_frames }}, not {}",
+            other.type_name()
+        ))),
+    }
+}
 /// `ui.shader(source, { fps })`: a WGSL fill, compiled once per source.
 #[derive(Clone)]
 pub(crate) struct ShaderUd(pub Arc<zgx::decoration::FillShader>);

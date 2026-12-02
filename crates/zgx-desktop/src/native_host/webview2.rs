@@ -1266,6 +1266,7 @@ impl Page {
                                     body,
                                     origin,
                                     main_frame: true,
+                                    frame: 0,
                                 })
                             });
                         });

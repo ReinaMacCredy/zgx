@@ -177,6 +177,58 @@ fn ask_dialog(
         });
     }
 }
+/// An evaluation's completion, a `void (^)(id, NSError *)` block WebKit
+/// calls on the main thread: `reply` gets the result as JSON, or the
+/// error, at the next safe point.
+fn script_completion(
+    web: WeakWebView,
+    reply: Option<Box<dyn FnOnce(ScriptResult)>>,
+) -> block2::RcBlock<dyn Fn(*mut AnyObject, *mut NSError)> {
+    let reply = RefCell::new(reply);
+    block2::RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+        let Some(reply) = reply.borrow_mut().take() else {
+            return;
+        };
+        // SAFETY: the value or error WebKit passes, nil or valid for the call.
+        let result: ScriptResult = match unsafe { (value.as_ref(), error.as_ref()) } {
+            (_, Some(error)) => Err(error.localizedDescription().to_string()),
+            (value, None) => Ok(json(value)),
+        };
+        let web = web.clone();
+        zgx::native_view::post(move || {
+            // The reply runs even if the controller went.
+            let _ = web.upgrade();
+            reply(result);
+        });
+    })
+}
+/// WebKit's own id for `frame` (the unpublished `_handle.frameID`), one
+/// for every `WKFrameInfo` of a frame; none where it isn't there.
+fn webkit_frame_id(frame: &WKFrameInfo) -> Option<u64> {
+    #[cfg(feature = "private-api")]
+    // SAFETY: unpublished getters on the main thread, each sent only where
+    // the object responds to it: `_handle` an object (nil-checked),
+    // `frameID` a 64-bit integer.
+    unsafe {
+        let has: bool = msg_send![frame, respondsToSelector: sel!(_handle)];
+        if !has {
+            return None;
+        }
+        let handle: *mut AnyObject = msg_send![frame, _handle];
+        let handle = handle.as_ref()?;
+        let has: bool = msg_send![handle, respondsToSelector: sel!(frameID)];
+        if !has {
+            return None;
+        }
+        let id: u64 = msg_send![handle, frameID];
+        (id != 0).then_some(id)
+    }
+    #[cfg(not(feature = "private-api"))]
+    {
+        let _ = frame;
+        None
+    }
+}
 /// The origin of a frame that posted a message or opened a dialog:
 /// `https://example.com`, `myapp://settings` (a port only when it is not
 /// the scheme's own).
@@ -407,7 +459,14 @@ pub(crate) struct ObserverState {
     /// The page's downloads the app is saving: each download, its
     /// progress (observed), and what hears how it goes.
     downloads: RefCell<Vec<Saving>>,
+    /// The frames that last sent messages, oldest first, to evaluate in:
+    /// WebKit's own id where it gives one, the number the app knows, and
+    /// the frame. The page's own until its next commit.
+    frames: RefCell<std::collections::VecDeque<(Option<u64>, u64, Retained<WKFrameInfo>)>>,
+    next_frame: Cell<u64>,
 }
+/// How many of a page's frames are kept to evaluate in (`ObserverState::frames`).
+const KEPT_FRAMES: usize = 64;
 /// A download the app saves.
 pub(crate) struct Saving {
     download: Retained<WKDownload>,
@@ -537,6 +596,7 @@ define_class!(
         }
         #[unsafe(method(webView:didCommitNavigation:))]
         fn commit(&self, view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            self.ivars().frames.borrow_mut().clear();
             let url = url_of(view);
             self.post(move |web| web.emit(WebViewEvent::NavigationCommitted { url }));
             self.changed();
@@ -716,11 +776,13 @@ define_class!(
             // SAFETY: as above: getters on the message, each result retained.
             let frame = unsafe { message.frameInfo() };
             let (origin, main_frame) = (origin_of(&frame), unsafe { frame.isMainFrame() });
+            let frame = self.remember(&frame);
             self.post(move |web| {
                 web.emit(WebViewEvent::Message {
                     body,
                     origin,
                     main_frame,
+                    frame,
                 })
             });
         }
@@ -885,6 +947,34 @@ fn finish_scheme_task(id: u64, response: Option<SchemeResponse>) {
 }
 
 impl Observer {
+    /// The number `frame` goes by (`WebViewEvent::Message`'s), kept to
+    /// evaluate in: the one it had while WebKit says it is the same frame.
+    fn remember(&self, frame: &WKFrameInfo) -> u64 {
+        let key = webkit_frame_id(frame);
+        let mut frames = self.ivars().frames.borrow_mut();
+        let known = key.and_then(|key| frames.iter().position(|(k, ..)| *k == Some(key)));
+        let id = match known.and_then(|at| frames.remove(at)) {
+            Some((_, id, _)) => id,
+            None => {
+                let id = self.ivars().next_frame.get() + 1;
+                self.ivars().next_frame.set(id);
+                id
+            }
+        };
+        frames.push_back((key, id, frame.retain()));
+        if frames.len() > KEPT_FRAMES {
+            frames.pop_front();
+        }
+        id
+    }
+    /// The frame the app knows as `id`, if it is still kept.
+    fn frame(&self, id: u64) -> Option<Retained<WKFrameInfo>> {
+        let frames = self.ivars().frames.borrow();
+        frames
+            .iter()
+            .find(|(_, known, _)| *known == id)
+            .map(|(.., frame)| frame.clone())
+    }
     /// The download `download` ended: no longer observed, out of the list.
     fn saved(&self, download: &WKDownload) -> Option<Saving> {
         let mut downloads = self.ivars().downloads.borrow_mut();
@@ -906,6 +996,8 @@ impl Observer {
             view: RefCell::new(Weak::default()),
             new_windows: web.options().new_windows,
             downloads: RefCell::new(Vec::new()),
+            frames: RefCell::default(),
+            next_frame: Cell::new(0),
         });
         // SAFETY: NSObject's `init`, on a fresh allocation with its ivars set.
         unsafe { msg_send![super(object), init] }
@@ -1266,11 +1358,12 @@ impl MacWebView {
                             world,
                             &channel,
                         );
+                        // Every frame's, for the app's scripts there to say which frame they are.
                         WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
                             mtm.alloc(),
                             &source,
                             at,
-                            true,
+                            false,
                             world,
                         )
                     }
@@ -1486,24 +1579,7 @@ impl WebViewBackend for MacWebView {
                     }
                 }
                 WebViewCommand::Evaluate { script, reply } => {
-                    let reply = RefCell::new(reply);
-                    let web = self.observer.ivars().web.clone();
-                    let completion =
-                        block2::RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
-                            let Some(reply) = reply.borrow_mut().take() else {
-                                return;
-                            };
-                            let result: ScriptResult = match error.as_ref() {
-                                Some(error) => Err(error.localizedDescription().to_string()),
-                                None => Ok(json(value.as_ref())),
-                            };
-                            let web = web.clone();
-                            zgx::native_view::post(move || {
-                                // The reply runs even if the controller went.
-                                let _ = web.upgrade();
-                                reply(result);
-                            });
-                        });
+                    let completion = script_completion(self.observer.ivars().web.clone(), reply);
                     let script = NSString::from_str(&script);
                     match &self.world {
                         Some(world) => self
@@ -1555,6 +1631,30 @@ impl WebViewBackend for MacWebView {
     }
     fn print(&self) {
         print_page(&self.view);
+    }
+    fn evaluate_in_frame(&self, frame: u64, script: String, reply: Box<dyn FnOnce(ScriptResult)>) {
+        let Some(info) = self.observer.frame(frame) else {
+            return reply(Err(format!(
+                "no frame {frame}: it sent no message since its page loaded"
+            )));
+        };
+        let completion = script_completion(self.observer.ivars().web.clone(), Some(reply));
+        let mtm = MainThreadMarker::from(&*self.view);
+        // SAFETY: WKWebView's evaluation (macOS 11) on the main thread, in a
+        // frame WebKit reported, which fails the completion if it is gone.
+        unsafe {
+            let world = match &self.world {
+                Some(world) => world.clone(),
+                None => WKContentWorld::pageWorld(mtm),
+            };
+            self.view
+                .evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                    &NSString::from_str(&script),
+                    Some(&info),
+                    &world,
+                    Some(&completion),
+                );
+        }
     }
     fn find(
         &self,
