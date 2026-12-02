@@ -172,6 +172,7 @@ pub(crate) struct WebSpec {
     pub on_new_window: Option<Function>,
     pub on_download: Option<Function>,
     pub on_dialog: Option<Function>,
+    pub on_choose_files: Option<Function>,
 }
 
 /// `ui.web(opts)`: a web view's controller, usable before and after its
@@ -7200,6 +7201,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 on_new_window: handler("on_new_window")?,
                 on_download: handler("on_download")?,
                 on_dialog: handler("on_dialog")?,
+                on_choose_files: handler("on_choose_files")?,
             };
             // What the constructor read is not a style.
             for key in [
@@ -7223,6 +7225,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                 "on_new_window",
                 "on_download",
                 "on_dialog",
+                "on_choose_files",
             ] {
                 table.raw_set(key, mlua::Value::Nil)?;
             }

@@ -1579,6 +1579,19 @@ declare extern type PageDialog with
 	-- Cancel: a confirm is false, a prompt null.
 	function cancel(self): ()
 end
+-- `on_choose_files`' file input: answer it once, now or later. One
+-- collected unanswered is cancelled.
+declare extern type FileChooser with
+	-- Several may be chosen.
+	multiple: boolean
+	-- A folder is asked for (`webkitdirectory`), not files.
+	folder: boolean
+	-- The input gets these: files the user picked (`ui.open_files`, a
+	-- folder's `file`), a folder the script holds, or a list of them; the
+	-- first alone where it takes one.
+	function choose(self, files: File | string | Folder | { File | string | Folder }): ()
+	function cancel(self): ()
+end
 declare extern type Web with
 	url: string
 	title: string
@@ -21787,6 +21800,9 @@ export type WebViewProps = {
 	-- The page's `alert`, `confirm` and `prompt`: answer them in place of
 	-- the window's own dialog, which shows without this.
 	on_dialog: ((d: PageDialog) -> ...unknown)?,
+	-- The page's file inputs: answer them (`f:choose`) in place of the
+	-- window's file dialog, which shows without this.
+	on_choose_files: ((f: FileChooser) -> ...unknown)?,
 }
 export type TerminalProps = {
 	-- Size and position.

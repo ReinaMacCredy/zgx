@@ -873,6 +873,26 @@ fn a_pages_file_input_asks_the_windows_file_dialog_and_always_hears_back() {
     executor.borrow_mut().tick();
     assert_eq!(replies.borrow().len(), 5);
     assert_eq!(replies.borrow()[4], None);
+    // The app's chooser, once set, answers in place of the dialog: later,
+    // one file where the input takes one, and dropped as a cancel.
+    let asked: Rc<RefCell<Vec<zgx::web_view::FileChooserResponder>>> = Rc::default();
+    let keep = asked.clone();
+    web.set_file_chooser(move |request, responder| {
+        assert!(!request.folder);
+        keep.borrow_mut().push(responder);
+    });
+    ask(false, false);
+    ask(true, false);
+    assert_eq!(replies.borrow().len(), 5, "answered later");
+    let mut held = std::mem::take(&mut *asked.borrow_mut());
+    held.remove(0).choose(vec![
+        PathBuf::from("/tmp/a.txt"),
+        PathBuf::from("/tmp/b.txt"),
+    ]);
+    drop(held);
+    assert_eq!(replies.borrow()[5], Some(vec![PathBuf::from("/tmp/a.txt")]));
+    assert_eq!(replies.borrow()[6], None);
+    assert_eq!(files.asked.borrow().len(), 3, "no dialog");
 }
 
 /// A page's find goes to its platform page, which answers it; with none

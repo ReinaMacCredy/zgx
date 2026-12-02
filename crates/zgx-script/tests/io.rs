@@ -920,6 +920,65 @@ return ui.column {
     assert_eq!(h.host.error().get(), None);
 }
 
+/// A page's file inputs are the script's (`on_choose_files`): answered
+/// with a file the user picked, never with one they didn't, and cancelled
+/// at once when the handler raises.
+#[test]
+fn a_pages_file_inputs_take_only_files_the_user_picked() {
+    use zgx::native_view::NativeContent;
+    let dir = dir("chooser");
+    let mut h = app(
+        &dir,
+        r#"
+local shown = ui.state("shown", "")
+local picked = nil
+local function note(s) shown:set(shown:get() .. s .. ";") end
+return ui.column {
+    ui.text { id = "label", function() return shown:get() end },
+    ui.button { id = "pick", w = 40, h = 20, "p", on_click = function()
+        ui.task(function()
+            picked = ui.open_files({}):await()[1]
+            note("picked")
+        end)
+    end },
+    ui.webview { id = "page", w = 100, h = 60, on_choose_files = function(f)
+        note(`asked {f.multiple} {f.folder}`)
+        if not f.multiple then error("nothing to give") end
+        note(`sneak {pcall(function() f:choose("/etc/hosts") end)}`)
+        f:choose({ picked })
+    end },
+}
+"#,
+        None,
+    );
+    h.ui.prepare_frame();
+    h.click("pick");
+    wait_for(&mut h, "picked;");
+    let node = h.find("page").unwrap();
+    let Some(NativeContent::Web(web)) = h.natives.content(node) else {
+        panic!("no page")
+    };
+    let answers: Rc<RefCell<Vec<Option<Vec<PathBuf>>>>> = Rc::default();
+    let ask = |multiple| {
+        let answers = answers.clone();
+        web.choose_files(multiple, false, move |files| {
+            answers.borrow_mut().push(files)
+        });
+    };
+    ask(true);
+    ask(false);
+    h.settle();
+    assert_eq!(
+        *answers.borrow(),
+        [Some(vec![dir.join("in.txt")]), None],
+        "the picked file; cancelled when the handler raised"
+    );
+    assert_eq!(
+        h.text("label"),
+        "picked;asked true false;sneak false;asked false false;"
+    );
+}
+
 /// A host whose page downloads may go, with no dialog, into `downloads`
 /// (`ScriptHost::download_dir`, unless `None`), and a plugin `peek.luau`
 /// with `grants`.

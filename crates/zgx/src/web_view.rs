@@ -730,6 +730,7 @@ type Listener = Rc<RefCell<dyn FnMut(&WebViewEvent)>>;
 type Policy = Rc<dyn Fn(&NavigationRequest) -> bool>;
 type DownloadHandler = Rc<dyn Fn(DownloadRequest, DownloadResponder)>;
 type DialogHandler = Rc<dyn Fn(DialogRequest, DialogResponder)>;
+type FileChooser = Rc<dyn Fn(FileChooserRequest, FileChooserResponder)>;
 struct Inner {
     id: u64,
     options: WebViewOptions,
@@ -750,6 +751,7 @@ struct Inner {
     chooser: RefCell<Option<Chooser>>,
     downloads: RefCell<Option<DownloadHandler>>,
     dialogs: RefCell<Option<DialogHandler>>,
+    files: RefCell<Option<FileChooser>>,
     chain: Cell<ScrollChain>,
 }
 /// The window's file dialogs and the component that waits on them, from
@@ -774,6 +776,40 @@ impl Drop for Reply {
         if let Some(reply) = self.0.take() {
             reply(None);
         }
+    }
+}
+/// A page's file input (`<input type=file>`) asking for files, for the app
+/// to answer in place of the window's file dialog
+/// ([`WebView::set_file_chooser`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FileChooserRequest {
+    /// Several may be chosen (`multiple`).
+    pub multiple: bool,
+    /// A folder is asked for (`webkitdirectory`), not files.
+    pub folder: bool,
+}
+/// Answers one [`FileChooserRequest`], once, on the UI thread, now or later.
+/// Dropping it unanswered cancels: the page's input gets nothing.
+pub struct FileChooserResponder {
+    reply: Reply,
+    multiple: bool,
+}
+impl FileChooserResponder {
+    /// The input gets `files` (the first alone where it takes one); none
+    /// is a cancel.
+    pub fn choose(self, mut files: Vec<std::path::PathBuf>) {
+        if !self.multiple {
+            files.truncate(1);
+        }
+        self.reply.give((!files.is_empty()).then_some(files));
+    }
+    /// The input gets nothing.
+    pub fn cancel(self) {}
+}
+impl std::fmt::Debug for FileChooserResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileChooserResponder")
     }
 }
 /// A web page's controller; clones share it.
@@ -840,14 +876,16 @@ impl WebView {
             chooser: RefCell::new(None),
             downloads: RefCell::new(None),
             dialogs: RefCell::new(None),
+            files: RefCell::new(None),
             chain: Cell::new(ScrollChain::default()),
         }))
     }
-    /// Files for the page's file input (`<input type=file>`), chosen in the
-    /// window's own file dialog (a sheet on macOS, the desktop portal's on
-    /// Linux): `reply` gets them, or `None` if the person cancelled or no
-    /// window shows the page. `multiple` lets several be chosen, `folder`
-    /// asks for a folder instead. For desktop hosts.
+    /// Files for the page's file input (`<input type=file>`), chosen by the
+    /// app's chooser ([`WebView::set_file_chooser`]) or else in the window's
+    /// own file dialog (a sheet on macOS, the desktop portal's on Linux):
+    /// `reply` gets them, or `None` if cancelled or no window shows the
+    /// page. `multiple` lets several be chosen, `folder` asks for a folder
+    /// instead. For desktop hosts.
     pub fn choose_files(
         &self,
         multiple: bool,
@@ -856,6 +894,13 @@ impl WebView {
     ) {
         use crate::platform::FilePicker;
         let reply = Reply(Some(Box::new(reply)));
+        let app = self.0.files.borrow().clone();
+        if let Some(app) = app {
+            return app(
+                FileChooserRequest { multiple, folder },
+                FileChooserResponder { reply, multiple },
+            );
+        }
         let chooser = self.0.chooser.borrow();
         let Some(Chooser { platform, tasks }) = &*chooser else {
             return reply.give(None);
@@ -1145,6 +1190,15 @@ impl WebView {
             Some(handler) => handler(request, responder),
             None => responder.cancel(),
         }
+    }
+    /// Choose the files for the page's file inputs in place of the window's
+    /// file dialog: `handler` gets each input's request and a responder.
+    /// Without one the window's dialog asks the person.
+    pub fn set_file_chooser(
+        &self,
+        handler: impl Fn(FileChooserRequest, FileChooserResponder) + 'static,
+    ) {
+        *self.0.files.borrow_mut() = Some(Rc::new(handler));
     }
     /// Answer the page's script dialogs (`alert`, `confirm`, `prompt`) in
     /// place of the window's own: `handler` gets each, and a responder the

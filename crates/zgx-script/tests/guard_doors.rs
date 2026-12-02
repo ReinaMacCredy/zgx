@@ -736,6 +736,41 @@ fn a_downloads_own_dialog_is_asked_for() {
     assert!(desktop.asked().is_empty(), "no dialog");
 }
 
+#[test]
+fn a_file_handed_to_a_page_is_asked_for() {
+    let (mut h, asked) = guarded(
+        r##"local said = ui.state("said", "")
+        local picked = nil
+        return ui.column {
+            ui.button { id = "pick", w = 20, h = 20, on_click = function()
+                ui.task(function()
+                    picked = ui.open_files({}):await()[1]
+                    said:set("picked")
+                end)
+            end },
+            ui.webview { id = "page", w = 100, h = 50, on_choose_files = function(f)
+                local ok = pcall(function() f:choose(picked) end)
+                said:set(if ok then "handed" else "refused")
+                f:cancel()
+            end },
+            ui.text { id = "said", "{said}" },
+        }"##,
+        |kind, _| kind != GuardKind::File,
+    );
+    let web = web_of(&mut h);
+    h.desktop.clone().unwrap().pick(["/tmp/zgx-guard/a.txt"]);
+    h.click("pick");
+    h.settle();
+    assert_eq!(h.text("said"), "picked");
+    let answer = Rc::new(RefCell::new(None));
+    let heard = answer.clone();
+    web.choose_files(false, false, move |files| *heard.borrow_mut() = Some(files));
+    h.settle();
+    assert_eq!(h.text("said"), "refused");
+    assert_eq!(*answer.borrow(), Some(None));
+    assert!(was_asked(&asked, GuardKind::File, "/tmp/zgx-guard/a.txt"));
+}
+
 /// A refused picture leaves nothing behind: allowed later (the person kept
 /// the template), the next load fetches it. Refused, it isn't left "loading",
 /// and what a picture that can't be shown does, it does.

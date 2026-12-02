@@ -2975,6 +2975,33 @@ fn web_view_of(spec: &crate::node::WebSpec, vm: &Rc<Vm>, low: &Rc<Lowering>) -> 
         }
         None => view,
     };
+    // The page's file inputs, the script's to answer; the window's file
+    // dialog without it (`WebView::set_file_chooser`).
+    let view = match spec.on_choose_files.clone() {
+        Some(on_choose) => {
+            let (web, vm) = (web.clone(), Rc::downgrade(vm));
+            view.on_mount(move |_| {
+                let vm = vm.clone();
+                web.set_file_chooser(move |request, responder| {
+                    let Some(vm) = vm.upgrade() else { return };
+                    let chooser = crate::io::FileChooserUd::new(request, responder);
+                    vm.runtime.clone().batch(|| {
+                        let f = match vm.lua.create_userdata(chooser) {
+                            Ok(f) => f,
+                            Err(e) => return vm.report(e),
+                        };
+                        if let Err(e) = vm.call::<()>(&on_choose, f.clone()) {
+                            if let Ok(f) = f.borrow::<crate::io::FileChooserUd>() {
+                                f.cancel();
+                            }
+                            vm.report(e);
+                        }
+                    });
+                });
+            })
+        }
+        None => view,
+    };
     let handlers = [
         spec.on_navigate.clone(),
         spec.on_load.clone(),

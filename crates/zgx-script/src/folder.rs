@@ -234,6 +234,10 @@ impl Drop for Folder {
     }
 }
 impl Folder {
+    /// Where it is on disk (canonical).
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
     /// The folder at `root` (canonical) as a script holds it.
     fn value(self) -> Value {
         Value::Element(crate::value::ElementHandle(Rc::new(

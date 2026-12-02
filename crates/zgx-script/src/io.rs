@@ -953,3 +953,72 @@ impl mlua::UserData for DownloadUd {
         });
     }
 }
+
+/// `on_choose_files`' `f`: a page's file input asking for files, the
+/// script's to answer once with files the user picked or a folder it holds
+/// (`f:choose(files)`), or not (`f:cancel()`). One collected unanswered is
+/// cancelled: a page reads no file the app didn't hand it.
+pub(crate) struct FileChooserUd {
+    request: zgx::web_view::FileChooserRequest,
+    responder: RefCell<Option<zgx::web_view::FileChooserResponder>>,
+}
+impl FileChooserUd {
+    pub(crate) fn new(
+        request: zgx::web_view::FileChooserRequest,
+        responder: zgx::web_view::FileChooserResponder,
+    ) -> Self {
+        Self {
+            request,
+            responder: RefCell::new(Some(responder)),
+        }
+    }
+    /// Cancelled now, unless answered already.
+    pub(crate) fn cancel(&self) {
+        self.responder.borrow_mut().take();
+    }
+}
+impl mlua::UserData for FileChooserUd {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("multiple", |_, f| Ok(f.request.multiple));
+        fields.add_field_method_get("folder", |_, f| Ok(f.request.folder));
+    }
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        // A file (`{ path, … }` or its path), a folder handle, or a list of
+        // them: each one the user picked, or a folder the script holds.
+        methods.add_method("choose", |lua, f, files: mlua::Value| {
+            let env = crate::node::env(lua)?;
+            if !env.grants.allows(&crate::Capability::Files) {
+                return Err(denied("f:choose", "Files"));
+            }
+            let items = match &files {
+                mlua::Value::Table(list) if !list.contains_key("path")? => {
+                    list.sequence_values()
+                        .collect::<mlua::Result<Vec<mlua::Value>>>()?
+                }
+                one => vec![one.clone()],
+            };
+            let mut paths = Vec::with_capacity(items.len());
+            for item in &items {
+                let path = match item {
+                    mlua::Value::UserData(ud) if ud.is::<crate::folder::FolderUd>() => ud
+                        .borrow::<crate::folder::FolderUd>()?
+                        .0
+                        .root()
+                        .to_path_buf(),
+                    file => chosen(&env.picked, file, "f:choose")?,
+                };
+                crate::rules::guard(lua, crate::GuardKind::File, &path.to_string_lossy())?;
+                paths.push(path);
+            }
+            let responder = f.responder.borrow_mut().take().ok_or_else(|| {
+                mlua::Error::runtime("f:choose: this file input was answered already")
+            })?;
+            responder.choose(paths);
+            Ok(())
+        });
+        methods.add_method("cancel", |_, f, ()| {
+            f.cancel();
+            Ok(())
+        });
+    }
+}
