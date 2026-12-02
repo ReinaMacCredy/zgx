@@ -2945,7 +2945,10 @@ fn web_view_of(spec: &crate::node::WebSpec, vm: &Rc<Vm>, low: &Rc<Lowering>) -> 
                 });
             })
         }
-        None => view,
+        None => {
+            let web = web.clone();
+            view.on_mount(move |_| web.clear_download_handler())
+        }
     };
     // The page's script dialogs, the script's to answer; the window's own
     // without it (`WebView::set_dialog_handler`).
@@ -2973,7 +2976,10 @@ fn web_view_of(spec: &crate::node::WebSpec, vm: &Rc<Vm>, low: &Rc<Lowering>) -> 
                 });
             })
         }
-        None => view,
+        None => {
+            let web = web.clone();
+            view.on_mount(move |_| web.clear_dialog_handler())
+        }
     };
     // The page's file inputs, the script's to answer; the window's file
     // dialog without it (`WebView::set_file_chooser`).
@@ -3000,7 +3006,10 @@ fn web_view_of(spec: &crate::node::WebSpec, vm: &Rc<Vm>, low: &Rc<Lowering>) -> 
                 });
             })
         }
-        None => view,
+        None => {
+            let web = web.clone();
+            view.on_mount(move |_| web.clear_file_chooser())
+        }
     };
     let handlers = [
         spec.on_navigate.clone(),

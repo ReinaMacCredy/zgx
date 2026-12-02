@@ -4213,13 +4213,17 @@ fn a_pages_dialogs_are_the_scripts_to_answer() {
     let mut h = Harness::inline(
         r##"local log = ui.state("log", "")
         local held = nil
+        local web = ui.web {}
+        local shown = ui.state("shown", "handled")
         return ui.column {
-            ui.webview { id = "page", w = 100, h = 50, on_dialog = function(d)
+            ui.switch(shown, { bare = ui.webview { id = "bare", web = web, w = 100, h = 50 },
+            handled = ui.webview { id = "page", web = web, w = 100, h = 50, on_dialog = function(d)
                 log:set(log:get() .. `{d.kind} {d.message} [{d.default_text}] {d.origin};`)
                 if d.kind == "prompt" then d:ok(d.default_text .. "!")
                 elseif d.kind == "confirm" then held = d
                 else error("no answer") end
-            end },
+            end } }),
+            ui.button { id = "unhandled", w = 20, h = 20, on_click = function() shown:set("bare") end },
             ui.button { id = "answer", w = 20, h = 20, on_click = function() held:ok() end },
             ui.text { "{log}", id = "log" },
         }"##,
@@ -4251,6 +4255,11 @@ fn a_pages_dialogs_are_the_scripts_to_answer() {
         h.text("log"),
         "prompt Name? [Ada] https://a.test;confirm Sure? [] https://a.test;alert Hi [] https://a.test;"
     );
+    // The same page shown again without a handler: the window's own dialog.
+    h.click("unhandled");
+    h.settle();
+    assert!(h.find("bare").is_some());
+    assert!(ask(DialogKind::Alert, "Again", "").is_some());
 }
 
 #[test]

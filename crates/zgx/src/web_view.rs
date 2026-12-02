@@ -800,6 +800,8 @@ struct Inner {
     downloads: RefCell<Option<DownloadHandler>>,
     dialogs: RefCell<Option<DialogHandler>>,
     files: RefCell<Option<FileChooser>>,
+    /// Hosts' answers the app's handlers hold: cancelled as the page goes.
+    waiting: RefCell<Vec<Weak<dyn Waiting>>>,
     chain: Cell<ScrollChain>,
 }
 /// The window's file dialogs and the component that waits on them, from
@@ -807,6 +809,30 @@ struct Inner {
 struct Chooser {
     platform: Rc<crate::platform::PlatformService>,
     tasks: crate::compose::Tasks,
+}
+/// A host's answer an app's handler holds (`WebView::held`).
+type Deliver<T> = RefCell<Option<Box<dyn FnOnce(Option<T>)>>>;
+trait Waiting {
+    fn waiting(&self) -> bool;
+    fn cancel(&self);
+}
+impl<T> Waiting for Deliver<T> {
+    fn waiting(&self) -> bool {
+        self.borrow().is_some()
+    }
+    fn cancel(&self) {
+        let deliver = self.borrow_mut().take();
+        if let Some(deliver) = deliver {
+            deliver(None);
+        }
+    }
+}
+/// Gives every answer still waiting `None`, before the page goes.
+fn cancel_waiting(waiting: &RefCell<Vec<Weak<dyn Waiting>>>) {
+    let kept = std::mem::take(&mut *waiting.borrow_mut());
+    for held in kept.iter().filter_map(Weak::upgrade) {
+        held.cancel();
+    }
 }
 /// A reply that's given once: `None` if dropped unanswered (the node went
 /// first), as a page's file input must hear back.
@@ -925,6 +951,7 @@ impl WebView {
             downloads: RefCell::new(None),
             dialogs: RefCell::new(None),
             files: RefCell::new(None),
+            waiting: RefCell::new(Vec::new()),
             chain: Cell::new(ScrollChain::default()),
         }))
     }
@@ -941,14 +968,15 @@ impl WebView {
         reply: impl FnOnce(Option<Vec<std::path::PathBuf>>) + 'static,
     ) {
         use crate::platform::FilePicker;
-        let reply = Reply(Some(Box::new(reply)));
         let app = self.0.files.borrow().clone();
         if let Some(app) = app {
+            let reply = Reply(Some(Box::new(self.held(Box::new(reply)))));
             return app(
                 FileChooserRequest { multiple, folder },
                 FileChooserResponder { reply, multiple },
             );
         }
+        let reply = Reply(Some(Box::new(reply)));
         let chooser = self.0.chooser.borrow();
         let Some(Chooser { platform, tasks }) = &*chooser else {
             return reply.give(None);
@@ -1306,10 +1334,44 @@ impl WebView {
         let handler = self.0.dialogs.borrow().clone();
         match handler {
             Some(handler) => {
-                handler(request, responder);
+                let mut responder = responder;
+                if let Some(deliver) = responder.0.take() {
+                    handler(request, DialogResponder::new(self.held(deliver)));
+                }
                 None
             }
             None => Some(responder),
+        }
+    }
+    /// The window's own dialogs again (`set_dialog_handler` undone).
+    pub fn clear_dialog_handler(&self) {
+        self.0.dialogs.borrow_mut().take();
+    }
+    /// The window's own file dialog again (`set_file_chooser` undone).
+    pub fn clear_file_chooser(&self) {
+        self.0.files.borrow_mut().take();
+    }
+    /// Downloads cancelled again (`set_download_handler` undone).
+    pub fn clear_download_handler(&self) {
+        self.0.downloads.borrow_mut().take();
+    }
+    /// `deliver`, for an app's handler to answer once, now or later; a
+    /// page that goes first (`detach`) gets `None` then, and the app's late
+    /// answer goes nowhere.
+    fn held<T: 'static>(
+        &self,
+        deliver: Box<dyn FnOnce(Option<T>)>,
+    ) -> impl FnOnce(Option<T>) + 'static {
+        let slot: Rc<Deliver<T>> = Rc::new(RefCell::new(Some(deliver)));
+        let mut waiting = self.0.waiting.borrow_mut();
+        waiting.retain(|kept| kept.upgrade().is_some_and(|kept| kept.waiting()));
+        let weak: Weak<dyn Waiting> = Rc::downgrade(&slot) as Weak<Deliver<T>>;
+        waiting.push(weak);
+        move |answer| {
+            let deliver = slot.borrow_mut().take();
+            if let Some(deliver) = deliver {
+                deliver(answer);
+            }
         }
     }
     /// Open Web Inspector, when [`WebViewOptions::inspectable`].
@@ -1377,6 +1439,7 @@ impl WebView {
     pub fn detach(&self) -> Option<Rc<dyn WebViewBackend>> {
         let backend = self.0.backend.borrow_mut().take();
         self.0.attached.set(false);
+        cancel_waiting(&self.0.waiting);
         backend
     }
     /// The platform page, while one is attached.
@@ -1407,6 +1470,7 @@ impl WebView {
 impl Drop for Inner {
     fn drop(&mut self) {
         // Pages go with their controller; the backend's own drop removes the view.
+        cancel_waiting(&self.waiting);
         self.backend.get_mut().take();
     }
 }
@@ -1793,6 +1857,32 @@ mod tests {
             *answers.borrow(),
             [Some("Grace".into()), Some("Linus".into()), None],
             "answered later, and cancelled when dropped"
+        );
+        // Held past the page: cancelled as it goes, and a late answer goes nowhere.
+        assert!(
+            web.dialog(request(DialogKind::Prompt), responder(&answers))
+                .is_none()
+        );
+        let files = Rc::new(RefCell::new(Vec::new()));
+        let held_files = Rc::new(RefCell::new(None));
+        let keep_files = held_files.clone();
+        web.set_file_chooser(move |_, responder| *keep_files.borrow_mut() = Some(responder));
+        let got = files.clone();
+        web.choose_files(false, false, move |answer| got.borrow_mut().push(answer));
+        drop(web.detach());
+        assert_eq!(answers.borrow().len(), 4);
+        assert_eq!(answers.borrow()[3], None, "the page went first");
+        assert_eq!(*files.borrow(), [None]);
+        kept.borrow_mut().take().unwrap().ok("late");
+        let late = held_files.borrow_mut().take().unwrap();
+        late.choose(vec!["/late".into()]);
+        assert_eq!(answers.borrow().len(), 4);
+        assert_eq!(files.borrow().len(), 1);
+        web.clear_dialog_handler();
+        assert!(
+            web.dialog(request(DialogKind::Alert), responder(&answers))
+                .is_some(),
+            "cleared: the host's own dialog again"
         );
     }
 }
