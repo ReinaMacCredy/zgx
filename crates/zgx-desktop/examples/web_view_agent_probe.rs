@@ -94,6 +94,12 @@ fn check(step: &str, value: &serde_json::Value) -> Result<(), String> {
             "one frame number for both hellos, the iframe's origin, the app's world, \
              and an error for a frame not kept",
         ),
+        "moved" => expect(
+            value["new"] != value["old"]
+                && value["stale"].is_string()
+                && value["origin"] == "probe://third",
+            "a new number once the iframe shows another origin, and none for the old one",
+        ),
         "snapshots" => expect(
             value["visible"]["pixel"] == "0,0,255,255"
                 && value["visible"]["width"].as_u64() >= Some(200)
@@ -106,7 +112,7 @@ fn check(step: &str, value: &serde_json::Value) -> Result<(), String> {
         _ => Err(format!("no step {step}")),
     }
 }
-const STEPS: [&str; 5] = ["top", "plain", "files", "frames", "snapshots"];
+const STEPS: [&str; 6] = ["top", "plain", "files", "frames", "moved", "snapshots"];
 
 /// A snapshot as the probe checks it: its size and its pixel at (5, 5).
 fn shot(result: &zgx::web_view::SnapshotResult) -> serde_json::Value {
@@ -133,7 +139,7 @@ fn page(runtime: &zgx::reactive::Runtime, isolated: Option<Vec<UserScript>>) -> 
         let body = match host {
             "files" => FILES,
             "frames" => FRAMES,
-            "other" => OTHER,
+            "other" | "third" => OTHER,
             _ => DIALOGS,
         };
         responder.respond(SchemeResponse {
@@ -227,8 +233,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The iframe's hellos: its frame number each time, then a script
             // run there by that number, and by one never kept.
             let hellos = Rc::new(RefCell::new(Vec::new()));
+            // The iframe's number before it moves to another origin.
+            let moved = Rc::new(Cell::new(None::<u64>));
             let heard = [&top, &plain, &files, &frames].map(|web| {
-                let (finish, hellos) = (finish.clone(), hellos.clone());
+                let (finish, hellos, moved) = (finish.clone(), hellos.clone(), moved.clone());
                 let page = web.downgrade();
                 web.on_event(move |event| {
                     let WebViewEvent::Message {
@@ -247,6 +255,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     match step {
                         "files-ready" => web.run_js("document.getElementById('f').click()"),
+                        "hello" if !main_frame && value["host"] == "third" => {
+                            let Some(old) = moved.take() else { return };
+                            let (new, finish) = (*frame, finish.clone());
+                            let stale = Rc::new(RefCell::new(serde_json::Value::Null));
+                            let kept = stale.clone();
+                            web.evaluate_js_in_frame(old, "1", move |result| {
+                                *kept.borrow_mut() = match result {
+                                    Ok(value) => serde_json::Value::String(format!("ran: {value}")),
+                                    Err(error) => serde_json::Value::String(error),
+                                };
+                            });
+                            web.evaluate_js_in_frame(new, "location.origin", move |result| {
+                                let origin: serde_json::Value = result
+                                    .ok()
+                                    .and_then(|json| serde_json::from_str(&json).ok())
+                                    .unwrap_or_default();
+                                println!("MOVED {old} {new} {origin} stale {}", stale.borrow());
+                                let value = serde_json::json!({
+                                    "old": old,
+                                    "new": new,
+                                    "origin": origin,
+                                    "stale": stale.borrow().clone(),
+                                });
+                                finish("moved", &value);
+                            });
+                        }
                         "hello" if !main_frame => {
                             hellos.borrow_mut().push(*frame);
                             if hellos.borrow().len() < 2 {
@@ -261,7 +295,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     Err(error) => serde_json::Value::String(error),
                                 };
                             });
-                            let finish = finish.clone();
+                            let (finish, moving, navigate) =
+                                (finish.clone(), moved.clone(), web.clone());
                             web.evaluate_js_in_frame(
                                 last,
                                 "({ origin: location.origin, page: typeof window.pageSecret, \
@@ -281,6 +316,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         "stale": stale.borrow().clone(),
                                     });
                                     finish("frames", &value);
+                                    moving.set(Some(last));
+                                    navigate.evaluate_js_in_frame(
+                                        last,
+                                        "location.href = 'probe://third/'; 1",
+                                        |_| {},
+                                    );
                                 },
                             );
                         }

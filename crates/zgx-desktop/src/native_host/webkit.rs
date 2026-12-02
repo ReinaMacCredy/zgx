@@ -229,6 +229,12 @@ fn webkit_frame_id(frame: &WKFrameInfo) -> Option<u64> {
         None
     }
 }
+/// What tells `frame` from the page's others: WebKit's own id, else the
+/// top frame's 0; none for another frame without WebKit's id.
+fn frame_key(frame: &WKFrameInfo) -> Option<u64> {
+    // SAFETY: a getter of a frame WebKit passed, on the main thread.
+    webkit_frame_id(frame).or_else(|| unsafe { frame.isMainFrame() }.then_some(0))
+}
 /// The origin of a frame that posted a message or opened a dialog:
 /// `https://example.com`, `myapp://settings` (a port only when it is not
 /// the scheme's own).
@@ -521,9 +527,10 @@ pub(crate) struct ObserverState {
     /// progress (observed), and what hears how it goes.
     downloads: RefCell<Vec<Saving>>,
     /// The frames that last sent messages, oldest first, to evaluate in:
-    /// WebKit's own id where it gives one, the number the app knows, and
-    /// the frame. The page's own until its next commit.
-    frames: RefCell<std::collections::VecDeque<(Option<u64>, u64, Retained<WKFrameInfo>)>>,
+    /// its key (`frame_key`), the number the app knows, its origin then,
+    /// and the frame. The page's own until its next commit; a frame's until
+    /// it navigates.
+    frames: RefCell<std::collections::VecDeque<(Option<u64>, u64, String, Retained<WKFrameInfo>)>>,
     next_frame: Cell<u64>,
 }
 /// How many of a page's frames are kept to evaluate in (`ObserverState::frames`).
@@ -611,6 +618,14 @@ define_class!(
                 let has: bool = msg_send![action, respondsToSelector: sel!(shouldPerformDownload)];
                 has && action.shouldPerformDownload()
             };
+            if allowed
+                // SAFETY: a getter of the action WebKit passes, nil-checked.
+                && let Some(frame) = unsafe { action.targetFrame() }
+                // SAFETY: a getter of that frame, on the main thread.
+                && !unsafe { frame.isMainFrame() }
+            {
+                self.forget(&frame);
+            }
             decision.call((match (allowed, download) {
                 (false, _) => WKNavigationActionPolicy::Cancel,
                 (true, true) => WKNavigationActionPolicy::Download,
@@ -837,7 +852,7 @@ define_class!(
             // SAFETY: as above: getters on the message, each result retained.
             let frame = unsafe { message.frameInfo() };
             let (origin, main_frame) = (origin_of(&frame), unsafe { frame.isMainFrame() });
-            let frame = self.remember(&frame);
+            let frame = self.remember(&frame, &origin);
             self.post(move |web| {
                 web.emit(WebViewEvent::Message {
                     body,
@@ -1009,20 +1024,29 @@ fn finish_scheme_task(id: u64, response: Option<SchemeResponse>) {
 
 impl Observer {
     /// The number `frame` goes by (`WebViewEvent::Message`'s), kept to
-    /// evaluate in: the one it had while WebKit says it is the same frame.
-    fn remember(&self, frame: &WKFrameInfo) -> u64 {
-        let key = webkit_frame_id(frame);
+    /// evaluate in: the one it had while it is the same frame showing the
+    /// same origin, a new one once it shows another.
+    fn remember(&self, frame: &WKFrameInfo, origin: &str) -> u64 {
+        let key = frame_key(frame);
         let mut frames = self.ivars().frames.borrow_mut();
-        let known = key.and_then(|key| frames.iter().position(|(k, ..)| *k == Some(key)));
-        let id = match known.and_then(|at| frames.remove(at)) {
-            Some((_, id, _)) => id,
-            None => {
-                let id = self.ivars().next_frame.get() + 1;
-                self.ivars().next_frame.set(id);
-                id
-            }
-        };
-        frames.push_back((key, id, frame.retain()));
+        let mut same = None;
+        if key.is_some() {
+            frames.retain(|(k, id, was, _)| {
+                if *k != key {
+                    return true;
+                }
+                if was == origin {
+                    same = Some(*id);
+                }
+                false
+            });
+        }
+        let id = same.unwrap_or_else(|| {
+            let id = self.ivars().next_frame.get() + 1;
+            self.ivars().next_frame.set(id);
+            id
+        });
+        frames.push_back((key, id, origin.to_owned(), frame.retain()));
         if frames.len() > KEPT_FRAMES {
             frames.pop_front();
         }
@@ -1033,8 +1057,14 @@ impl Observer {
         let frames = self.ivars().frames.borrow();
         frames
             .iter()
-            .find(|(_, known, _)| *known == id)
+            .find(|(_, known, ..)| *known == id)
             .map(|(.., frame)| frame.clone())
+    }
+    /// `frame` navigates: the numbers it went by no longer reach it. A
+    /// frame with no key of its own takes every other such frame's along.
+    fn forget(&self, frame: &WKFrameInfo) {
+        let key = frame_key(frame);
+        self.ivars().frames.borrow_mut().retain(|(k, ..)| *k != key);
     }
     /// The download `download` ended: no longer observed, out of the list.
     fn saved(&self, download: &WKDownload) -> Option<Saving> {
@@ -1729,7 +1759,7 @@ impl WebViewBackend for MacWebView {
     fn evaluate_in_frame(&self, frame: u64, script: String, reply: Box<dyn FnOnce(ScriptResult)>) {
         let Some(info) = self.observer.frame(frame) else {
             return reply(Err(format!(
-                "no frame {frame}: it sent no message since its page loaded"
+                "no frame {frame}: it sent no message since it or its page loaded"
             )));
         };
         let completion = script_completion(self.observer.ivars().web.clone(), Some(reply));

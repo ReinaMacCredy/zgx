@@ -531,8 +531,10 @@ pub enum WebViewEvent {
         /// Sent by the top frame, not an iframe.
         main_frame: bool,
         /// The sending frame, to evaluate in ([`WebView::evaluate_js_in_frame`]):
-        /// one number for a frame's messages while its document lasts; 0
-        /// where the platform can't target a frame.
+        /// one number for a frame's messages until it navigates, when the old
+        /// number stops reaching it; 0 where the platform can't target a
+        /// frame. (macOS without zgx-desktop's `private-api`: the top frame
+        /// keeps its number, an iframe's every message has one of its own.)
         frame: u64,
     },
     /// A page asked to open a window (see [`WebViewOptions::new_windows`]);
