@@ -1,7 +1,7 @@
 //! What an app needs to drive a page for an agent, on a real web view
 //! (WKWebView on macOS): the page's script dialogs answered by the app, its
-//! file input given a file by the app, and a script run in a cross-origin
-//! iframe, in the app's own world.
+//! file input given a file by the app, a script run in a cross-origin
+//! iframe, in the app's own world, and snapshots of the page's pixels.
 //!
 //! `ZGX_OFFSCREEN=1 cargo run -p zgx-desktop --example web_view_agent_probe`
 //! opens pages the app serves (`probe://<step>/`), one per step:
@@ -14,7 +14,9 @@
 //!   wrote, `FILES <multiple> <folder>` printed;
 //! - `frames`: an iframe from `probe://other/`, which says hello twice from
 //!   the app's world; the app evaluates there by the frame it named,
-//!   `FRAME …` printed.
+//!   `FRAME …` printed;
+//! - `snapshots`: once `plain` (blue, a red square at (100, 100)) is done,
+//!   what it shows and a 50 × 40 part inside the square, `SNAPSHOT <what> <w>x<h> <r,g,b,a at (5, 5)>` printed.
 //!
 //! It prints `PAGE <json>` for each message, then `AGENT_DONE` and exits
 //! (non-zero, after `AGENT_FAIL <why>`, when a check fails or nothing came
@@ -35,6 +37,7 @@ use zgx_desktop::{Application, WindowOptions};
 
 const DIALOGS: &str = r#"<!doctype html><meta charset="utf-8"><title>probe</title>
 <body style="margin:0;background:#0000ff">
+<div style="position:absolute;left:100px;top:100px;width:60px;height:60px;background:#ff0000"></div>
 <script>
 addEventListener("load", () => {
   const name = prompt("Name?", "Ada");
@@ -91,10 +94,35 @@ fn check(step: &str, value: &serde_json::Value) -> Result<(), String> {
             "one frame number for both hellos, the iframe's origin, the app's world, \
              and an error for a frame not kept",
         ),
+        "snapshots" => expect(
+            value["visible"]["pixel"] == "0,0,255,255"
+                && value["visible"]["width"].as_u64() >= Some(200)
+                && value["part"]["pixel"] == "255,0,0,255"
+                && value["part"]["width"].as_u64() >= Some(50)
+                && value["part"]["width"].as_u64() < value["visible"]["width"].as_u64()
+                && value["whole"].is_string(),
+            "the page's blue, a part over its red square at (100, 100), and no whole page",
+        ),
         _ => Err(format!("no step {step}")),
     }
 }
-const STEPS: [&str; 4] = ["top", "plain", "files", "frames"];
+const STEPS: [&str; 5] = ["top", "plain", "files", "frames", "snapshots"];
+
+/// A snapshot as the probe checks it: its size and its pixel at (5, 5).
+fn shot(result: &zgx::web_view::SnapshotResult) -> serde_json::Value {
+    match result {
+        Ok(image) => {
+            let at = ((5 * image.width() + 5) * 4) as usize;
+            let p = &image.pixels()[at..at + 4];
+            serde_json::json!({
+                "width": image.width(),
+                "height": image.height(),
+                "pixel": format!("{},{},{},{}", p[0], p[1], p[2], p[3]),
+            })
+        }
+        Err(error) => serde_json::Value::String(error.clone()),
+    }
+}
 
 fn page(runtime: &zgx::reactive::Runtime, isolated: Option<Vec<UserScript>>) -> WebView {
     let pages = SchemeHandler::new("probe", |request, responder| {
@@ -257,6 +285,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                         "hello" => {}
+                        "plain" => {
+                            finish("plain", &value);
+                            let shots = Rc::new(RefCell::new(serde_json::Map::new()));
+                            let snapped = |name: &'static str| {
+                                let (shots, finish) = (shots.clone(), finish.clone());
+                                move |result: zgx::web_view::SnapshotResult| {
+                                    let taken = shot(&result);
+                                    println!("SNAPSHOT {name} {taken}");
+                                    shots.borrow_mut().insert(name.into(), taken);
+                                    if shots.borrow().len() == 3 {
+                                        finish("snapshots", &shots.borrow().clone().into());
+                                    }
+                                }
+                            };
+                            web.snapshot(zgx::web_view::SnapshotArea::Visible, snapped("visible"));
+                            web.snapshot(zgx::web_view::SnapshotArea::FullPage, snapped("whole"));
+                            let part = zgx::scene::Rect {
+                                x: 100.,
+                                y: 100.,
+                                width: 50.,
+                                height: 40.,
+                            };
+                            web.snapshot_rect(part, snapped("part"));
+                        }
                         step => finish(step, &value),
                     }
                 })

@@ -990,6 +990,31 @@ fn png(_: &zgx::image::ImageData) -> Result<Vec<u8>, zgx_gpu::GpuError> {
         "zgx-script is built without `png`".into(),
     ))
 }
+/// `image` as a PNG in base64 (`web:snapshot_png`), its pixels straight
+/// as PNG keeps them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn png_base64(image: &zgx::image::ImageData) -> Result<String, String> {
+    let straight;
+    let image = if image.is_premultiplied() {
+        let mut pixels = image.pixels().to_vec();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = u16::from(pixel[3]);
+            if alpha != 0 && alpha != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
+            }
+        }
+        straight = zgx::image::ImageData::new(image.width(), image.height(), pixels)
+            .map_err(str::to_string)?;
+        &straight
+    } else {
+        image
+    };
+    png(image)
+        .map(|bytes| base64(&bytes))
+        .map_err(|error| error.0)
+}
 /// `bytes` in base64 (RFC 4648, padded): what an MCP image's data is.
 fn base64(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1041,4 +1066,25 @@ fn gradient_transform(options: Option<&Table>) -> mlua::Result<Affine> {
         ));
     };
     Ok(Affine { a, b, c, d, tx, ty })
+}
+
+#[cfg(all(test, feature = "png", not(target_arch = "wasm32")))]
+mod png_tests {
+    #[test]
+    fn a_snapshots_png_keeps_its_pixels_straight() {
+        // Half-transparent red, premultiplied: 128 of 255 red at alpha 128.
+        let image = zgx::image::ImageData::new_premultiplied(1, 1, vec![128, 0, 0, 128]).unwrap();
+        let png = crate::b64::decode(
+            super::png_base64(&image).unwrap().as_bytes(),
+            1 << 20,
+            "png",
+        )
+        .unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(pixels[..4], [255, 0, 0, 128]);
+    }
 }

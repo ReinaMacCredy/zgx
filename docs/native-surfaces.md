@@ -42,6 +42,7 @@ A web view (`zgx::web_view`, `ui.webview`) is the platform's own page, laid out 
 | File inputs (`<input type=file>`) | the app's (`WebView::set_file_chooser`, Luau `on_choose_files`), else the window's file dialog, a sheet | WebView2's picker | the app's, else the window's file dialog (the desktop portal's, or zenity's) |
 | Printing (`WebView::print`, the page's `window.print()`) | the print panel, a sheet on the window | WebView2's print preview | GTK's print dialog, transient for the window on X11 |
 | Evaluating in an iframe (`WebView::evaluate_js_in_frame`, Luau `web:eval_in`) | the frame that sent a message, cross-origin ones too, in the app's world when isolated | none: says it can't | none: says it can't |
+| Snapshots (`WebView::snapshot`, `snapshot_rect`, Luau `web:snapshot`, `web:snapshot_png`) | what shows, or a part of it (`takeSnapshotWithConfiguration`); the whole page not | none: says it can't | none: says it can't |
 | Find in page (`WebView::find`) | WebKit's, without a count of matches | WebView2's, counting matches; its own find bar and browser keys off | WebKit's, counting matches (up to 1,000) |
 | Missing engine | — | placeholder | placeholder (the library is opened as the first page shows) |
 

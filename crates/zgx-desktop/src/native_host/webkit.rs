@@ -254,6 +254,67 @@ fn full_screen_key(view: &WKWebView) -> Option<&'static &'static str> {
     let has: bool = unsafe { msg_send![view, respondsToSelector: sel!(fullscreenState)] };
     has.then_some(&"fullscreenState")
 }
+/// A snapshot's pixels: `image` drawn at `scale` into an RGBA bitmap of our
+/// own (premultiplied, as AppKit's bitmaps are).
+fn snapshot_pixels(image: &objc2_app_kit::NSImage, scale: f64) -> zgx::web_view::SnapshotResult {
+    let size = image.size();
+    let (width, height) = (
+        (size.width * scale).round() as isize,
+        (size.height * scale).round() as isize,
+    );
+    if width <= 0 || height <= 0 {
+        return Err("the snapshot is empty".into());
+    }
+    // SAFETY: AppKit on the main thread: a bitmap rep owning its buffer
+    // (`width * 4` bytes a row, 8-bit RGBA), drawn into through a graphics
+    // context of its own, which is restored before reading the buffer.
+    unsafe {
+        let rep: Option<Retained<objc2_app_kit::NSBitmapImageRep>> = msg_send![
+            objc2_app_kit::NSBitmapImageRep::alloc(),
+            initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>(),
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8isize,
+            samplesPerPixel: 4isize,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: &*NSString::from_str("NSDeviceRGBColorSpace"),
+            bytesPerRow: width * 4,
+            bitsPerPixel: 32isize
+        ];
+        let Some(rep) = rep else {
+            return Err("AppKit made no bitmap for the snapshot".into());
+        };
+        let context: Option<Retained<AnyObject>> = msg_send![
+            objc2::class!(NSGraphicsContext),
+            graphicsContextWithBitmapImageRep: &*rep
+        ];
+        let _: () = msg_send![objc2::class!(NSGraphicsContext), saveGraphicsState];
+        let _: () =
+            msg_send![objc2::class!(NSGraphicsContext), setCurrentContext: context.as_deref()];
+        let target = NSRect::new(
+            objc2_foundation::NSPoint::new(0., 0.),
+            objc2_foundation::NSSize::new(width as f64, height as f64),
+        );
+        // NSCompositingOperationCopy, the whole image.
+        let _: () = msg_send![
+            image,
+            drawInRect: target,
+            fromRect: NSRect::ZERO,
+            operation: 1usize,
+            fraction: 1f64
+        ];
+        let _: () = msg_send![objc2::class!(NSGraphicsContext), restoreGraphicsState];
+        let data: *mut u8 = msg_send![&*rep, bitmapData];
+        if data.is_null() {
+            return Err("the snapshot's bitmap has no pixels".into());
+        }
+        let bytes = std::slice::from_raw_parts(data, (width * height * 4) as usize).to_vec();
+        zgx::image::ImageData::new_premultiplied(width as u32, height as u32, bytes)
+            .map(std::sync::Arc::new)
+            .map_err(|_| "the snapshot had no pixels".into())
+    }
+}
 /// An element of the page is full screen, or going to be.
 fn full_screen(view: &WKWebView) -> bool {
     if full_screen_key(view).is_none() {
@@ -1267,6 +1328,39 @@ pub(crate) struct MacWebView {
 /// A page's HTML and its base URL.
 type Html = (Retained<NSString>, Option<Retained<NSURL>>);
 impl MacWebView {
+    /// What the page shows, or its part `configuration` says, to `reply`.
+    fn take_snapshot(
+        &self,
+        configuration: Option<&AnyObject>,
+        reply: Box<dyn FnOnce(zgx::web_view::SnapshotResult)>,
+    ) {
+        let scale = self
+            .view
+            .window()
+            .map_or(2., |window| window.backingScaleFactor());
+        let reply = Cell::new(Some(reply));
+        let done = block2::RcBlock::new(
+            move |image: *mut objc2_app_kit::NSImage, error: *mut NSError| {
+                let Some(reply) = reply.take() else { return };
+                // SAFETY: the image or error WebKit passes, on the main thread.
+                let result = match unsafe { (image.as_ref(), error.as_ref()) } {
+                    (Some(image), _) => snapshot_pixels(image, scale),
+                    (None, Some(error)) => Err(error.localizedDescription().to_string()),
+                    (None, None) => Err("WebKit took no snapshot".into()),
+                };
+                zgx::native_view::post(move || reply(result));
+            },
+        );
+        // SAFETY: `takeSnapshotWithConfiguration:completionHandler:` (macOS
+        // 10.13) on the main thread; a nil configuration takes what shows.
+        unsafe {
+            let _: () = msg_send![
+                &*self.view,
+                takeSnapshotWithConfiguration: configuration,
+                completionHandler: &*done
+            ];
+        }
+    }
     pub fn new(web: &WebView, mtm: MainThreadMarker) -> Self {
         let options = web.options().clone();
         let observer = Observer::new(web, mtm);
@@ -1687,6 +1781,39 @@ impl WebViewBackend for MacWebView {
                 &done,
             );
         }
+    }
+    fn snapshot(
+        &self,
+        area: zgx::web_view::SnapshotArea,
+        reply: Box<dyn FnOnce(zgx::web_view::SnapshotResult)>,
+    ) {
+        // WKWebView snapshots what it shows; a whole page beyond it isn't drawn.
+        if area == zgx::web_view::SnapshotArea::FullPage {
+            reply(Err(
+                "WKWebView can't take a snapshot of the whole page".into()
+            ));
+            return;
+        }
+        self.take_snapshot(None, reply);
+    }
+    fn snapshot_rect(
+        &self,
+        rect: zgx::scene::Rect,
+        reply: Box<dyn FnOnce(zgx::web_view::SnapshotResult)>,
+    ) {
+        // SAFETY: a new `WKSnapshotConfiguration` (macOS 10.13), its `rect`
+        // in the view's points, on the main thread.
+        let configuration: Retained<AnyObject> = unsafe {
+            let configuration: Retained<AnyObject> =
+                msg_send![objc2::class!(WKSnapshotConfiguration), new];
+            let rect = NSRect::new(
+                objc2_foundation::NSPoint::new(f64::from(rect.x), f64::from(rect.y)),
+                objc2_foundation::NSSize::new(f64::from(rect.width), f64::from(rect.height)),
+            );
+            let _: () = msg_send![&*configuration, setRect: rect];
+            configuration
+        };
+        self.take_snapshot(Some(&configuration), reply);
     }
     fn clear_site_data(&self, url: &str, done: Box<dyn FnOnce(Result<usize, String>)>) {
         let Some(host) = zgx::web_view::site_host(url) else {

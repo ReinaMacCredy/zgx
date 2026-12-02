@@ -4042,6 +4042,25 @@ impl zgx::web_view::WebViewBackend for Page {
             .push(format!("EvaluateInFrame({frame}, {script:?})"));
         zgx::native_view::post(move || reply(Ok(r#""framed""#.into())));
     }
+    fn snapshot(
+        &self,
+        area: zgx::web_view::SnapshotArea,
+        reply: Box<dyn FnOnce(zgx::web_view::SnapshotResult)>,
+    ) {
+        self.0.borrow_mut().push(format!("Snapshot({area:?})"));
+        reply(Ok(std::sync::Arc::new(
+            zgx::image::ImageData::new_premultiplied(2, 1, vec![0, 0, 255, 255, 0, 0, 255, 255])
+                .unwrap(),
+        )));
+    }
+    fn snapshot_rect(
+        &self,
+        rect: zgx::scene::Rect,
+        reply: Box<dyn FnOnce(zgx::web_view::SnapshotResult)>,
+    ) {
+        self.0.borrow_mut().push(format!("SnapshotRect({rect:?})"));
+        self.snapshot(zgx::web_view::SnapshotArea::Visible, reply);
+    }
 }
 
 #[test]
@@ -4069,6 +4088,13 @@ fn web_views_load_their_source_and_report_page_events() {
             end },
             ui.button { id = "eval_in", w = 20, h = 20, on_click = function()
                 web:eval_in(7, "y", function(v) note("in frame " .. v) end)
+            end },
+            ui.button { id = "snap", w = 20, h = 20, on_click = function()
+                ui.task(function()
+                    local shot = web:snapshot():await()
+                    local png = web:snapshot_png({ x = 1, y = 2, w = 3, h = 4 }):await()
+                    note(`snapshot {shot.w}x{shot.h} {string.sub(png, 1, 8)}`)
+                end)
             end },
             ui.text { "{log}", id = "log" },
         }"##,
@@ -4133,6 +4159,27 @@ fn web_views_load_their_source_and_report_page_events() {
         h.text("log").ends_with("in frame framed;"),
         "{}",
         h.text("log")
+    );
+    h.click("snap");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !h.text("log").contains("snapshot ") && std::time::Instant::now() < deadline {
+        zgx::native_view::deliver_posted();
+        h.settle();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        h.text("log").ends_with("snapshot 2x1 iVBORw0K;"),
+        "a bitmap, then a PNG: {}",
+        h.text("log")
+    );
+    assert!(
+        backend
+            .0
+            .borrow()
+            .iter()
+            .any(|c| c == "SnapshotRect(Rect { x: 1.0, y: 2.0, width: 3.0, height: 4.0 })"),
+        "{:?}",
+        backend.0.borrow()
     );
 }
 

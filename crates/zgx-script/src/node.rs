@@ -473,6 +473,77 @@ impl UserData for WebUd {
             })?;
             Ok(crate::calls::PromiseUd(promise))
         });
+        // `web:snapshot_png(rect?)`: what shows, or the part `{ x, y, w, h }`
+        // (points from the page's top left), as a PNG in base64, encoded off
+        // the main thread.
+        methods.add_method("snapshot_png", |lua, w, rect: Option<Table>| {
+            let rect = rect.as_ref().map(page_rect).transpose()?;
+            let (tell, mut heard) = zgx::task::latest::<Result<String, String>>();
+            let promise = crate::calls::pending(lua, "web:snapshot_png".to_owned())?;
+            let encode = move |result: zgx::web_view::SnapshotResult| match result {
+                #[cfg(not(target_arch = "wasm32"))]
+                Ok(image) => crate::work::run(move || {
+                    tell.send(crate::canvas::png_base64(&image));
+                }),
+                #[cfg(target_arch = "wasm32")]
+                Ok(_) => {
+                    tell.send(Err("no PNG encoder in the browser".into()));
+                }
+                Err(error) => {
+                    tell.send(Err(error));
+                }
+            };
+            match rect {
+                Some(rect) => w.0.snapshot_rect(rect, encode),
+                None => w.0.snapshot(zgx::web_view::SnapshotArea::Visible, encode),
+            }
+            crate::calls::settle_failing(lua, &promise, async move {
+                match heard.recv().await {
+                    Some(Ok(png)) => Ok(Value::Str(png.into())),
+                    Some(Err(message)) => Err(crate::errors::Failure::new(
+                        crate::errors::Kind::Io,
+                        message,
+                    )),
+                    None => Err(crate::errors::Failure::new(
+                        crate::errors::Kind::Io,
+                        "the web view went before it answered".to_owned(),
+                    )),
+                }
+            })?;
+            Ok(crate::calls::PromiseUd(promise))
+        });
+        // The page's pixels as an image: what shows (`"visible"`, the
+        // default), or the whole document (`"full_page"`) where the engine can.
+        methods.add_method("snapshot", |lua, w, area: Option<String>| {
+            let area = match area.as_deref() {
+                None | Some("visible") => zgx::web_view::SnapshotArea::Visible,
+                Some("full_page") => zgx::web_view::SnapshotArea::FullPage,
+                Some(other) => {
+                    return Err(mlua::Error::runtime(format!(
+                        "web:snapshot(`{other}`): \"visible\" or \"full_page\""
+                    )));
+                }
+            };
+            let (tell, mut heard) = zgx::task::latest::<zgx::web_view::SnapshotResult>();
+            let promise = crate::calls::pending(lua, "web:snapshot".to_owned())?;
+            w.0.snapshot(area, move |result| {
+                tell.send(result);
+            });
+            crate::calls::settle_failing(lua, &promise, async move {
+                match heard.recv().await {
+                    Some(Ok(image)) => Ok(Value::Image(image)),
+                    Some(Err(message)) => Err(crate::errors::Failure::new(
+                        crate::errors::Kind::Io,
+                        message,
+                    )),
+                    None => Err(crate::errors::Failure::new(
+                        crate::errors::Kind::Io,
+                        "the web view went before it answered".to_owned(),
+                    )),
+                }
+            })?;
+            Ok(crate::calls::PromiseUd(promise))
+        });
     }
 }
 /// What hands a page script's result to `reply(value, err)`: the value as
@@ -619,6 +690,15 @@ fn web_options(table: &Table) -> mlua::Result<zgx::web_view::WebViewOptions> {
     })
 }
 
+/// `{ x, y, w, h }`: a part of a page, in points from its top left.
+fn page_rect(rect: &Table) -> mlua::Result<zgx::scene::Rect> {
+    Ok(zgx::scene::Rect {
+        x: rect.get("x")?,
+        y: rect.get("y")?,
+        width: rect.get("w")?,
+        height: rect.get("h")?,
+    })
+}
 /// One of `isolated`'s scripts: its source, run in the top frame, or
 /// `{ source, all_frames = true }`, run in every frame, iframes too.
 fn isolated_script(script: mlua::Value) -> mlua::Result<zgx::web_view::UserScript> {
