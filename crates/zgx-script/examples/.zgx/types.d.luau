@@ -1554,13 +1554,16 @@ declare extern type Download with
 	-- The file's name, as the page or its server suggests it.
 	name: string
 	mime: string
+	-- Its length in bytes as the server said it, nil where it said none.
+	size: number?
 	-- Save it at a file the user picked (`ui.save_file`).
 	function save_to(self, file: File | string, opts: DownloadOptions?): ()
 	-- The save dialog, suggesting `name`: the file saved to, or nil.
 	function ask(self, opts: DownloadOptions?): Promise<File?>
 	-- Internal, subject to change: saved with no dialog in the folder the
 	-- host names for downloads, under `name` made unique: the file once
-	-- it is whole, or nil if it stopped.
+	-- it is whole, or nil if it stopped (`on_progress` returning false
+	-- stops it, its partial file removed).
 	function save_temp(self, opts: DownloadOptions?): Promise<File?>
 	function cancel(self): ()
 end

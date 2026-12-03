@@ -1013,12 +1013,14 @@ fn downloads_app(
     )
 }
 
-/// Starts a download of `name` in the web view `id`, keeping where it was
-/// told to save (`None`, cancelled) and what hears it.
+/// Starts a download of `name` (`size` bytes, where the server says) in
+/// the web view `id`, keeping where it was told to save (`None`,
+/// cancelled) and what hears it.
 fn download_into(
     h: &mut Harness,
     id: &str,
     name: &str,
+    size: Option<u64>,
     answers: &Rc<RefCell<Vec<Option<PathBuf>>>>,
     statuses: &Rc<RefCell<Vec<zgx::web_view::DownloadStatusFn>>>,
 ) {
@@ -1032,7 +1034,8 @@ fn download_into(
     };
     let (answers, statuses) = (answers.clone(), statuses.clone());
     web.download(
-        DownloadRequest::new(format!("https://page.test/{name}"), name, "application/pdf"),
+        DownloadRequest::new(format!("https://page.test/{name}"), name, "application/pdf")
+            .with_size(size),
         DownloadResponder::new(move |answer| {
             answers.borrow_mut().push(answer.map(|(path, status)| {
                 statuses.borrow_mut().push(status);
@@ -1098,8 +1101,8 @@ fn a_download_saves_into_the_hosts_folder_with_no_dialog() {
     let answers: Rc<RefCell<Vec<Option<PathBuf>>>> = Rc::default();
     let statuses: Rc<RefCell<Vec<zgx::web_view::DownloadStatusFn>>> = Rc::default();
     // Two of one name at once, and a third of it after a file has it.
-    download_into(&mut h, "page", "paper.pdf", &answers, &statuses);
-    download_into(&mut h, "page", "paper.pdf", &answers, &statuses);
+    download_into(&mut h, "page", "paper.pdf", None, &answers, &statuses);
+    download_into(&mut h, "page", "paper.pdf", None, &answers, &statuses);
     settle_until(&mut h, &|_| answers.borrow().len() == 2);
     assert_eq!(
         *answers.borrow(),
@@ -1126,14 +1129,89 @@ fn a_download_saves_into_the_hosts_folder_with_no_dialog() {
     settle_until(&mut h, &|label| label.contains("stopped paper.pdf"));
     assert!(h.text("label").contains("finished false cancelled"));
     // A file has the name now; the stopped one's is free again.
-    download_into(&mut h, "page", "paper.pdf", &answers, &statuses);
+    download_into(&mut h, "page", "paper.pdf", None, &answers, &statuses);
     settle_until(&mut h, &|_| answers.borrow().len() == 3);
     assert_eq!(answers.borrow()[2], Some(downloads.join("paper (1).pdf")));
     // A name with folders in it stays in the folder.
-    download_into(&mut h, "page", "../../up.pdf", &answers, &statuses);
+    download_into(&mut h, "page", "../../up.pdf", None, &answers, &statuses);
     settle_until(&mut h, &|_| answers.borrow().len() == 4);
     assert_eq!(answers.borrow()[3], Some(downloads.join(".._.._up.pdf")));
     assert!(!dir.join("out.txt").exists(), "a dialog was asked");
+    assert_eq!(h.host.error().get(), None);
+}
+
+/// `d.size` is the length the server said, nil where it said none; an
+/// `on_progress` returning false stops the save: the download is stopped,
+/// its partial file removed, `on_finish` hears it cancelled once and the
+/// promise gives nil, and its name is free again.
+#[test]
+fn a_download_saved_with_no_dialog_stops_when_its_progress_says_so() {
+    use zgx::web_view::DownloadStatus;
+    const STOPS: &str = r#"
+local shown = ui.state("shown", "")
+local function note(s) shown:set(shown:get() .. s .. ";") end
+return ui.column {
+    ui.text { id = "label", function() return shown:get() end },
+    ui.webview { id = "page", w = 100, h = 60, on_download = function(d)
+        note(`{d.name} size {d.size}`)
+        ui.task(function()
+            local file = d:save_temp({
+                on_progress = function(got)
+                    note(`got {got}`)
+                    return if got > 4 then false else nil
+                end,
+                on_finish = function(ok, err) note(`finished {ok} {err}`) end,
+            }):await()
+            note(if file then `saved {file.name}` else "stopped")
+        end)
+    end },
+}
+"#;
+    let dir = dir("save-temp-stopped");
+    let downloads = dir.join("downloads");
+    let _ = std::fs::remove_dir_all(&downloads);
+    let mut h = downloads_app(&dir, Some(downloads.clone()), STOPS, None);
+    h.ui.prepare_frame();
+    let answers: Rc<RefCell<Vec<Option<PathBuf>>>> = Rc::default();
+    let statuses: Rc<RefCell<Vec<zgx::web_view::DownloadStatusFn>>> = Rc::default();
+    download_into(&mut h, "page", "big.bin", Some(10), &answers, &statuses);
+    download_into(&mut h, "page", "small.bin", None, &answers, &statuses);
+    settle_until(&mut h, &|_| answers.borrow().len() == 2);
+    let label = h.text("label");
+    assert!(
+        label.contains("big.bin size 10;") && label.contains("small.bin size nil;"),
+        "{label}"
+    );
+    let file = downloads.join("big.bin");
+    assert_eq!(answers.borrow()[0], Some(file.clone()));
+    std::fs::write(&file, "%PD").unwrap();
+    assert!((statuses.borrow_mut()[0])(DownloadStatus::Progress {
+        received: 3,
+        total: Some(10),
+    }));
+    std::fs::write(&file, "%PDF-1").unwrap();
+    assert!(
+        !(statuses.borrow_mut()[0])(DownloadStatus::Progress {
+            received: 6,
+            total: Some(10),
+        }),
+        "the backend is told to stop"
+    );
+    settle_until(&mut h, &|label| label.contains("stopped"));
+    assert!(!file.exists(), "the partial file stays");
+    // The backend's own end of it, after the stop, is not heard again.
+    (statuses.borrow_mut()[0])(DownloadStatus::Failed("interrupted".into()));
+    h.settle();
+    h.ui.prepare_frame();
+    let label = h.text("label");
+    assert!(
+        label.contains("got 3;got 6;finished false cancelled;stopped;"),
+        "{label}"
+    );
+    assert_eq!(label.matches("finished").count(), 1, "{label}");
+    download_into(&mut h, "page", "big.bin", None, &answers, &statuses);
+    settle_until(&mut h, &|_| answers.borrow().len() == 3);
+    assert_eq!(answers.borrow()[2], Some(file));
     assert_eq!(h.host.error().get(), None);
 }
 
@@ -1148,7 +1226,7 @@ fn a_download_saves_with_no_dialog_only_where_the_host_allows() {
     // No folder named.
     let mut h = downloads_app(&dir, None, SAVE_TEMP, None);
     h.ui.prepare_frame();
-    download_into(&mut h, "page", "paper.pdf", &answers, &statuses);
+    download_into(&mut h, "page", "paper.pdf", None, &answers, &statuses);
     settle_until(&mut h, &|label| label.contains("refused"));
     assert!(
         h.text("label").contains("ScriptHost::download_dir"),
@@ -1179,7 +1257,7 @@ return ui.column { ui.text { id = "label", "" }, ui.slot("bar") }
         Some((PLUGIN, vec![Capability::Web])),
     );
     h.ui.prepare_frame();
-    download_into(&mut h, "theirs", "paper.pdf", &answers, &statuses);
+    download_into(&mut h, "theirs", "paper.pdf", None, &answers, &statuses);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !h.text("said").contains("Capability::Files") {
         assert!(Instant::now() < deadline, "said {:?}", h.text("said"));

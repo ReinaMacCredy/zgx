@@ -2786,10 +2786,13 @@ unsafe extern "C" fn on_decide_destination(
     let (page, request) = unsafe {
         let view = (api.webkit_download_get_web_view)(download);
         let response = (api.webkit_download_get_response)(download);
-        let mime = if response.is_null() {
-            String::new()
+        let (mime, size) = if response.is_null() {
+            (String::new(), None)
         } else {
-            string((api.webkit_uri_response_get_mime_type)(response))
+            (
+                string((api.webkit_uri_response_get_mime_type)(response)),
+                Some((api.webkit_uri_response_get_content_length)(response)).filter(|&n| n > 0),
+            )
         };
         let url = string((api.webkit_uri_request_get_uri)((api
             .webkit_download_get_request)(
@@ -2797,7 +2800,7 @@ unsafe extern "C" fn on_decide_destination(
         )));
         (
             GTK.with(|gtk| gtk.page_of_view(view)),
-            DownloadRequest::new(url, string(name), mime),
+            DownloadRequest::new(url, string(name), mime).with_size(size),
         )
     };
     let Some(page) = page else {
@@ -2843,18 +2846,29 @@ unsafe extern "C" fn on_decide_destination(
     });
     1
 }
-/// What the UI thread's status for download `id` hears, if it has one.
+/// What the UI thread's status for download `id` hears, if it has one;
+/// cancelled, and heard no more, once that says stop.
 fn download_status(id: u64, status: DownloadStatus, last: bool) {
     deliver(move || {
-        DOWNLOAD_STATUS.with(|statuses| {
+        let going = DOWNLOAD_STATUS.with(|statuses| {
             let mut statuses = statuses.borrow_mut();
-            if let Some(hear) = statuses.get_mut(&id) {
-                hear(status);
-            }
-            if last {
+            let going = statuses.get_mut(&id).is_none_or(|hear| hear(status));
+            if last || !going {
                 statuses.remove(&id);
             }
-        })
+            going
+        });
+        if !going {
+            on_gtk(move |_| {
+                let api = gtk::api().expect("GTK runs");
+                if let Some(download) =
+                    DOWNLOADS.with(|downloads| downloads.borrow().get(&id).map(|d| d.0))
+                {
+                    // SAFETY: the download kept for `id`, on GTK's thread.
+                    unsafe { (api.webkit_download_cancel)(download) };
+                }
+            });
+        }
     });
 }
 /// Bytes came: told every 256 KiB.

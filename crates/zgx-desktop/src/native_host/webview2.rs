@@ -672,10 +672,13 @@ unsafe fn follow_download(
                     let (mut received, mut total) = (0_i64, 0_i64);
                     let _ = operation.BytesReceived(&mut received);
                     let _ = operation.TotalBytesToReceive(&mut total);
-                    (hear.borrow_mut())(zgx::web_view::DownloadStatus::Progress {
+                    let going = (hear.borrow_mut())(zgx::web_view::DownloadStatus::Progress {
                         received: received.max(0) as u64,
                         total: (total > 0).then_some(total as u64),
                     });
+                    if !going {
+                        let _ = operation.Cancel();
+                    }
                 }
                 Ok(())
             })),
@@ -1176,6 +1179,8 @@ impl Page {
                         let _ = args.SetHandled(true);
                         let operation = args.DownloadOperation()?;
                         let suggested = take(|v| args.ResultFilePath(v));
+                        let mut size = 0_i64;
+                        let _ = operation.TotalBytesToReceive(&mut size);
                         if report {
                             eprintln!("WEB_DOWNLOAD_STARTING {}", take(|v| operation.Uri(v)));
                         }
@@ -1186,7 +1191,8 @@ impl Page {
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_default(),
                             take(|v| operation.MimeType(v)),
-                        );
+                        )
+                        .with_size((size > 0).then_some(size as u64));
                         let deferral = args.GetDeferral()?;
                         page(&|page| {
                             let (args, operation, deferral, request) = (

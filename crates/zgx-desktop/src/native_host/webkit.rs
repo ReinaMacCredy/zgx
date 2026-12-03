@@ -565,14 +565,21 @@ define_class!(
             // thread, as its messages come).
             if key.is_some_and(|key| key.to_string() == "completedUnitCount") {
                 let mut downloads = self.ivars().downloads.borrow_mut();
-                if let Some(saving) = downloads.iter_mut().find(|saving| {
+                let stop = downloads.iter_mut().find(|saving| {
                     object.is_some_and(|object| std::ptr::eq(object, Retained::as_ptr(&saving.progress).cast()))
-                }) {
+                }).and_then(|saving| {
                     let (received, total) = (saving.progress.completedUnitCount(), saving.progress.totalUnitCount());
-                    (saving.status)(zgx::web_view::DownloadStatus::Progress {
+                    let going = (saving.status)(zgx::web_view::DownloadStatus::Progress {
                         received: received.max(0) as u64,
                         total: (total > 0).then_some(total as u64),
                     });
+                    (!going).then(|| saving.download.clone())
+                });
+                drop(downloads);
+                if let Some(download) = stop {
+                    self.saved(&download);
+                    // SAFETY: the download WebKit passed, retained, on the main thread.
+                    unsafe { download.cancel(None) };
                 }
                 return;
             }
@@ -786,6 +793,7 @@ define_class!(
                     name.to_string(),
                     response.MIMEType().map(|mime| mime.to_string()).unwrap_or_default(),
                 )
+                .with_size(u64::try_from(response.expectedContentLength()).ok())
             };
             let Some(web) = self.ivars().web.upgrade() else {
                 completion.call((std::ptr::null_mut(),));

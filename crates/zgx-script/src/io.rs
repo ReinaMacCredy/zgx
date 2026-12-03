@@ -797,12 +797,12 @@ impl DownloadUd {
     }
 }
 /// What hears a saved download's progress and end: `opts.on_progress(received,
-/// total)` (total nil where the server didn't say) and `opts.on_finish(ok,
-/// error)`, called on the script's thread.
+/// total)` (total nil where the server didn't say), stopping it when that
+/// returns false, and `opts.on_finish(ok, error)`, called on the script's thread.
 fn download_status(
     lua: &Lua,
     opts: Option<Table>,
-) -> mlua::Result<impl FnMut(zgx::web_view::DownloadStatus) + 'static> {
+) -> mlua::Result<impl FnMut(zgx::web_view::DownloadStatus) -> bool + 'static> {
     use zgx::web_view::DownloadStatus;
     let vm = crate::node::env(lua)?.vm.clone();
     let progress = opts
@@ -816,19 +816,29 @@ fn download_status(
         .transpose()?
         .flatten();
     Ok(move |status: DownloadStatus| {
-        let Some(vm) = vm.upgrade() else { return };
+        let Some(vm) = vm.upgrade() else {
+            return true;
+        };
+        let progressed = matches!(status, DownloadStatus::Progress { .. });
         let result = match status {
-            DownloadStatus::Progress { received, total } => progress
-                .as_ref()
-                .map(|f| vm.call::<()>(f, (received as f64, total.map(|t| t as f64)))),
+            DownloadStatus::Progress { received, total } => progress.as_ref().map(|f| {
+                vm.call::<mlua::Value>(f, (received as f64, total.map(|t| t as f64)))
+            }),
             DownloadStatus::Finished => finish
                 .as_ref()
-                .map(|f| vm.call::<()>(f, (true, mlua::Value::Nil))),
-            DownloadStatus::Failed(why) => finish.as_ref().map(|f| vm.call::<()>(f, (false, why))),
+                .map(|f| vm.call::<mlua::Value>(f, (true, mlua::Value::Nil))),
+            DownloadStatus::Failed(why) => {
+                finish.as_ref().map(|f| vm.call::<mlua::Value>(f, (false, why)))
+            }
             _ => None,
         };
-        if let Some(Err(e)) = result {
-            vm.report(e);
+        match result {
+            Some(Ok(mlua::Value::Boolean(false))) => !progressed,
+            Some(Err(e)) => {
+                vm.report(e);
+                true
+            }
+            _ => true,
         }
     })
 }
@@ -837,6 +847,7 @@ impl mlua::UserData for DownloadUd {
         fields.add_field_method_get("url", |_, d| Ok(d.request.url.clone()));
         fields.add_field_method_get("name", |_, d| Ok(d.request.name.clone()));
         fields.add_field_method_get("mime", |_, d| Ok(d.request.mime.clone()));
+        fields.add_field_method_get("size", |_, d| Ok(d.request.size.map(|s| s as f64)));
     }
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method(
@@ -847,8 +858,10 @@ impl mlua::UserData for DownloadUd {
                     return Err(denied("d:save_to", "Files"));
                 }
                 let path = chosen(&env.picked, &file, "d:save_to")?;
-                let status = download_status(lua, opts)?;
-                d.take("d:save_to")?.save_to(path, status);
+                let mut status = download_status(lua, opts)?;
+                d.take("d:save_to")?.save_to(path, move |s| {
+                    status(s);
+                });
                 Ok(())
             },
         );
@@ -861,7 +874,7 @@ impl mlua::UserData for DownloadUd {
                 return Err(denied("d:ask", "Files"));
             }
             let responder = d.take("d:ask")?;
-            let status = download_status(lua, opts)?;
+            let mut status = download_status(lua, opts)?;
             let picker = zgx::platform::FilePicker {
                 title: "Save".into(),
                 file_name: Some(d.request.name.clone()),
@@ -876,15 +889,18 @@ impl mlua::UserData for DownloadUd {
                     return Ok(Value::Nil);
                 };
                 picked.borrow_mut().insert(path.clone());
-                responder.save_to(path.clone(), status);
+                responder.save_to(path.clone(), move |s| {
+                    status(s);
+                });
                 Ok(file_value(&path))
             })?;
             Ok(PromiseUd(promise))
         });
         // Saved with no dialog, in the folder the host names for downloads
         // (`ScriptHost::download_dir`), under its name made unique: a
-        // promise of the file once it is whole, or nil if it stopped. The
-        // file is the script's to read and pass on, as a picked one is.
+        // promise of the file once it is whole, or nil if it stopped: as
+        // `on_progress` returning false stops it, its partial file removed.
+        // The file is the script's to read and pass on, as a picked one is.
         methods.add_method("save_temp", |lua, d, opts: Option<Table>| {
             let env = crate::node::env(lua)?;
             if !env.grants.allows(&crate::Capability::Files) {
@@ -918,8 +934,12 @@ impl mlua::UserData for DownloadUd {
             let (tell, mut heard) = zgx::task::latest::<bool>();
             let (picked, downloads, saved) =
                 (env.picked.clone(), env.downloads.clone(), path.clone());
-            d.take("d:save_temp")?.save_to(path.clone(), move |s| {
+            let mut over = false;
+            d.take("d:save_temp")?.save_to_until(path.clone(), move |s| {
                 use zgx::web_view::DownloadStatus;
+                if over {
+                    return false;
+                }
                 let ended = match &s {
                     DownloadStatus::Finished => Some(true),
                     DownloadStatus::Failed(_) => Some(false),
@@ -931,10 +951,18 @@ impl mlua::UserData for DownloadUd {
                         picked.borrow_mut().insert(saved.clone());
                     }
                 }
-                status(s);
-                if let Some(whole) = ended {
+                let going = status(s);
+                let stopped = ended.is_none() && !going;
+                if stopped {
+                    downloads.release(&saved);
+                    let _ = std::fs::remove_file(&saved);
+                    status(DownloadStatus::Failed("cancelled".into()));
+                }
+                if let Some(whole) = ended.or(stopped.then_some(false)) {
+                    over = true;
                     tell.send(whole);
                 }
+                going
             });
             let promise = pending(lua, "save_temp".into())?;
             settle_with(lua, &promise, crate::errors::Kind::Io, async move {

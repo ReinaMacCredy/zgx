@@ -137,6 +137,8 @@ pub struct DownloadRequest {
     pub name: String,
     /// Its MIME type, empty if the server didn't say.
     pub mime: String,
+    /// Its length in bytes, as the server said it, before any is saved.
+    pub size: Option<u64>,
 }
 impl DownloadRequest {
     /// A download of `url`, suggested as `name`, of type `mime` (for hosts).
@@ -145,7 +147,13 @@ impl DownloadRequest {
             url: url.into(),
             name: name.into(),
             mime: mime.into(),
+            size: None,
         }
+    }
+    /// The same, `size` bytes long as the server says (for hosts).
+    pub fn with_size(mut self, size: Option<u64>) -> Self {
+        self.size = size;
+        self
     }
 }
 /// How a download the app saves goes ([`DownloadResponder::save_to`]).
@@ -164,8 +172,10 @@ pub enum DownloadStatus {
     /// It stopped before the end: why.
     Failed(String),
 }
-/// What hears a saved download's [`DownloadStatus`].
-pub type DownloadStatusFn = Box<dyn FnMut(DownloadStatus)>;
+/// What hears a saved download's [`DownloadStatus`]: `false` for a
+/// [`DownloadStatus::Progress`] stops the download, its partial file the
+/// app's to remove, and it may still hear that it failed.
+pub type DownloadStatusFn = Box<dyn FnMut(DownloadStatus) -> bool>;
 /// Answers one [`DownloadRequest`], once, on the UI thread, now or later
 /// (after asking where to save it). Dropping it unanswered cancels the
 /// download: nothing is saved.
@@ -184,9 +194,21 @@ impl DownloadResponder {
     /// Save the download at `path` (a file the person chose, as through
     /// the app's save dialog), `status` hearing how it goes.
     pub fn save_to(
+        self,
+        path: impl Into<std::path::PathBuf>,
+        mut status: impl FnMut(DownloadStatus) + 'static,
+    ) {
+        self.save_to_until(path, move |s| {
+            status(s);
+            true
+        });
+    }
+    /// As [`save_to`](Self::save_to), `status` stopping the download by
+    /// answering a progress with `false` ([`DownloadStatusFn`]).
+    pub fn save_to_until(
         mut self,
         path: impl Into<std::path::PathBuf>,
-        status: impl FnMut(DownloadStatus) + 'static,
+        status: impl FnMut(DownloadStatus) -> bool + 'static,
     ) {
         if let Some(deliver) = self.0.take() {
             deliver(Some((path.into(), Box::new(status))));
