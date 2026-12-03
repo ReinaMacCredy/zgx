@@ -2786,12 +2786,13 @@ unsafe extern "C" fn on_decide_destination(
     let (page, request) = unsafe {
         let view = (api.webkit_download_get_web_view)(download);
         let response = (api.webkit_download_get_response)(download);
-        let (mime, size) = if response.is_null() {
-            (String::new(), None)
+        let (mime, size, final_url) = if response.is_null() {
+            (String::new(), None, String::new())
         } else {
             (
                 string((api.webkit_uri_response_get_mime_type)(response)),
                 Some((api.webkit_uri_response_get_content_length)(response)).filter(|&n| n > 0),
+                string((api.webkit_uri_response_get_uri)(response)),
             )
         };
         let url = string((api.webkit_uri_request_get_uri)((api
@@ -2800,7 +2801,9 @@ unsafe extern "C" fn on_decide_destination(
         )));
         (
             GTK.with(|gtk| gtk.page_of_view(view)),
-            DownloadRequest::new(url, string(name), mime).with_size(size),
+            DownloadRequest::new(url, string(name), mime)
+                .with_size(size)
+                .with_final_url(final_url),
         )
     };
     let Some(page) = page else {

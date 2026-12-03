@@ -133,6 +133,9 @@ impl std::fmt::Debug for SchemeResponder {
 pub struct DownloadRequest {
     /// Where it comes from.
     pub url: String,
+    /// Where it ends up after redirects: the URL of the response saved,
+    /// `url` where the host can't tell.
+    pub final_url: String,
     /// The file's name, as the page or its server suggests it.
     pub name: String,
     /// Its MIME type, empty if the server didn't say.
@@ -143,12 +146,23 @@ pub struct DownloadRequest {
 impl DownloadRequest {
     /// A download of `url`, suggested as `name`, of type `mime` (for hosts).
     pub fn new(url: impl Into<String>, name: impl Into<String>, mime: impl Into<String>) -> Self {
+        let url = url.into();
         Self {
-            url: url.into(),
+            final_url: url.clone(),
+            url,
             name: name.into(),
             mime: mime.into(),
             size: None,
         }
+    }
+    /// The same, its response from `final_url` after redirects (for hosts);
+    /// an empty one keeps `url`.
+    pub fn with_final_url(mut self, final_url: impl Into<String>) -> Self {
+        let final_url = final_url.into();
+        if !final_url.is_empty() {
+            self.final_url = final_url;
+        }
+        self
     }
     /// The same, `size` bytes long as the server says (for hosts).
     pub fn with_size(mut self, size: Option<u64>) -> Self {

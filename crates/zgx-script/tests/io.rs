@@ -1035,7 +1035,8 @@ fn download_into(
     let (answers, statuses) = (answers.clone(), statuses.clone());
     web.download(
         DownloadRequest::new(format!("https://page.test/{name}"), name, "application/pdf")
-            .with_size(size),
+            .with_size(size)
+            .with_final_url(format!("https://cdn.test/{name}")),
         DownloadResponder::new(move |answer| {
             answers.borrow_mut().push(answer.map(|(path, status)| {
                 statuses.borrow_mut().push(status);
@@ -1153,7 +1154,7 @@ local function note(s) shown:set(shown:get() .. s .. ";") end
 return ui.column {
     ui.text { id = "label", function() return shown:get() end },
     ui.webview { id = "page", w = 100, h = 60, on_download = function(d)
-        note(`{d.name} size {d.size}`)
+        note(`{d.name} size {d.size} from {d.url} to {d.final_url}`)
         ui.task(function()
             local file = d:save_temp({
                 on_progress = function(got)
@@ -1179,7 +1180,9 @@ return ui.column {
     settle_until(&mut h, &|_| answers.borrow().len() == 2);
     let label = h.text("label");
     assert!(
-        label.contains("big.bin size 10;") && label.contains("small.bin size nil;"),
+        label.contains(
+            "big.bin size 10 from https://page.test/big.bin to https://cdn.test/big.bin;"
+        ) && label.contains("small.bin size nil from https://page.test/small.bin"),
         "{label}"
     );
     let file = downloads.join("big.bin");

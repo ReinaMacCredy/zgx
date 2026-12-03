@@ -845,6 +845,7 @@ fn download_status(
 impl mlua::UserData for DownloadUd {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get("url", |_, d| Ok(d.request.url.clone()));
+        fields.add_field_method_get("final_url", |_, d| Ok(d.request.final_url.clone()));
         fields.add_field_method_get("name", |_, d| Ok(d.request.name.clone()));
         fields.add_field_method_get("mime", |_, d| Ok(d.request.mime.clone()));
         fields.add_field_method_get("size", |_, d| Ok(d.request.size.map(|s| s as f64)));

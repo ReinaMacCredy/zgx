@@ -794,6 +794,13 @@ define_class!(
                     response.MIMEType().map(|mime| mime.to_string()).unwrap_or_default(),
                 )
                 .with_size(u64::try_from(response.expectedContentLength()).ok())
+                .with_final_url(
+                    response
+                        .URL()
+                        .and_then(|url| url.absoluteString())
+                        .map(|url| url.to_string())
+                        .unwrap_or_default(),
+                )
             };
             let Some(web) = self.ivars().web.upgrade() else {
                 completion.call((std::ptr::null_mut(),));
