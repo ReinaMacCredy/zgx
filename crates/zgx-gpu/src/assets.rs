@@ -3,6 +3,8 @@ use crate::GpuError;
 use std::{io::Cursor, sync::Arc};
 use zgx::image::ImageData;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// A still picture decoded up to the 8192-pixel side; the renderer keeps its texture to its own budget.
+const MAX_DECODED: usize = 8192 * 8192 * 4;
 /// A PNG or JPEG keeping its file (`ImageData::kept`): only its header is
 /// read here; its pixels decode as `decode_image` does, off the main thread,
 /// when it is drawn, at the size it is drawn, and go once a renderer has
@@ -32,8 +34,8 @@ pub fn decode_image_kept(bytes: Arc<[u8]>) -> Result<Arc<ImageData>, GpuError> {
     let (width, height) = reader
         .into_dimensions()
         .map_err(|e| GpuError(e.to_string()))?;
-    if width > 8192 || height > 8192 || width as usize * height as usize * 4 > MAX_BYTES {
-        return Err(GpuError("decoded image exceeds 64 MiB".into()));
+    if width > 8192 || height > 8192 || width as usize * height as usize * 4 > MAX_DECODED {
+        return Err(GpuError("decoded image exceeds 256 MiB".into()));
     }
     // An animated WebP plays as a GIF does: it keeps no file to decode as drawn.
     #[cfg(feature = "webp")]
@@ -115,8 +117,8 @@ fn png_scaled(bytes: &[u8], size: (u32, u32)) -> Result<(u32, u32, Arc<[u8]>), S
         .find(|&k| width.div_ceil(k) >= size.0 && height.div_ceil(k) >= size.1)
         .unwrap_or(1);
     let (out_w, out_h) = (width.div_ceil(k) as usize, height.div_ceil(k) as usize);
-    if out_w * out_h * 4 > MAX_BYTES {
-        return Err("decoded image exceeds 64 MiB".into());
+    if out_w * out_h * 4 > MAX_DECODED {
+        return Err("decoded image exceeds 256 MiB".into());
     }
     let channels = reader.output_color_type().0.samples();
     let mut out = vec![0u8; out_w * out_h * 4];
@@ -188,8 +190,8 @@ fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32), GpuError> {
     let (width, height) = decoder
         .dimensions()
         .ok_or_else(|| GpuError("JPEG without a size".into()))?;
-    if width * height * 4 > MAX_BYTES {
-        return Err(GpuError("decoded image exceeds 64 MiB".into()));
+    if width * height * 4 > MAX_DECODED {
+        return Err(GpuError("decoded image exceeds 256 MiB".into()));
     }
     Ok((width as u32, height as u32))
 }
@@ -227,8 +229,8 @@ fn jpeg(bytes: &[u8], scale: u8) -> Result<(u32, u32, Arc<[u8]>), GpuError> {
         .dimensions()
         .ok_or_else(|| GpuError("JPEG without a size".into()))?;
     let pixels = width * height;
-    if pixels * 4 > MAX_BYTES {
-        return Err(GpuError("decoded image exceeds 64 MiB".into()));
+    if pixels * 4 > MAX_DECODED {
+        return Err(GpuError("decoded image exceeds 256 MiB".into()));
     }
     // Decoded into the front of its final buffer, widened there.
     // SAFETY: Zeroed bytes are initialized `u8`s.
@@ -298,15 +300,15 @@ pub fn decode_image(bytes: &[u8]) -> Result<Arc<ImageData>, GpuError> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(MAX_BYTES as u64);
+    limits.max_alloc = Some(MAX_DECODED as u64);
     reader.limits(limits);
     let failed = |e: image::ImageError| GpuError(e.to_string());
     let decoder = reader.into_decoder().map_err(failed)?;
     use image::ImageDecoder;
     let (width, height) = decoder.dimensions();
     let pixels = width as usize * height as usize;
-    if pixels * 4 > MAX_BYTES {
-        return Err(GpuError("decoded image exceeds 64 MiB".into()));
+    if pixels * 4 > MAX_DECODED {
+        return Err(GpuError("decoded image exceeds 256 MiB".into()));
     }
     let channels = match decoder.color_type() {
         image::ColorType::Rgba8 => 4,
