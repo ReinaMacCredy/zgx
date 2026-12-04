@@ -193,7 +193,55 @@ fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32), GpuError> {
     if width * height * 4 > MAX_DECODED {
         return Err(GpuError("decoded image exceeds 256 MiB".into()));
     }
-    Ok((width as u32, height as u32))
+    Ok(match jpeg_orientation(&decoder) {
+        5.. => (height as u32, width as u32),
+        _ => (width as u32, height as u32),
+    })
+}
+#[cfg(feature = "jpeg")]
+fn jpeg_orientation<T: zune_jpeg::zune_core::bytestream::ZByteReaderTrait>(
+    decoder: &zune_jpeg::JpegDecoder<T>,
+) -> u8 {
+    (decoder.exif())
+        .and_then(|exif| image::metadata::Orientation::from_exif_chunk(exif))
+        .map_or(1, |orientation| orientation.to_exif())
+}
+#[cfg(feature = "jpeg")]
+fn orient(mut rgba: Arc<[u8]>, width: u32, height: u32, orientation: u8) -> (u32, u32, Arc<[u8]>) {
+    let (w, h) = (width as usize, height as usize);
+    match orientation {
+        2..=4 => {
+            let buffer = Arc::get_mut(&mut rgba).expect("a buffer just made");
+            let pixels = buffer.as_chunks_mut::<4>().0;
+            if orientation != 2 {
+                pixels.reverse();
+            }
+            if orientation != 3 {
+                pixels.chunks_mut(w).for_each(<[[u8; 4]]>::reverse);
+            }
+            (width, height, rgba)
+        }
+        5..=8 => {
+            // SAFETY: Zeroed bytes are initialized `u8`s.
+            let mut out = unsafe { Arc::<[u8]>::new_zeroed_slice(w * h * 4).assume_init() };
+            let to = Arc::get_mut(&mut out)
+                .expect("a buffer just made")
+                .as_chunks_mut::<4>()
+                .0;
+            for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i % w, i / w);
+                let (tx, ty) = match orientation {
+                    5 => (y, x),
+                    6 => (h - 1 - y, x),
+                    7 => (h - 1 - y, w - 1 - x),
+                    _ => (y, w - 1 - x),
+                };
+                to[ty * h + tx] = *pixel;
+            }
+            (height, width, out)
+        }
+        _ => (width, height, rgba),
+    }
 }
 #[cfg(feature = "jpeg")]
 fn jpeg_decoder(
@@ -217,6 +265,7 @@ fn jpeg(bytes: &[u8], scale: u8) -> Result<(u32, u32, Arc<[u8]>), GpuError> {
     let mut decoder = jpeg_decoder(bytes);
     decoder.set_scale(scale);
     decoder.decode_headers().map_err(failed)?;
+    let orientation = jpeg_orientation(&decoder);
     // Its own colours where RGB(A) or grey, RGB otherwise (YCbCr, CMYK,
     // YCCK), as `image` asks: the same pixels it made of them. (zune-jpeg's
     // CMYK to RGBA leaves alpha unset.)
@@ -241,7 +290,7 @@ fn jpeg(bytes: &[u8], scale: u8) -> Result<(u32, u32, Arc<[u8]>), GpuError> {
         .decode_into(&mut buffer[..pixels * channels])
         .map_err(failed)?;
     widen(buffer, channels, pixels);
-    Ok((width as u32, height as u32, rgba))
+    Ok(orient(rgba, width as u32, height as u32, orientation))
 }
 /// A kept file's pixels (`decode_image_kept`).
 fn redecode(bytes: &[u8]) -> Result<Arc<[u8]>, String> {
@@ -670,6 +719,25 @@ mod tests {
                 [alpha(1, y), alpha(2, y), alpha(5, y), alpha(6, y)],
                 [0, 255, 255, 0]
             );
+        }
+    }
+    #[cfg(feature = "jpeg")]
+    #[test]
+    fn every_exif_orientation_turns_as_image_does() {
+        let pixels: Vec<u8> = (0..2 * 3 * 4).map(|v| v as u8).collect();
+        for orientation in 1..=8u8 {
+            let (w, h, turned) = super::orient(pixels.clone().into(), 2, 3, orientation);
+            let mut expected = image::DynamicImage::ImageRgba8(
+                image::RgbaImage::from_raw(2, 3, pixels.clone()).unwrap(),
+            );
+            expected
+                .apply_orientation(image::metadata::Orientation::from_exif(orientation).unwrap());
+            assert_eq!(
+                (w, h),
+                (expected.width(), expected.height()),
+                "{orientation}"
+            );
+            assert_eq!(&turned[..], expected.as_bytes(), "{orientation}");
         }
     }
     /// A format left out fails to decode, with an error naming the feature
