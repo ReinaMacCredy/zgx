@@ -1420,16 +1420,18 @@ impl AccessibilityTree {
         // presentational children: its name says what it is, and a reader
         // hears no bare "image" inside a button). Only a tree with either
         // looks.
-        let mut hidden = Vec::new();
+        let mut hidden = HashSet::default();
         let mut bare_image = false;
         for (id, s) in &ordered {
             if s.hidden {
-                hidden.push(*id);
+                hidden.insert(*id);
             }
             bare_image |= s.role == Role::Image && s.label.is_empty();
         }
         if !hidden.is_empty() {
-            ordered.retain(|(id, _)| !hidden.iter().any(|h| scene.is_within(*id, *h)));
+            ordered.retain(|(id, _)| {
+                !hidden.contains(id) && !scene.ancestors(*id).any(|a| hidden.contains(&a))
+            });
         }
         // Inert content (a row playing its exit, gone from its data) is not
         // there to act on: a reader doesn't offer it.
