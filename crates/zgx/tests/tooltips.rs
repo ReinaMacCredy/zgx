@@ -98,6 +98,76 @@ fn a_tooltip_waits_for_the_pointer_to_rest_and_an_interactive_card_takes_typing(
 }
 
 #[test]
+fn a_spans_tooltip_shows_over_any_of_its_lines_and_goes_as_the_pointer_leaves() {
+    use zgx::semantics::Role;
+    let tip: Rc<dyn Fn() -> Tooltip> = Rc::new(|| "Open chat".into());
+    let clicks = Rc::new(std::cell::Cell::new(0));
+    let clicked = clicks.clone();
+    let mut ui = Ui::new(300., 200.);
+    ui.mount(
+        column().p(20.).child(
+            rich_text()
+                .w(120.)
+                .text_wrap(true)
+                .child(text_span("See "))
+                .child(
+                    text_span("the planning chat thread")
+                        .on_click(move || clicked.set(clicked.get() + 1))
+                        .tooltip(tip),
+                )
+                .child(text_span(" now.")),
+        ),
+    );
+    ui.prepare_frame();
+    let boxes = |ui: &Ui| {
+        let semantics = ui.semantics.borrow();
+        let scene = ui.scene.borrow();
+        let (link, _) = semantics
+            .iter()
+            .find(|(_, s)| s.role == Role::Button && s.label == "the planning chat thread")
+            .expect("the run's box");
+        let fragments: Vec<_> = scene
+            .children(link)
+            .iter()
+            .filter(|id| matches!(scene.kind(**id), NodeKind::Quad(_)))
+            .map(|id| scene.bounds(*id))
+            .collect();
+        (link, scene.bounds(link), fragments)
+    };
+    let (link, first, rest) = boxes(&ui);
+    assert!(!rest.is_empty(), "wrapped over two lines: {first:?}");
+    let second = rest[0];
+    hover(&mut ui, second.x + 4., second.y + second.height / 2.);
+    assert!(showing(&ui, "Open chat"), "over its second line");
+    hover(&mut ui, first.x + 4., first.y + first.height / 2.);
+    assert!(showing(&ui, "Open chat"), "and its first");
+    assert_eq!(boxes(&ui).0, link, "its box kept as the paragraph restyles");
+    hover(&mut ui, 280., 180.);
+    assert!(!showing(&ui, "Open chat"), "gone as the pointer leaves");
+    hover(&mut ui, second.x + 4., second.y + second.height / 2.);
+    assert!(showing(&ui, "Open chat"));
+    key(&mut ui, Key::Escape);
+    assert!(!showing(&ui, "Open chat"), "a key closes it");
+    // Still a control: a click on either line acts, Tab reaches it and
+    // shows its tooltip, and Enter acts.
+    let press = |ui: &mut Ui, x: f32, y: f32| {
+        let button = zgx::input::PointerButton::Primary;
+        ui.dispatch(InputEvent::PointerDown { x, y, button });
+        ui.dispatch(InputEvent::PointerUp { x, y, button });
+        ui.prepare_frame();
+    };
+    hover(&mut ui, 280., 180.);
+    key(&mut ui, Key::Tab);
+    assert_eq!(ui.input.focused(), Some(link));
+    assert!(showing(&ui, "Open chat"), "shown on keyboard focus");
+    key(&mut ui, Key::Enter);
+    assert_eq!(clicks.get(), 1, "Enter acts");
+    press(&mut ui, first.x + 4., first.y + first.height / 2.);
+    press(&mut ui, second.x + 4., second.y + second.height / 2.);
+    assert_eq!(clicks.get(), 3, "a click on each line");
+}
+
+#[test]
 fn a_tooltip_describes_its_view_and_shows_on_keyboard_focus() {
     use zgx::{input::PointerButton, semantics::Role};
     let mut ui = Ui::new(300., 200.);

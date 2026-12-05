@@ -1554,6 +1554,10 @@ fn decorated(mut view: View, node: &Rc<Node>, vm: &Rc<Vm>, low: &Rc<Lowering>) -
 /// `anchor` with its tooltip: zgx's own (`View::tooltip`), its content the
 /// script's node or text in the theme's look.
 fn tooltip(anchor: View, tip: &crate::node::Tooltip, low: &Rc<Lowering>) -> View {
+    anchor.tooltip(core_tooltip(tip, low))
+}
+/// A node's or a span's tooltip as zgx shows it.
+fn core_tooltip(tip: &crate::node::Tooltip, low: &Rc<Lowering>) -> zgx::compose::Tooltip {
     use crate::node::TooltipContent;
     let mut core: zgx::compose::Tooltip = match tip.content.as_ref().expect("a tooltip's content") {
         TooltipContent::Node(node) => lower(node, low).into(),
@@ -1565,7 +1569,7 @@ fn tooltip(anchor: View, tip: &crate::node::Tooltip, low: &Rc<Lowering>) -> View
     if let Some(delay) = tip.delay {
         core = core.delay(delay);
     }
-    anchor.tooltip(core.interactive(tip.interactive))
+    core.interactive(tip.interactive)
 }
 
 /// `view` under the theme scope `theme = …` asks for.
@@ -9280,6 +9284,9 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
         click: Option<Handler>,
         href: Option<Arc<str>>,
         rare: Option<Rc<crate::node::SpanRare>>,
+        /// Its tooltip, made once: the same each time the paragraph is
+        /// built, so the one showing stays.
+        tooltip: Option<Rc<dyn Fn() -> zgx::compose::Tooltip>>,
     }
     #[derive(Clone, Copy)]
     struct SpanStyle {
@@ -9348,6 +9355,15 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
                 click: s.click.clone(),
                 href: s.href.clone(),
                 rare: s.rare.clone(),
+                tooltip: s
+                    .rare
+                    .as_ref()
+                    .and_then(|rare| rare.tooltip.clone())
+                    .filter(|tip| tip.content.is_some())
+                    .map(|tip| {
+                        let low = low.clone();
+                        Rc::new(move || core_tooltip(&tip, &low)) as Rc<dyn Fn() -> _>
+                    }),
             }
         })
         .collect();
@@ -9509,6 +9525,9 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
                     if let Some(label) = &rare.label {
                         out = out.label(label.clone());
                     }
+                }
+                if let Some(build) = &span.tooltip {
+                    out = out.tooltip(build.clone());
                 }
                 if let Some(href) = &span.href {
                     out = out.href(href.clone());

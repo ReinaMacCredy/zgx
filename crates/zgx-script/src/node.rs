@@ -2083,6 +2083,8 @@ pub(crate) struct SpanRare {
     pub icon: Option<SpanIcon>,
     /// `icon_end`: one after the text, in the line.
     pub icon_end: Option<SpanIcon>,
+    /// `tooltip` and its options, as a node's.
+    pub tooltip: Option<Tooltip>,
     /// Room after the text, given apart from the room before it
     /// (`padding = { before, after, down }`).
     pub padding_end: Option<f32>,
@@ -2141,6 +2143,43 @@ pub(crate) enum TooltipContent {
     Text(String),
     /// The app's own content (its look and all).
     Node(Rc<Node>),
+}
+
+/// `tooltip = "text" | node`, `tooltip_placement`, `tooltip_interactive`
+/// or `tooltip_delay` (milliseconds the pointer rests before it shows), a
+/// node's or a span's, into `tip`.
+#[cold]
+#[inline(never)]
+fn tooltip_option(
+    lua: &Lua,
+    key: &[u8],
+    value: mlua::Value,
+    tip: &mut Tooltip,
+) -> mlua::Result<()> {
+    match key {
+        b"tooltip" => {
+            tip.content = match value {
+                mlua::Value::Nil => None,
+                mlua::Value::String(text) => Some(TooltipContent::Text(text.to_string_lossy())),
+                mlua::Value::UserData(ud) if ud.is::<NodeUd>() => {
+                    Some(TooltipContent::Node(ud.borrow::<NodeUd>()?.0.clone()))
+                }
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "`tooltip` takes a string or a node, not {}",
+                        other.type_name()
+                    )));
+                }
+            }
+        }
+        b"tooltip_placement" => tip.placement = placement_of(value)?,
+        b"tooltip_interactive" => tip.interactive = lua.unpack(value)?,
+        _ => {
+            let ms: f64 = lua.unpack(value)?;
+            tip.delay = Some(crate::duration_ms("tooltip_delay", ms)?);
+        }
+    }
+    Ok(())
 }
 
 /// A list's row heights: a list of numbers, a state holding one, or a
@@ -5053,33 +5092,13 @@ fn fill_from(
                 node.rare_mut().selection_colors.get_or_insert_default()[at] =
                     Some(source(lua, Ty::Color, key, value)?);
             }
-            "tooltip" => {
-                let content = match value {
-                    mlua::Value::Nil => None,
-                    mlua::Value::String(text) => Some(TooltipContent::Text(text.to_string_lossy())),
-                    mlua::Value::UserData(ud) if ud.is::<NodeUd>() => {
-                        Some(TooltipContent::Node(ud.borrow::<NodeUd>()?.0.clone()))
-                    }
-                    other => {
-                        return Err(mlua::Error::runtime(format!(
-                            "`tooltip` takes a string or a node, not {}",
-                            other.type_name()
-                        )));
-                    }
-                };
-                node.rare_mut().tooltip.get_or_insert_default().content = content;
-            }
-            "tooltip_placement" => {
-                node.rare_mut().tooltip.get_or_insert_default().placement = placement_of(value)?;
-            }
-            "tooltip_interactive" => {
-                node.rare_mut().tooltip.get_or_insert_default().interactive = lua.unpack(value)?;
-            }
-            // Milliseconds the pointer rests before it shows (300).
-            "tooltip_delay" => {
-                let ms: f64 = lua.unpack(value)?;
-                node.rare_mut().tooltip.get_or_insert_default().delay =
-                    Some(crate::duration_ms("tooltip_delay", ms)?);
+            "tooltip" | "tooltip_placement" | "tooltip_interactive" | "tooltip_delay" => {
+                tooltip_option(
+                    lua,
+                    key.as_bytes(),
+                    value,
+                    node.rare_mut().tooltip.get_or_insert_default(),
+                )?
             }
             "pointer_events" => {
                 node.rare_mut().pointer_events = Some(match &value {
@@ -5881,6 +5900,14 @@ fn span(lua: &Lua, arg: mlua::Value, literal: bool) -> mlua::Result<Span> {
                 // Its name for assistive technology: a key no other arm
                 // takes is checked for it, a known key pays nothing.
                 b"label" => span_label(lua, given, &mut span)?,
+                b"tooltip" | b"tooltip_placement" | b"tooltip_interactive" | b"tooltip_delay" => {
+                    tooltip_option(
+                        lua,
+                        key,
+                        given,
+                        rare_mut(&mut span).tooltip.get_or_insert_default(),
+                    )?
+                }
                 _ => {}
             }
             Ok(())

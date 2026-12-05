@@ -6047,6 +6047,15 @@ export type SpanProps = {
 		radius: number?,
 		pad: number?,
 	}?,
+	-- Shown over the run while the pointer rests on any of its lines, as an
+	-- element's `tooltip` and its options are: text in the theme's look or
+	-- a node of the app's own (a hover card with `tooltip_interactive`,
+	-- which the pointer can move into, and Escape closes). Plain values,
+	-- not followed.
+	tooltip: (string | Node)?,
+	tooltip_placement: Placement?,
+	tooltip_interactive: boolean?,
+	tooltip_delay: number?,
 	-- A click (and a middle click, which passes as a ⌘-click) on the run,
 	-- a link: told the keys held. Returning `true` handled it: its `href`
 	-- doesn't open.

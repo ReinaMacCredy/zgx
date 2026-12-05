@@ -2397,6 +2397,57 @@ fn an_interactive_hover_card_stays_while_the_pointer_is_on_it() {
 }
 
 #[test]
+fn a_spans_hover_card_stays_while_the_pointer_is_on_it_and_escape_closes_it() {
+    use zgx::input::{InputEvent, Key, Modifiers};
+    let mut h = Harness::inline(
+        r##"return ui.column { p = 40, gap = 10,
+            ui.rich { id = "p", w = 300,
+                ui.span { "@planning", on_click = function() end, underline = false,
+                    tooltip_interactive = true, tooltip_placement = { side = "bottom", offset = 4 },
+                    tooltip = ui.column { id = "card", w = 120, h = 60, bg = "#202020" } },
+                ui.span { " is on it" } },
+            ui.div { id = "away", w = 40, h = 20, mt = 200 } }"##,
+    );
+    h.frames(2);
+    let visible = |h: &mut Harness, id: &str| {
+        h.frames(1);
+        h.find(id).is_some_and(|n| {
+            let scene = h.ui.scene.borrow();
+            scene.visible_bounds(n).is_some_and(|b| b.width > 0.) && scene.effects(n).opacity > 0.
+        })
+    };
+    let to = |h: &mut Harness, id: &str| {
+        let b = h.bounds(id);
+        h.ui.dispatch(InputEvent::PointerMove {
+            x: b.x + 5.,
+            y: b.y + 5.,
+        });
+        h.frames(1);
+    };
+    to(&mut h, "p");
+    assert!(!visible(&mut h, "card"), "not at once");
+    wait_ms(&mut h, tooltip_waits().0 + 250);
+    assert!(visible(&mut h, "card"), "open after a rest on the span");
+    to(&mut h, "card");
+    wait_ms(&mut h, 250);
+    assert!(visible(&mut h, "card"), "kept while the pointer is on it");
+    to(&mut h, "away");
+    wait_ms(&mut h, 450);
+    assert!(!visible(&mut h, "card"), "gone once the pointer left both");
+    to(&mut h, "p");
+    wait_ms(&mut h, tooltip_waits().0 + 250);
+    assert!(visible(&mut h, "card"));
+    h.ui.dispatch(InputEvent::KeyDown {
+        key: Key::Escape,
+        modifiers: Modifiers::default(),
+        repeat: false,
+    });
+    wait_ms(&mut h, 200);
+    assert!(!visible(&mut h, "card"), "Escape closes it");
+    assert_eq!(h.error(), None);
+}
+
+#[test]
 fn one_tooltip_shows_at_a_time() {
     use zgx::input::InputEvent;
     let mut h = Harness::inline(

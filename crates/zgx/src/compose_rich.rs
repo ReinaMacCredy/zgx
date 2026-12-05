@@ -71,6 +71,21 @@ pub(crate) struct LinkRare {
     pub menu: Option<SpanMenu>,
     /// What assistive technology reads in place of its text (`TextSpan::label`).
     pub label: Option<Arc<str>>,
+    /// Its tooltip (`TextSpan::tooltip`).
+    pub tooltip: Option<SpanTooltip>,
+}
+/// A span's tooltip (`TextSpan::tooltip`): made as its box mounts.
+#[derive(Clone)]
+pub(crate) struct SpanTooltip(Rc<dyn Fn() -> crate::compose::Tooltip>);
+impl std::fmt::Debug for SpanTooltip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpanTooltip")
+    }
+}
+impl PartialEq for SpanTooltip {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
 }
 impl Link {
     /// A link, not a run with only a menu: focusable, with a ring.
@@ -82,6 +97,9 @@ impl Link {
     }
     fn label(&self) -> Option<&str> {
         self.rare.as_ref()?.label.as_deref()
+    }
+    fn tooltip(&self) -> Option<&SpanTooltip> {
+        self.rare.as_ref()?.tooltip.as_ref()
     }
 }
 /// A run of the paragraph, for a menu told which was asked on: where it
@@ -391,6 +409,16 @@ impl TextSpan {
     #[doc(hidden)]
     pub fn label(mut self, label: impl Into<Arc<str>>) -> Self {
         self.link_rare().label = Some(label.into());
+        self
+    }
+    /// A tooltip over the run while the pointer rests on any of its lines,
+    /// as `View::tooltip` shows one: an interactive card stays while the
+    /// pointer is on the run or on it, and Escape closes it. `build` makes
+    /// it as the run's box mounts; the same `build` (one `Rc`) given as the
+    /// paragraph is built again keeps the one showing, a new one makes it
+    /// again.
+    pub fn tooltip(mut self, build: Rc<dyn Fn() -> crate::compose::Tooltip>) -> Self {
+        self.link_rare().tooltip = Some(SpanTooltip(build));
         self
     }
     /// Its link's rare options, made as the first is set: out of line, so
@@ -822,6 +850,11 @@ pub(crate) fn mount_links(
     use std::cell::Cell;
     struct Mounted {
         node: NodeId,
+        /// What removing it removes: its box, or what holds a box with a
+        /// tooltip.
+        root: NodeId,
+        /// The tooltip its box was made with.
+        tip: Option<SpanTooltip>,
         fragments: Rc<RefCell<Vec<NodeId>>>,
         action: Rc<RefCell<LinkTarget>>,
         /// Focused and showing it (`:focus-visible`).
@@ -834,6 +867,54 @@ pub(crate) fn mount_links(
         events: bool,
         /// Restyled under the pointer: no ring for hover.
         styled: Rc<Cell<bool>>,
+    }
+    /// `link`'s box in `owner`. One with a tooltip is `View::tooltip`'s
+    /// anchor, in a box of no size, so the tooltip's place takes no room in
+    /// the paragraph's.
+    fn new_box(
+        ui: &mut crate::widgets::Ui,
+        owner: NodeId,
+        link: &Link,
+        environment: &crate::compose::Environment,
+    ) -> Mounted {
+        let absolute = Style {
+            absolute: true,
+            ..Default::default()
+        };
+        let tip = link.tooltip().cloned();
+        let (root, node) = match &tip {
+            None => {
+                let node = ui.container(owner, Layout::Overlay, absolute);
+                (node, node)
+            }
+            Some(tip) => {
+                use crate::style::Styled;
+                let anchor = Rc::new(Cell::new(None));
+                let mounted = anchor.clone();
+                let view = crate::compose::div().absolute().w(0.).h(0.).child(
+                    crate::compose::div()
+                        .absolute()
+                        .on_mount(move |handle| mounted.set(Some(handle.node())))
+                        .tooltip((tip.0)()),
+                );
+                let runtime = ui.runtime.clone();
+                let root = runtime
+                    .untracked(|| crate::compose::mount(ui, owner, view, environment.clone()));
+                (root, anchor.get().expect("mounted with its holder"))
+            }
+        };
+        Mounted {
+            node,
+            root,
+            tip,
+            fragments: Rc::new(RefCell::new(Vec::new())),
+            action: Rc::new(RefCell::new(LinkTarget::of(link))),
+            focus: Rc::new(Cell::new(false)),
+            hover: Rc::new(Cell::new(false)),
+            styled: Rc::new(Cell::new(link.styled_hover)),
+            menu: false,
+            events: false,
+        }
     }
     // Its box and its owner's, watched once it has a link to place: most
     // paragraphs never do, and each box watched is published at every
@@ -926,34 +1007,29 @@ pub(crate) fn mount_links(
             if let Some(boxes) = &boxes {
                 boxes.borrow_mut().pop();
             }
-            ui.remove(old.node);
+            ui.remove(old.root);
             if !ui.scene.borrow().contains(owner) {
                 return;
             }
         }
         for (index, link) in data.links.iter().enumerate() {
             if index == mounted.len() {
-                let node = ui.container(
-                    owner,
-                    Layout::Overlay,
-                    Style {
-                        absolute: true,
-                        ..Default::default()
-                    },
-                );
+                let made = new_box(&mut ui, owner, link, &environment);
                 if let Some(boxes) = &boxes {
-                    boxes.borrow_mut().push(node);
+                    boxes.borrow_mut().push(made.node);
                 }
-                mounted.push(Mounted {
-                    node,
-                    fragments: Rc::new(RefCell::new(Vec::new())),
-                    action: Rc::new(RefCell::new(LinkTarget::of(link))),
-                    focus: Rc::new(Cell::new(false)),
-                    hover: Rc::new(Cell::new(false)),
-                    styled: Rc::new(Cell::new(link.styled_hover)),
-                    menu: false,
-                    events: false,
-                });
+                mounted.push(made);
+            } else if mounted[index].tip.as_ref() != link.tooltip() {
+                // Another tooltip (or none): a box made for it.
+                let made = new_box(&mut ui, owner, link, &environment);
+                if let Some(boxes) = &boxes {
+                    boxes.borrow_mut()[index] = made.node;
+                }
+                let old = std::mem::replace(&mut mounted[index], made);
+                ui.remove(old.root);
+                if !ui.scene.borrow().contains(owner) {
+                    return;
+                }
             }
             let entry = &mut mounted[index];
             // A link's hand, ring and keys, once it is one.
@@ -1098,6 +1174,12 @@ pub(crate) fn mount_links(
                         }
                     }
                 });
+                // (A box with a tooltip heard its tooltip's first.)
+                let mut options = ui.input.options(node).unwrap_or_default();
+                if !options.focusable {
+                    options.focusable = true;
+                    ui.input.set_options(node, options);
+                }
             }
             entry.styled.set(link.styled_hover);
             let old = entry.action.replace(LinkTarget::of(link));
