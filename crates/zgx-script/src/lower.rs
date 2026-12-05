@@ -9270,6 +9270,7 @@ fn span_icon(icon: &crate::node::SpanIcon, vm: &Rc<Vm>, low: &Lowering) -> zgx::
         bg: icon.bg.as_ref().and_then(crate::node::themed_color),
         radius: icon.radius,
         pad: icon.pad,
+        spin: icon.spin,
     }
 }
 

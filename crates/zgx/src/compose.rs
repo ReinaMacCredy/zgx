@@ -6669,7 +6669,7 @@ fn mount_rich(
         environment,
         boxes,
     );
-    crate::compose_rich::mount_icons(ui, root, paragraph, content_state.clone());
+    crate::compose_rich::mount_icons(ui, root, paragraph, content_state.clone(), environment);
     let weak = ui.downgrade();
     let typography = environment.typography.clone();
     let theme = environment.theme.clone();

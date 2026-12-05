@@ -32,6 +32,7 @@ fn paragraph_at(offset: Signal<f32>, top: f32) -> View {
         bg: None,
         radius: 0.,
         pad: 0.,
+        spin: None,
     };
     scroll(offset).w(W).h(H).child(
         column().pt(top).pl(10.).child(

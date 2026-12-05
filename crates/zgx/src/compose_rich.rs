@@ -129,6 +129,8 @@ pub(crate) struct InlineIcon {
     /// The well it sits on (`SpanIcon::bg`), resolved: drawn under it,
     /// `pad` larger on every side.
     pub well: Option<IconWell>,
+    /// A turn every this many milliseconds (`SpanIcon::spin`), if it spins.
+    pub spin: Option<f32>,
 }
 /// An inline icon's well: a rounded fill under it, `pad` past it on every
 /// side.
@@ -159,6 +161,11 @@ pub struct SpanIcon {
     pub radius: f32,
     /// The well's room round the icon, on every side.
     pub pad: f32,
+    /// One full turn every this many milliseconds, if it spins (a status
+    /// ring while its chat works): turned in Rust a frame at a time while
+    /// it shows, with no layout and no script, and held still under
+    /// reduced motion. `None`, or not above 0, holds it still.
+    pub spin: Option<f32>,
 }
 impl SpanIcon {
     /// The well's room round it, if it has a well.
@@ -194,6 +201,7 @@ impl SpanIcon {
                 radius: self.radius,
                 pad,
             }),
+            spin: self.spin.filter(|ms| ms.is_finite() && *ms > 0.),
         }
     }
 }
@@ -1276,12 +1284,13 @@ pub(crate) fn mount_links(
 }
 
 /// Draws each inline icon over the room its placeholder keeps, following
-/// the paragraph's layout.
+/// the paragraph's layout, and turns those that spin.
 pub(crate) fn mount_icons(
     ui: &mut crate::widgets::Ui,
     owner: crate::scene::NodeId,
     paragraph: crate::scene::NodeId,
     content: crate::reactive::Signal<Content>,
+    environment: &crate::compose::Environment,
 ) {
     use crate::scene::{NodeId, NodeKind, Style};
     // Watched once it has an icon, as links' boxes are (`mount_links`).
@@ -1296,6 +1305,9 @@ pub(crate) fn mount_icons(
     // scrolling moves the paragraph every frame without reshaping it.
     let mut geometry_key = None;
     let mut rects: Vec<Option<crate::scene::Rect>> = Vec::new();
+    // Set up once an icon spins: a paragraph of still icons pays nothing.
+    let mut spinning: Option<Spinning> = None;
+    let services = environment.services.clone();
     ui.bind(owner, move || {
         let data = content.get();
         let Some(mut ui) = weak.upgrade() else {
@@ -1308,6 +1320,10 @@ pub(crate) fn mount_icons(
             ui.remove(mounted.pop().unwrap());
         }
         if data.icons.is_empty() {
+            if let Some(spinning) = &spinning {
+                spinning.nodes.borrow_mut().clear();
+                drop(spinning.task.borrow_mut().take());
+            }
             return;
         }
         let (bounds, owner_bounds) = observed
@@ -1444,5 +1460,142 @@ pub(crate) fn mount_icons(
                 }
             }
         }
+        // What turns: the icon, in its well if it has one.
+        let spins: Vec<(NodeId, f32)> = {
+            let scene = ui.scene.borrow();
+            data.icons
+                .iter()
+                .zip(&mounted)
+                .filter_map(|(icon, &node)| {
+                    let ms = icon.spin?;
+                    let glyph = match icon.well {
+                        Some(_) => scene.children(node)[0],
+                        None => node,
+                    };
+                    Some((glyph, ms))
+                })
+                .collect()
+        };
+        if spins.is_empty() && spinning.is_none() {
+            return;
+        }
+        spinning
+            .get_or_insert_with(|| Spinning::new(&mut ui, owner))
+            .update(&ui, spins, &services);
     });
+}
+
+/// A paragraph's spinning icons (`SpanIcon::spin`) and the frame loop
+/// turning them while the paragraph shows, the window does and the system
+/// doesn't ask for reduced motion.
+struct Spinning {
+    /// Each icon turning, and its milliseconds a turn.
+    nodes: Rc<RefCell<Vec<(crate::scene::NodeId, f32)>>>,
+    /// Its frame loop, cancelled with the paragraph (`Ui::retain`).
+    task: Rc<RefCell<Option<crate::compose::TaskToken>>>,
+    /// The frame its turns count from, kept as it stops and starts.
+    origin: Rc<std::cell::Cell<Option<crate::time::Instant>>>,
+    visible: crate::reactive::Signal<bool>,
+    presented: crate::reactive::Signal<bool>,
+    themes: Rc<crate::theme::Themes>,
+}
+impl Spinning {
+    fn new(ui: &mut crate::widgets::Ui, owner: crate::scene::NodeId) -> Self {
+        let task: Rc<RefCell<Option<crate::compose::TaskToken>>> = Default::default();
+        ui.retain(owner, task.clone());
+        Self {
+            nodes: Default::default(),
+            task,
+            origin: Default::default(),
+            visible: ui.observe_visibility(owner),
+            presented: ui.observe_presentation(),
+            themes: crate::theme::Themes::of(&ui.runtime),
+        }
+    }
+    /// `spins` the icons turning now: those that stopped, and every one
+    /// under reduced motion, set upright, and the loop run while one turns
+    /// where it can be seen.
+    fn update(
+        &self,
+        ui: &crate::widgets::Ui,
+        spins: Vec<(crate::scene::NodeId, f32)>,
+        services: &crate::reactive::ServiceScope,
+    ) {
+        let still = self.themes.system_preferences().reduced_motion;
+        {
+            let mut scene = ui.scene.borrow_mut();
+            let mut nodes = self.nodes.borrow_mut();
+            for &(node, _) in nodes.iter() {
+                if (still || !spins.iter().any(|&(n, _)| n == node)) && scene.contains(node) {
+                    scene.set_local_transform(node, crate::scene::LocalTransform::IDENTITY);
+                }
+            }
+            *nodes = spins;
+        }
+        let active = !still
+            && !self.nodes.borrow().is_empty()
+            && self.presented.get()
+            && self.visible.get();
+        if !active {
+            drop(self.task.borrow_mut().take());
+            return;
+        }
+        if self.task.borrow().as_ref().is_some_and(|task| !task.finished()) {
+            return;
+        }
+        let (Some(runner), Some(frames)) = (
+            services.get::<crate::compose::TaskRunner>(),
+            services.get::<crate::frame::FrameClock>(),
+        ) else {
+            return;
+        };
+        let turning = turn(
+            ui.downgrade(),
+            self.nodes.clone(),
+            self.origin.clone(),
+            (*frames).clone(),
+        );
+        let token = ui.runtime.untracked(|| runner.spawn(Box::pin(turning)));
+        *self.task.borrow_mut() = Some(token);
+    }
+}
+
+/// Turns `nodes` a frame at a time, each a whole turn every its
+/// milliseconds from `origin`'s frame: their transforms alone, which
+/// composite without layout.
+async fn turn(
+    weak: crate::widgets::WeakUi,
+    nodes: Rc<RefCell<Vec<(crate::scene::NodeId, f32)>>>,
+    origin: Rc<std::cell::Cell<Option<crate::time::Instant>>>,
+    frames: crate::frame::FrameClock,
+) {
+    loop {
+        // A small decorative ring: a 120 Hz display's every refresh adds
+        // nothing to it.
+        let frame = frames.next().max_rate(60.).await;
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let start = match origin.get() {
+            Some(start) => start,
+            None => {
+                origin.set(Some(frame.time));
+                frame.time
+            }
+        };
+        let elapsed = frame.time.saturating_duration_since(start).as_secs_f64() * 1000.;
+        let mut scene = ui.scene.borrow_mut();
+        for &(node, ms) in nodes.borrow().iter() {
+            if scene.contains(node) {
+                let rotate = (elapsed / f64::from(ms)).fract() as f32 * std::f32::consts::TAU;
+                scene.set_local_transform(
+                    node,
+                    crate::scene::LocalTransform {
+                        rotate,
+                        ..crate::scene::LocalTransform::IDENTITY
+                    },
+                );
+            }
+        }
+    }
 }

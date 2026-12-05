@@ -224,6 +224,7 @@ fn hover_styles_icons_and_fades_are_css() {
                     bg: None,
                     radius: 0.,
                     pad: 0.,
+                    spin: None,
                 }))
                 .child(text_span("new").fade_in(TextFade {
                     start: fade_now(),

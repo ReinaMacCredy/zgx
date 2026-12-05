@@ -1373,6 +1373,86 @@ fn a_span_icon_end_sits_after_its_text_inside_the_wash() {
 }
 
 #[test]
+fn a_spinning_span_icon_turns_in_place_while_it_shows() {
+    use zgx::{scene::NodeKind, theme::SystemPreferences};
+    let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><rect width='12' height='12'/></svg>"#;
+    let chip = |spin: &str| {
+        let h = Harness::inline(&format!(
+            r##"local shown = ui.state("shown", true)
+            return ui.column {{ w = 300, opacity = function() return if shown:get() then 1 else 0 end,
+                ui.rich {{ id = "p", ui.span {{ "notes.rs", literal = true, bg = "#ff0000",
+                    padding = {{ 2, 1 }}, icon_end = {{ code = "{svg}", size = 8, gap = 3,
+                    bg = "#00ff00", pad = 1{spin} }} }} }} }}"##
+        ));
+        h.frames(2);
+        h
+    };
+    // The paragraph's width, the icon's box in it, and its turn.
+    let icon = |h: &mut Harness| {
+        let p = h.find("p").unwrap();
+        let scene = h.ui.scene.borrow();
+        let origin = scene.bounds(p);
+        let mut stack = vec![p];
+        while let Some(n) = stack.pop() {
+            if let NodeKind::Svg(_) = scene.kind(n) {
+                let b = scene.bounds(n);
+                let place = (origin.width, b.x - origin.x, b.y - origin.y, b.width);
+                return (place, scene.local_transform(n).rotate);
+            }
+            stack.extend(scene.children(n).iter().copied());
+        }
+        panic!("no icon")
+    };
+    let mut still = chip("");
+    let (place, _) = icon(&mut still);
+    assert!(!still.clock.wants_frame(), "a still icon asks for no frames");
+    let mut h = chip(", spin = 1000");
+    assert!(h.clock.wants_frame(), "a spinning one does while it shows");
+    let (spun, before) = icon(&mut h);
+    assert_eq!(spun, place, "spinning lays out as still");
+    let calls = h.calls();
+    h.frames(15);
+    let (spun, after) = icon(&mut h);
+    assert_eq!(spun, place, "turning moves nothing in the layout");
+    let turned = (after - before).rem_euclid(std::f32::consts::TAU);
+    assert!(
+        (turned - std::f32::consts::FRAC_PI_2).abs() < 0.05,
+        "a quarter turn in a quarter of its second: {before} → {after}"
+    );
+    assert_eq!(h.calls(), calls, "no script runs as it turns");
+    // Faded out, or the window not shown: no frames, and again once seen.
+    h.host
+        .set_state("shown", zgx_script::Value::Bool(false))
+        .unwrap();
+    h.frames(2);
+    assert!(!h.clock.wants_frame(), "hidden, it asks for no frames");
+    h.host
+        .set_state("shown", zgx_script::Value::Bool(true))
+        .unwrap();
+    h.frames(2);
+    assert!(h.clock.wants_frame(), "shown again, it turns again");
+    h.ui.set_presented(false);
+    h.frames(2);
+    assert!(!h.clock.wants_frame(), "the window hidden, no frames");
+    h.ui.set_presented(true);
+    h.frames(2);
+    assert!(h.clock.wants_frame());
+    // Reduced motion holds it still, upright.
+    let reduced = |reduced_motion| SystemPreferences {
+        reduced_motion,
+        increased_contrast: false,
+        reduced_transparency: false,
+    };
+    h.ui.theme().set_system_preferences(reduced(true));
+    h.frames(2);
+    assert!(!h.clock.wants_frame(), "reduced motion asks for no frames");
+    assert_eq!(icon(&mut h), (place, 0.), "and holds it upright");
+    h.ui.theme().set_system_preferences(reduced(false));
+    h.frames(2);
+    assert!(h.clock.wants_frame());
+}
+
+#[test]
 fn a_span_says_how_its_underline_is_drawn() {
     use zgx::{
         rich_text::LineStyle,

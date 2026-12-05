@@ -1862,7 +1862,7 @@ pub(crate) struct Span {
     /// What few spans have (an icon, a menu), apart: most spans carry none.
     pub rare: Option<Rc<SpanRare>>,
 }
-/// A span's `icon = { src | code, size, gap, tint, bg, radius, pad }`
+/// A span's `icon = { src | code, size, gap, tint, bg, radius, pad, spin }`
 /// (an atom's leading icon too).
 fn icon_spec(icon: &Table) -> mlua::Result<SpanIcon> {
     let src = match (
@@ -1885,6 +1885,7 @@ fn icon_spec(icon: &Table) -> mlua::Result<SpanIcon> {
         bg: (!matches!(bg, Value::Nil)).then_some(bg),
         radius: icon.get::<Option<f32>>("radius")?.unwrap_or(0.).max(0.),
         pad: icon.get::<Option<f32>>("pad")?.unwrap_or(0.).max(0.),
+        spin: icon.get::<Option<f32>>("spin")?,
     })
 }
 /// How a textarea's atoms show beyond a wash (`atom_style = { color,
@@ -2048,6 +2049,7 @@ pub(crate) fn atom_look_of(style: &Value) -> Option<AtomLook> {
                 .cloned(),
             radius: number(icon.field("radius")).map_or(0., |n| (n as f32).max(0.)),
             pad: number(icon.field("pad")).map_or(0., |n| (n as f32).max(0.)),
+            spin: None,
         })
     });
     let look = AtomLook {
@@ -2105,7 +2107,7 @@ pub(crate) struct SpanRare {
     pub line_height: Option<f32>,
 }
 /// `ui.span { icon = { src = …, size = 12, gap = 4, tint = …, bg = …,
-/// radius = 4, pad = 2 } }`.
+/// radius = 4, pad = 2, spin = 1000 } }`.
 #[derive(Clone)]
 pub(crate) struct SpanIcon {
     /// A file, `https://…`, or `code:<svg …>`.
@@ -2119,6 +2121,8 @@ pub(crate) struct SpanIcon {
     pub bg: Option<Value>,
     pub radius: f32,
     pub pad: f32,
+    /// A turn every this many milliseconds.
+    pub spin: Option<f32>,
 }
 
 /// `Node::press_flags`: a press on it moves the window.

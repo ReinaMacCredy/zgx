@@ -2919,7 +2919,10 @@ export type SpanProps = {
 	-- (a colour or token), `pad` larger than it on every side (0), its
 	-- corner `radius` (0), drawn over the span's background and under the
 	-- icon; the line keeps the well's room. A span of no text with an icon
-	-- is the icon alone: nothing of it is copied or read out.
+	-- is the icon alone: nothing of it is copied or read out. `spin` turns
+	-- it once every that many milliseconds (a status ring while a chat
+	-- works), with no layout and no script, while it shows; reduced motion
+	-- holds it still.
 	icon: {
 		src: string?,
 		code: string?,
@@ -2929,6 +2932,7 @@ export type SpanProps = {
 		bg: Color?,
 		radius: number?,
 		pad: number?,
+		spin: number?,
 	}?,
 	-- An icon after the text, as `icon` (a status dot after a name): `gap`
 	-- after the text, inside the padding and background, and kept on the
@@ -2942,6 +2946,7 @@ export type SpanProps = {
 		bg: Color?,
 		radius: number?,
 		pad: number?,
+		spin: number?,
 	}?,
 	-- Shown over the run while the pointer rests on any of its lines, as an
 	-- element's `tooltip` and its options are: text in the theme's look or
