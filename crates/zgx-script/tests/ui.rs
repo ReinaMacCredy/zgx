@@ -1309,6 +1309,70 @@ fn a_padded_span_wraps_its_icon_and_text() {
 }
 
 #[test]
+fn a_span_icon_end_sits_after_its_text_inside_the_wash() {
+    use zgx::scene::NodeKind;
+    let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'><rect width='12' height='12'/></svg>"#;
+    let measure = |extra: &str| {
+        let mut h = Harness::inline(&format!(
+            r##"return ui.column {{ w = 300, ui.rich {{ id = "p", selectable = true,
+                ui.span {{ "notes.rs", literal = true{extra} }} }} }}"##
+        ));
+        h.frames(2);
+        let p = h.find("p").unwrap();
+        let (mut icons, mut width, mut washed) = (Vec::new(), 0., true);
+        {
+            let scene = h.ui.scene.borrow();
+            let origin = scene.bounds(p);
+            let mut stack = vec![p];
+            while let Some(n) = stack.pop() {
+                match scene.kind(n) {
+                    NodeKind::Svg(_) => {
+                        let b = scene.bounds(n);
+                        icons.push((b.x - origin.x, b.width));
+                    }
+                    NodeKind::RichText { text } => {
+                        width = scene.bounds(n).width;
+                        washed = text.runs().iter().all(|r| r.background.is_some());
+                    }
+                    _ => {}
+                }
+                stack.extend(scene.children(n).iter().copied());
+            }
+        }
+        icons.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(h.ui.select_all_text(p));
+        (icons, width, washed, h.ui.selected_text())
+    };
+    let (_, plain, _, _) = measure("");
+    let (icons, chip, washed, copied) = measure(&format!(
+        r##", bg = "#ff0000", padding = {{ 2, 1 }}, icon = {{ code = "{svg}", size = 12, gap = 4 }}, icon_end = {{ code = "{svg}", size = 8, gap = 3 }}"##
+    ));
+    assert!(
+        (chip - plain - (2. + 12. + 4. + 3. + 8. + 2.)).abs() < 0.5,
+        "2 + 12 + 4 + text + 3 + 8 + 2: {plain} → {chip}"
+    );
+    let [(lead_x, lead_w), (end_x, end_w)] = icons[..] else {
+        panic!("both icons drawn: {icons:?}")
+    };
+    assert_eq!((lead_x.round(), lead_w, end_w), (2., 12., 8.));
+    assert!(
+        (end_x - (chip - 2. - 8.)).abs() < 0.5,
+        "after the text and its gap, inside the padding after: {end_x} in {chip}"
+    );
+    assert!(washed, "the wash under both icons and the text");
+    assert_eq!(copied, "notes.rs", "the icons never copied");
+    // Alone, after the text only: the room before stays the padding's.
+    let (icons, alone, _, _) = measure(&format!(
+        r##", padding = {{ 2, 0 }}, icon_end = {{ code = "{svg}", size = 8, gap = 3 }}"##
+    ));
+    assert!(
+        (alone - plain - (2. + 3. + 8. + 2.)).abs() < 0.5,
+        "{plain} → {alone}"
+    );
+    assert_eq!(icons.len(), 1);
+}
+
+#[test]
 fn a_span_says_how_its_underline_is_drawn() {
     use zgx::{
         rich_text::LineStyle,

@@ -6075,7 +6075,12 @@ fn paragraph_effect<const LOCATING: bool>(
         let mut spanned = Vec::new();
         for (index, mut span) in spans.into_iter().enumerate() {
             // An icon alone keeps its room: no text of its own to copy.
-            if span.text.is_empty() && span.extras.as_ref().is_none_or(|e| e.icon.is_none()) {
+            if span.text.is_empty()
+                && span
+                    .extras
+                    .as_ref()
+                    .is_none_or(|e| e.icon.is_none() && e.icon_end.is_none())
+            {
                 continue;
             }
             let link = span.action.is_some() || span.href.is_some();
@@ -6083,12 +6088,14 @@ fn paragraph_effect<const LOCATING: bool>(
             // With an icon, or room after the text other than before it, the
             // room is kept apart from the text's run: `room_after` is then
             // what follows the text. Negative (no room is), otherwise.
-            let (hover, icon, rare, plain, room_after, boxed) = match span.extras.take() {
-                None => (None, None, None, false, -1., false),
+            let (hover, icon, icon_end, rare, plain, room_after, boxed) = match span.extras.take() {
+                None => (None, None, None, None, false, -1., false),
                 Some(extras) => {
                     let extras = *extras;
                     let end = extras.padding_end.unwrap_or(span.padding[0]);
-                    let apart = extras.icon.is_some() || end != span.padding[0];
+                    let apart = extras.icon.is_some()
+                        || extras.icon_end.is_some()
+                        || end != span.padding[0];
                     // Its text's run comes next, after the room before it
                     // when that's apart. Noted here, where only spans with
                     // extras come, so a plain span pays nothing for fades.
@@ -6098,6 +6105,7 @@ fn paragraph_effect<const LOCATING: bool>(
                     (
                         extras.hover,
                         extras.icon,
+                        extras.icon_end,
                         extras.link,
                         extras.plain,
                         if apart { end } else { -1. },
@@ -6218,54 +6226,19 @@ fn paragraph_effect<const LOCATING: bool>(
                 (Some(icon), Some(range)) => {
                     let lead = span.padding[0];
                     // (A well takes its room round the icon too.)
-                    let pad = if icon.bg.is_some() { icon.pad } else { 0. };
+                    let room = lead + icon.size + 2. * icon.well_pad() + icon.gap;
                     runs.push(crate::rich_text::TextRun {
                         background: span.background,
                         underline: None,
                         strikethrough: None,
-                        padding: [
-                            (lead + icon.size + 2. * pad + icon.gap) / 2.,
-                            span.padding[1],
-                        ],
+                        padding: [room / 2., span.padding[1]],
                         radius: span.radius,
                         range: range.clone(),
                         font: font.clone(),
                         font_size,
                         color,
                     });
-                    icons.push(crate::compose_rich::InlineIcon {
-                        range,
-                        svg: match icon.tint {
-                            Some(crate::theme::Themed::Value(tint)) => {
-                                std::sync::Arc::new(icon.svg.tinted(tint))
-                            }
-                            Some(crate::theme::Themed::Token(token)) => std::sync::Arc::new(
-                                icon.svg.tinted(
-                                    theme
-                                        .get(token)
-                                        .color()
-                                        .unwrap_or(crate::scene::Color(0, 0, 0, 0)),
-                                ),
-                            ),
-                            None if icon.svg.follows_text_color() => {
-                                std::sync::Arc::new(icon.svg.tinted(color))
-                            }
-                            None => icon.svg,
-                        },
-                        size: icon.size,
-                        inset: lead,
-                        well: icon.bg.and_then(|bg| {
-                            let color = match bg {
-                                crate::theme::Themed::Value(color) => Some(color),
-                                crate::theme::Themed::Token(token) => theme.get(token).color(),
-                            }?;
-                            Some(crate::compose_rich::IconWell {
-                                color,
-                                radius: icon.radius,
-                                pad,
-                            })
-                        }),
-                    });
+                    icons.push(icon.inline(range, lead, color, &theme));
                 }
                 _ => {}
             }
@@ -6304,14 +6277,23 @@ fn paragraph_effect<const LOCATING: bool>(
                     color,
                 });
             }
-            // The room after the text: a placeholder of its own.
-            if room_after > 0. {
+            // The room after the text, and an icon there: a placeholder
+            // of its own.
+            let room = match &icon_end {
+                Some(icon) => icon.gap + icon.size + 2. * icon.well_pad() + room_after,
+                None => room_after,
+            };
+            if room > 0. {
                 content.push_str(crate::compose_rich::ICON_PLACEHOLDER);
+                if let Some(icon) = icon_end {
+                    let gap = icon.gap;
+                    icons.push(icon.inline(text_end..content.len(), gap, color, &theme));
+                }
                 runs.push(crate::rich_text::TextRun {
                     background: span.background,
                     underline: None,
                     strikethrough: None,
-                    padding: [room_after / 2., span.padding[1]],
+                    padding: [room / 2., span.padding[1]],
                     radius: span.radius,
                     range: text_end..content.len(),
                     font,

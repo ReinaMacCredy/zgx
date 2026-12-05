@@ -2081,6 +2081,8 @@ fn rare_mut(span: &mut Span) -> &mut SpanRare {
 pub(crate) struct SpanRare {
     /// An icon before the text, in the line.
     pub icon: Option<SpanIcon>,
+    /// `icon_end`: one after the text, in the line.
+    pub icon_end: Option<SpanIcon>,
     /// Room after the text, given apart from the room before it
     /// (`padding = { before, after, down }`).
     pub padding_end: Option<f32>,
@@ -5857,7 +5859,8 @@ fn span(lua: &Lua, arg: mlua::Value, literal: bool) -> mlua::Result<Span> {
                         themed_color(&hover.get::<Value>("color")?),
                     ));
                 }
-                b"icon" => span_icon(lua, given, &mut span)?,
+                b"icon" => span_icon(lua, given, &mut span, false)?,
+                b"icon_end" => span_icon(lua, given, &mut span, true)?,
                 b"fade_in" => span_fade_in(lua, given, &mut span)?,
                 b"box" => {
                     if lua.unpack::<bool>(given)? {
@@ -5911,13 +5914,19 @@ fn span_label(lua: &Lua, given: mlua::Value, span: &mut Span) -> mlua::Result<()
     rare_mut(span).label = Some(lua.unpack::<String>(given)?.into());
     Ok(())
 }
-/// `icon = { src = …, size, gap, tint, bg, radius, pad }` on a span: out
-/// of the field loop, which most spans run without one.
+/// `icon = { src = …, size, gap, tint, bg, radius, pad }` on a span, or
+/// `icon_end` (`end`): out of the field loop, which most spans run
+/// without one.
 #[cold]
 #[inline(never)]
-fn span_icon(lua: &Lua, given: mlua::Value, span: &mut Span) -> mlua::Result<()> {
-    let icon: Table = lua.unpack(given)?;
-    rare_mut(span).icon = Some(icon_spec(&icon)?);
+fn span_icon(lua: &Lua, given: mlua::Value, span: &mut Span, end: bool) -> mlua::Result<()> {
+    let icon = Some(icon_spec(&lua.unpack::<Table>(given)?)?);
+    let rare = rare_mut(span);
+    if end {
+        rare.icon_end = icon;
+    } else {
+        rare.icon = icon;
+    }
     Ok(())
 }
 

@@ -9247,6 +9247,28 @@ fn context_menu_items(
     }
 }
 
+/// A span's icon as zgx draws it. Tracked: a remote icon shows once it comes.
+fn span_icon(icon: &crate::node::SpanIcon, vm: &Rc<Vm>, low: &Lowering) -> zgx::compose::SpanIcon {
+    let data = load_svg(vm, low, &icon.src);
+    // `"currentColor"`: the span's text colour.
+    let (svg, tint) = match &icon.tint {
+        Some(crate::value::Value::Str(s)) if &**s == "currentColor" => {
+            (Arc::new(data.current_color()), None)
+        }
+        Some(tint) => (data, crate::node::themed_color(tint)),
+        None => (data, None),
+    };
+    zgx::compose::SpanIcon {
+        svg,
+        size: icon.size,
+        gap: icon.gap,
+        tint,
+        bg: icon.bg.as_ref().and_then(crate::node::themed_color),
+        radius: icon.radius,
+        pad: icon.pad,
+    }
+}
+
 fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
     /// A span with its text and handler owned by the closure.
     struct OwnedSpan {
@@ -9495,25 +9517,10 @@ fn lower_rich(spans: &[Span], vm: &Rc<Vm>, low: &Rc<Lowering>) -> View {
                     }
                 }
                 if let Some(icon) = rare.and_then(|rare| rare.icon.as_ref()) {
-                    // Tracked: a remote icon shows once it comes.
-                    let data = load_svg(&vm, &low, &icon.src);
-                    // `"currentColor"`: the span's text colour.
-                    let (svg, tint) = match &icon.tint {
-                        Some(crate::value::Value::Str(s)) if &**s == "currentColor" => {
-                            (Arc::new(data.current_color()), None)
-                        }
-                        Some(tint) => (data, crate::node::themed_color(tint)),
-                        None => (data, None),
-                    };
-                    out = out.icon(zgx::compose::SpanIcon {
-                        svg,
-                        size: icon.size,
-                        gap: icon.gap,
-                        tint,
-                        bg: icon.bg.as_ref().and_then(crate::node::themed_color),
-                        radius: icon.radius,
-                        pad: icon.pad,
-                    });
+                    out = out.icon(span_icon(icon, &vm, &low));
+                }
+                if let Some(icon) = rare.and_then(|rare| rare.icon_end.as_ref()) {
+                    out = out.icon_end(span_icon(icon, &vm, &low));
                 }
                 out
             })

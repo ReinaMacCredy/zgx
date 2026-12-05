@@ -6060,6 +6060,19 @@ export type SpanProps = {
 		radius: number?,
 		pad: number?,
 	}?,
+	-- An icon after the text, as `icon` (a status dot after a name): `gap`
+	-- after the text, inside the padding and background, and kept on the
+	-- text's line. A span may have both.
+	icon_end: {
+		src: string?,
+		code: string?,
+		size: number?,
+		gap: number?,
+		tint: Color?,
+		bg: Color?,
+		radius: number?,
+		pad: number?,
+	}?,
 	-- A click (and a middle click, which passes as a ⌘-click) on the run,
 	-- a link: told the keys held. Returning `true` handled it: its `href`
 	-- doesn't open.

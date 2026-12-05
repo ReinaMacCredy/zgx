@@ -142,6 +142,43 @@ pub struct SpanIcon {
     /// The well's room round the icon, on every side.
     pub pad: f32,
 }
+impl SpanIcon {
+    /// The well's room round it, if it has a well.
+    pub(crate) fn well_pad(&self) -> f32 {
+        if self.bg.is_some() { self.pad } else { 0. }
+    }
+    /// It drawn over the room `range` keeps, `inset` into it: tinted as
+    /// it says, else with `color` (the span's text colour) if it follows
+    /// the text, and its well resolved in `theme`.
+    pub(crate) fn inline(
+        self,
+        range: Range<usize>,
+        inset: f32,
+        color: Color,
+        theme: &crate::theme::ThemeScope,
+    ) -> InlineIcon {
+        let pad = self.well_pad();
+        let resolve = |themed: crate::theme::Themed<Color>| match themed {
+            crate::theme::Themed::Value(color) => Some(color),
+            crate::theme::Themed::Token(token) => theme.get(token).color(),
+        };
+        InlineIcon {
+            range,
+            svg: match self.tint {
+                Some(tint) => Arc::new(self.svg.tinted(resolve(tint).unwrap_or(Color(0, 0, 0, 0)))),
+                None if self.svg.follows_text_color() => Arc::new(self.svg.tinted(color)),
+                None => self.svg,
+            },
+            size: self.size,
+            inset,
+            well: self.bg.and_then(resolve).map(|color| IconWell {
+                color,
+                radius: self.radius,
+                pad,
+            }),
+        }
+    }
+}
 /// What keeps an icon's room in the line: a word joiner (zero width, and
 /// no line break either side, so the icon stays with its text), padded.
 pub(crate) const ICON_PLACEHOLDER: &str = "\u{2060}";
@@ -169,6 +206,8 @@ pub struct TextSpan {
 pub(crate) struct SpanExtras {
     pub hover: Option<SpanHover>,
     pub icon: Option<SpanIcon>,
+    /// An icon after the text (`TextSpan::icon_end`).
+    pub icon_end: Option<SpanIcon>,
     /// Its own menu and its label (`TextSpan::context_menu`,
     /// `TextSpan::label`): what its link takes, as it is.
     pub link: Option<Rc<LinkRare>>,
@@ -248,6 +287,13 @@ impl TextSpan {
     /// that follows the text colour takes the span's.
     pub fn icon(mut self, icon: SpanIcon) -> Self {
         self.extras.get_or_insert_default().icon = Some(icon);
+        self
+    }
+    /// An icon after the text, in the line (a status dot after a name):
+    /// as `icon`, but `gap` after the text, inside the span's padding and
+    /// background, kept on the text's line.
+    pub fn icon_end(mut self, icon: SpanIcon) -> Self {
+        self.extras.get_or_insert_default().icon_end = Some(icon);
         self
     }
     /// Its text fading in, from clear to its colour (`TextFade`): a
