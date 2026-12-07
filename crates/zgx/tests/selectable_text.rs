@@ -128,6 +128,39 @@ fn a_drag_selects_across_text_nodes_in_document_order() {
 }
 
 #[test]
+fn a_gesture_that_ends_with_text_selected_tells_the_app() {
+    let mut ui = Ui::new(400., 300.);
+    document(
+        &mut ui,
+        vec![text("alpha beta gamma"), text("Second paragraph")],
+    );
+    let told = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let heard = told.clone();
+    ui.on_text_selected(move |ui| heard.borrow_mut().push(ui.selected_text()));
+    press(&mut ui, 12., 10., false);
+    move_to(&mut ui, 30., 34.);
+    assert!(told.borrow().is_empty(), "told mid-drag");
+    release(&mut ui, 30., 34.);
+    assert_eq!(*told.borrow(), ["pha beta gamma\nSecon"]);
+    // A click that collapses it says nothing.
+    move_to(&mut ui, 200., 200.);
+    press(&mut ui, 5., 10., false);
+    release(&mut ui, 5., 10.);
+    assert_eq!(told.borrow().len(), 1);
+    // A double press, once its word is selected.
+    move_to(&mut ui, 200., 200.);
+    for _ in 0..2 {
+        press(&mut ui, 40., 10., false);
+        release(&mut ui, 40., 10.);
+    }
+    assert_eq!(told.borrow().last().unwrap(), "beta");
+    // Select-all from the keys does not.
+    ui.dispatch(shortcut("a"));
+    assert!(ui.has_text_selection());
+    assert_eq!(told.borrow().len(), 2);
+}
+
+#[test]
 fn double_and_triple_presses_select_words_and_paragraphs_and_drag_by_them() {
     let mut ui = Ui::new(400., 300.);
     document(

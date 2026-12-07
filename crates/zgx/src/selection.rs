@@ -225,6 +225,9 @@ pub(crate) struct State {
     pub(crate) inactive: bool,
     /// Bumped by every change of selection.
     revision: u64,
+    /// Told when a pointer gesture ends with text selected
+    /// (`Ui::on_text_selected`).
+    on_selected: Option<TextSelected>,
     /// A press in this dispatch went to a selectable region.
     pressed: bool,
     /// The scene's revisions the highlights were laid out at.
@@ -357,6 +360,7 @@ fn spanned_lists(state: &State, scene: &Scene) -> Option<(End, End, Vec<SpannedL
 
 /// A virtual list's rows as a selection reads them (`View::row_text`).
 pub(crate) type RowText = Rc<dyn ListRows>;
+type TextSelected = Rc<dyn Fn(&Ui)>;
 
 /// A virtual list's rows as a selection reads them: their plain text and,
 /// for a list that has them, their keys (`RowSource::rows`). A function of
@@ -754,9 +758,12 @@ pub(crate) fn mount_root(ui: &mut Ui, root: NodeId, mut style: SelectionStyle) {
                 if pressed.is_some() {
                     ui.press_selection(root, x, y, 1, Modifiers::default());
                 }
-                // A press that selected (dragged) does not also click.
-                if ui.end_selection_gesture(root) {
-                    cx.prevent_default();
+                if let Some(dragged) = ui.end_selection_gesture(root) {
+                    // A press that selected (dragged) does not also click.
+                    if dragged {
+                        cx.prevent_default();
+                    }
+                    ui.tell_text_selected();
                 }
             }
             // Cancelled under it (another press took the pointer), or here.
@@ -964,19 +971,28 @@ impl Ui {
         true
     }
     /// The press that began a gesture in `root` ended. Returns whether the
-    /// gesture selected by dragging.
-    fn end_selection_gesture(&self, root: NodeId) -> bool {
+    /// gesture selected by dragging, or `None` with no gesture there.
+    fn end_selection_gesture(&self, root: NodeId) -> Option<bool> {
         let mut state = self.selection_state().borrow_mut();
-        let Some(gesture) = state.gesture.take_if(|g| g.root == root) else {
-            return false;
-        };
+        let gesture = state.gesture.take_if(|g| g.root == root)?;
         state.layouts.clear();
         state.scroll = None;
-        gesture.dragged
-            && state
-                .anchor
-                .zip(state.focus)
-                .is_some_and(|(anchor, focus)| anchor != focus)
+        Some(
+            gesture.dragged
+                && state
+                    .anchor
+                    .zip(state.focus)
+                    .is_some_and(|(anchor, focus)| anchor != focus),
+        )
+    }
+    fn tell_text_selected(&self) {
+        if !self.has_text_selection() {
+            return;
+        }
+        let hook = self.selection_state().borrow().on_selected.clone();
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
     /// The selectable text point nearest `x`, `y` in `root`, and a way to
     /// find the word or paragraph there. Text the pointer is above or
@@ -1735,6 +1751,13 @@ impl Ui {
     /// Whether some text is selected.
     pub fn has_text_selection(&self) -> bool {
         !self.selection_state().borrow().shown.is_empty()
+    }
+    /// `hook` runs each time a pointer gesture in display text (a drag, a
+    /// double or triple press, a shift-press) ends with text selected: what
+    /// an app's copy on select hears. Keys and select-all don't tell it. A
+    /// later call replaces it.
+    pub fn on_text_selected(&self, hook: impl Fn(&Ui) + 'static) {
+        self.selection_state().borrow_mut().on_selected = Some(Rc::new(hook));
     }
     /// Changes whenever the selection does: a host publishes it then (the
     /// X11 and Wayland primary selection, accessibility).
