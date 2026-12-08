@@ -33,14 +33,13 @@ pub fn glyph_image(
     }
     image
 }
-/// How macOS's font smoothing thickens text of colour `color` (its alpha
-/// aside), for `smoothed`: 0 not at all (off macOS, and where the user
-/// turned smoothing off), else 1 to 5, its luminance in the four steps Core
-/// Graphics takes, plus one. macOS thickens all text, light text most: a
-/// line of Geist at 2x gains 17% coverage in black and 30% in white.
+/// How font smoothing thickens text of colour `color` (its alpha aside),
+/// for `smoothed`, as macOS's does: 0 not at all (`font_smoothing` off),
+/// else 1 to 5, its luminance in the four steps Core Graphics takes, plus
+/// one. macOS thickens all text, light text most: a line of Geist at 2x
+/// gains 17% coverage in black and 30% in white.
 #[doc(hidden)]
 pub fn smoothing(color: zgx::scene::Color) -> u8 {
-    #[cfg(target_os = "macos")]
     if font_smoothing() {
         // As CoreGraphics buckets it (`CGFontRenderingGetCustomAntialiasingStyle`):
         // the colour's linear-light luminance, in quarters.
@@ -56,19 +55,20 @@ pub fn smoothing(color: zgx::scene::Color) -> u8 {
             0.2126 * linear(color.0) + 0.7152 * linear(color.1) + 0.0722 * linear(color.2);
         return 1 + (4. * luminance + 0.5).floor().clamp(0., 4.) as u8;
     }
-    let _ = color;
     0
 }
 /// What `set_font_smoothing` was last given: 0 the system's, 1 on, 2 off.
 static FONT_SMOOTHING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// How many times `set_font_smoothing` changed it.
 static FONT_SMOOTHING_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Whether macOS text is thickened as macOS's font smoothing thickens it
-/// (`smoothing`): `None` as the user's macOS setting says (on unless they
-/// turned it off), `Some(false)` never (lighter text, as Core Text draws its
-/// outlines alone), `Some(true)` always. For every window: each draws all
-/// its text again on its next frame (`GpuRenderer::render`), which a host
-/// asks for (a window's redraw). Nothing changes off macOS.
+/// Whether text is thickened as macOS's font smoothing thickens it
+/// (`smoothing`): `None` as the system has it (on macOS on unless the user
+/// turned it off, elsewhere off), `Some(false)` never (lighter text, as Core
+/// Text draws its outlines alone), `Some(true)` always, on Windows and Linux
+/// too (fuller stems than swash's outlines alone, which at 1x read as thin
+/// and broken on a dark ground). For every window: each draws all its text
+/// again on its next frame (`GpuRenderer::render`), which a host asks for
+/// (a window's redraw).
 #[doc(hidden)]
 pub fn set_font_smoothing(on: Option<bool>) {
     use std::sync::atomic::Ordering;
@@ -88,13 +88,16 @@ pub fn font_smoothing_epoch() -> u64 {
     FONT_SMOOTHING_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// Whether text is thickened now: as `set_font_smoothing` says, else as
-/// the user's macOS setting does.
-#[cfg(target_os = "macos")]
-fn font_smoothing() -> bool {
+/// the system has it.
+#[doc(hidden)]
+pub fn font_smoothing() -> bool {
     match FONT_SMOOTHING.load(std::sync::atomic::Ordering::Relaxed) {
         1 => true,
         2 => false,
+        #[cfg(target_os = "macos")]
         _ => crate::core_text_glyphs::font_smoothing_allowed(),
+        #[cfg(not(target_os = "macos"))]
+        _ => false,
     }
 }
 /// `key` for its glyph drawn thickened as `smoothing` says.

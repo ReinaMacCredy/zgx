@@ -96,7 +96,7 @@ fn swash_image(
         None
     })
     // zgx: thickened as macOS's font smoothing does (`SMOOTHING`, set by the
-    // renderer from the text's colour; macOS only): CoreGraphics' dilation,
+    // renderer from the text's colour): CoreGraphics' dilation,
     // read from its binary, of min(0.3, (0.0058 + 0.01 Lq) x size) pixels,
     // Lq the colour's linear luminance in quarters (level - 1) / 4.
     .dilate_box(smoothing_dilation(cache_key))

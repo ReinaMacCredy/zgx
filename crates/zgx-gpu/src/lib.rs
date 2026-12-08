@@ -1684,11 +1684,12 @@ const SHARP_TEXT_BELOW: f32 = 2.;
 /// `draw.wgsl` firms by its colour (`firm`).
 const FIRM_GLYPH: f32 = 1.25;
 /// Whether a mask glyph's coverage is firmed at `scale` (`FIRM_GLYPH`):
-/// below `SHARP_TEXT_BELOW`, but not on macOS, whose font smoothing has
-/// thickened the glyph already (`text::smoothing`). The GPU's quads
-/// (`glyph_texture`) and the software raster (`glyph_coverage`) both ask.
+/// below `SHARP_TEXT_BELOW`, but not on macOS, nor where font smoothing has
+/// thickened the glyph already (`text::smoothing`): both at once draw 1x
+/// light text a third heavier than either. The GPU's quads (`glyph_texture`)
+/// and the software raster (`glyph_coverage`) both ask.
 fn firms_glyphs(scale: f32) -> bool {
-    scale < SHARP_TEXT_BELOW && !cfg!(target_os = "macos")
+    scale < SHARP_TEXT_BELOW && !cfg!(target_os = "macos") && !text::font_smoothing()
 }
 /// A glyph's `options.y`: straight alpha, firmed where `firms_glyphs` says
 /// if a mask (a colour glyph's own colours stay as they are).
@@ -2066,14 +2067,12 @@ struct Shaped {
     quads: Vec<TextQuad>,
     /// Whether `quads` hold colour glyphs (`COLOR_GLYPH`).
     colored: bool,
-    /// How much its glyphs' keys are thickened (`text::smoothing`, macOS):
+    /// How much its glyphs' keys are thickened (`text::smoothing`):
     /// its colour's level, `PER_RUN` for rich text's (each glyph its run's),
     /// none until keyed for its colours (`smooth_glyphs`).
-    #[cfg(target_os = "macos")]
     smoothing: Option<u8>,
     /// The colour plain text's `smoothing` was taken from: the same again,
     /// and its level isn't worked out again each frame.
-    #[cfg(target_os = "macos")]
     smoothed_for: Option<zgx::scene::Color>,
     atlas_epoch: u64,
     last_used: u64,
@@ -2095,12 +2094,10 @@ impl Shaped {
 }
 /// `Shaped::smoothing` of rich text: each glyph's key thickened by its
 /// run's colour.
-#[cfg(target_os = "macos")]
 const PER_RUN: u8 = u8::MAX;
-/// Key `shaped`'s glyphs for macOS's font smoothing (`text::smoothing`) by
+/// Key `shaped`'s glyphs for font smoothing (`text::smoothing`) by
 /// its colour, `color`, or each rich run's, unless they are already: its
 /// quads then hold other glyphs, placed again from the new ones.
-#[cfg(target_os = "macos")]
 fn smooth_glyphs(shaped: &mut Shaped, color: zgx::scene::Color) {
     if shaped.rich.is_none() && shaped.smoothing.is_some() && shaped.smoothed_for == Some(color) {
         return;
@@ -5410,7 +5407,6 @@ pub struct GpuRenderer {
     fresh: bool,
     /// `text::font_smoothing_epoch` its text was drawn at: another, and its
     /// next frame draws all of it again (`text::set_font_smoothing`).
-    #[cfg(target_os = "macos")]
     smoothing_epoch: u64,
     /// Consecutive presented frames whose damage covered the window.
     whole_frames: u32,
@@ -6314,7 +6310,6 @@ impl GpuRenderer {
             shaped_like: FxHashMap::default(),
             shaped_bytes: 0,
             fresh: true,
-            #[cfg(target_os = "macos")]
             smoothing_epoch: text::font_smoothing_epoch(),
             whole_frames: 0,
             rendered_serial: None,
@@ -7353,15 +7348,15 @@ impl GpuRenderer {
             }
         }
         // Text drawn thicker or lighter since (`text::set_font_smoothing`):
-        // every text's glyphs again, its layers' too. macOS only: elsewhere
-        // nothing of it is compiled, so `render` is as it was.
-        #[cfg(target_os = "macos")]
+        // every text's glyphs again, its layers' too.
         {
             let smoothing = text::font_smoothing_epoch();
             if smoothing != self.smoothing_epoch {
                 self.smoothing_epoch = smoothing;
-                // The level a colour keys to changed: each text's asked again.
+                // The level a colour keys to changed: each text's asked again,
+                // rich text's (`PER_RUN`, whatever the setting) too.
                 for shaped in self.shapes.values_mut() {
+                    shaped.smoothing = None;
                     shaped.smoothed_for = None;
                 }
                 self.flush_pending();
@@ -11487,10 +11482,7 @@ impl GpuRenderer {
                                     decoration.color = decoration.color_in(new);
                                 }
                                 shaped.rich = Some(new.clone());
-                                #[cfg(target_os = "macos")]
-                                {
-                                    shaped.smoothing = None;
-                                }
+                                shaped.smoothing = None;
                                 shaped.atlas_epoch = self.atlas_epoch.wrapping_sub(1);
                             }
                             shaped.rich != rich
@@ -11540,7 +11532,6 @@ impl GpuRenderer {
                             // (A twin's quads come with whether they hold colour glyphs,
                             // and its glyphs with how they are thickened.)
                             let mut twin_colored = false;
-                            #[cfg(target_os = "macos")]
                             let mut twin_smoothing = (None, None);
                             let twin = content
                                 .and_then(|content| self.shaped_like.get(&content))
@@ -11557,10 +11548,7 @@ impl GpuRenderer {
                                 })
                                 .map(|twin| {
                                     spare_glyphs.extend_from_slice(&twin.glyphs);
-                                    #[cfg(target_os = "macos")]
-                                    {
-                                        twin_smoothing = (twin.smoothing, twin.smoothed_for);
-                                    }
+                                    twin_smoothing = (twin.smoothing, twin.smoothed_for);
                                     let placed = twin.atlas_epoch == self.atlas_epoch;
                                     if placed {
                                         spare_quads.extend_from_slice(&twin.quads);
@@ -11683,9 +11671,7 @@ impl GpuRenderer {
                                 glyphs,
                                 quads: spare_quads,
                                 colored: twin_colored,
-                                #[cfg(target_os = "macos")]
                                 smoothing: twin_smoothing.0,
-                                #[cfg(target_os = "macos")]
                                 smoothed_for: twin_smoothing.1,
                                 atlas_epoch: epoch.unwrap_or(0),
                                 last_used: self.frame,
@@ -11700,10 +11686,9 @@ impl GpuRenderer {
                                 insert_in::<MODE, _, _>(&mut self.shaped_like, content, item.id);
                             }
                         }
-                        // On macOS, its glyphs thickened as its colour has macOS's
-                        // own text thickened: a new colour, new glyphs. Compiled
-                        // only there, so elsewhere this function is as it was.
-                        #[cfg(target_os = "macos")]
+                        // Its glyphs thickened as font smoothing thickens text
+                        // of its colour (`text::smoothing`): a new colour, new
+                        // glyphs.
                         {
                             let held = match fresh.as_mut() {
                                 Some(shaped) => Some(shaped),
@@ -16264,41 +16249,35 @@ impl GpuRenderer {
             .map(|e| u64::from(e.width + 2) * u64::from(e.height + 2))
             .sum()
     }
-    /// macOS: whether most of the atlas's glyphs no text holds are those of
+    /// Whether most of the atlas's glyphs no text holds are those of
     /// glyphs it does hold at another font smoothing level (a colour
     /// animating through the levels, its text the same): given back, they
-    /// leave the room they took, as no new text would. Off macOS there are
-    /// no levels.
+    /// leave the room they took, as no new text would.
     fn levels_replaced(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            let level = |key: &AtlasKey| AtlasKey {
-                words: [
-                    key.words[0],
-                    key.words[1] & !cosmic_text::CacheKeyFlags::SMOOTHING.bits(),
-                    key.words[2],
-                    key.words[3],
-                ],
-                ..*key
-            };
-            let held = self.held_glyphs();
-            let held_unlevelled: FxHashSet<AtlasKey> = held.iter().map(level).collect();
-            let (mut unheld, mut replaced) = (0_u64, 0_u64);
-            for (key, entry) in &self.entries {
-                let Some(e) = entry else { continue };
-                if held.contains(key) {
-                    continue;
-                }
-                let texels = u64::from(e.width + 2) * u64::from(e.height + 2);
-                unheld += texels;
-                if held_unlevelled.contains(&level(key)) {
-                    replaced += texels;
-                }
+        let level = |key: &AtlasKey| AtlasKey {
+            words: [
+                key.words[0],
+                key.words[1] & !cosmic_text::CacheKeyFlags::SMOOTHING.bits(),
+                key.words[2],
+                key.words[3],
+            ],
+            ..*key
+        };
+        let held = self.held_glyphs();
+        let held_unlevelled: FxHashSet<AtlasKey> = held.iter().map(level).collect();
+        let (mut unheld, mut replaced) = (0_u64, 0_u64);
+        for (key, entry) in &self.entries {
+            let Some(e) = entry else { continue };
+            if held.contains(key) {
+                continue;
             }
-            replaced * 2 >= unheld && unheld > 0
+            let texels = u64::from(e.width + 2) * u64::from(e.height + 2);
+            unheld += texels;
+            if held_unlevelled.contains(&level(key)) {
+                replaced += texels;
+            }
         }
-        #[cfg(not(target_os = "macos"))]
-        false
+        replaced * 2 >= unheld && unheld > 0
     }
     /// The glyphs of the text the renderer holds (`shapes`).
     fn held_glyphs(&self) -> FxHashSet<AtlasKey> {
@@ -24003,9 +23982,7 @@ mod atlas_glyph_errors_tests {
                 .collect(),
             quads: Vec::new(),
             colored: false,
-            #[cfg(target_os = "macos")]
             smoothing: None,
-            #[cfg(target_os = "macos")]
             smoothed_for: None,
             atlas_epoch: 0,
             last_used: 0,
