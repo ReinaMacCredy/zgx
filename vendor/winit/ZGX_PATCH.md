@@ -418,8 +418,22 @@ the window under the pointer) Shift with the wheel read as no Shift, and zgx
 scrolled down where browsers scroll across. Moves, buttons and both wheels now
 take Shift and Control from `wParam` (`update_mouse_modifiers` in
 `platform_impl/windows/event_loop.rs`; Alt and the Windows key are not in it,
-and are read as before). `a_wheel_with_shift_down_has_shift_without_focus`
-posts a wheel with `MK_SHIFT` to a hidden window.
+and are read as before). `messages_posted_to_a_hidden_window` posts a wheel
+with `MK_SHIFT` to a hidden window.
+
+
+## Windows: a character injected as `VK_PACKET` is its key
+
+`SendInput` with `KEYEVENTF_UNICODE` (UniKey and other Vietnamese input
+tools, AutoHotkey's hotstrings) types a character as `VK_PACKET`, a virtual
+key no layout has, followed by the character's WM_CHAR. winit reported it as
+`Unidentified` with only its text, so zgx dispatched no key for it: an app
+moving focus on a typed letter (Zeron's type to focus) never heard it, and its
+text went to nothing focused. Its press now takes the character as its
+`logical_key`, as a layout's character key does, and its release, which has
+no WM_CHAR, the same key (`KeyEventBuilder::packet_key` in
+`platform_impl/windows/keyboard.rs`). `messages_posted_to_a_hidden_window`
+posts one to a hidden window.
 
 
 ## X11: a pointer event's unchanged modifiers aren't worked out again

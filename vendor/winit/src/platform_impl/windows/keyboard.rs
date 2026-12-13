@@ -14,8 +14,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_F4, VK_HOME, VK_INSERT,
     VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK,
     VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7,
-    VK_NUMPAD8, VK_NUMPAD9, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
-    VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SUBTRACT, VK_UP,
+    VK_NUMPAD8, VK_NUMPAD9, VK_PACKET, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
 use windows_sys::Win32::UI::TextServices::HKL;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -65,10 +65,17 @@ pub struct MessageAsKeyEvent {
 pub struct KeyEventBuilder {
     event_info: Mutex<Option<PartialKeyEventInfo>>,
     pending: PendingEventQueue<MessageAsKeyEvent>,
+    /// zgx patch: the character an injected `VK_PACKET` press typed: its release, with no
+    /// WM_CHAR, releases that key.
+    packet_key: Mutex<Option<Key>>,
 }
 impl Default for KeyEventBuilder {
     fn default() -> Self {
-        KeyEventBuilder { event_info: Mutex::new(None), pending: Default::default() }
+        KeyEventBuilder {
+            event_info: Mutex::new(None),
+            pending: Default::default(),
+            packet_key: Mutex::new(None),
+        }
     }
 }
 impl KeyEventBuilder {
@@ -251,7 +258,11 @@ impl KeyEventBuilder {
                             let key = layout.get_key(mod_no_ctrl, num_lock_on, vkey, physical_key);
                             event_info.text = PartialText::Text(key.to_text().map(SmolStr::new));
                         }
+                        let is_packet = event_info.vkey == VK_PACKET;
                         let ev = event_info.finalize();
+                        if is_packet {
+                            *self.packet_key.lock().unwrap() = Some(ev.logical_key.clone());
+                        }
                         MatchResult::MessagesToDispatch(self.pending.complete_pending(
                             pending_token,
                             MessageAsKeyEvent { event: ev, is_synthetic: false },
@@ -288,7 +299,13 @@ impl KeyEventBuilder {
                         }
                     }
                     if let Some(event_info) = valid_event_info {
-                        let event = event_info.finalize();
+                        let is_packet = event_info.vkey == VK_PACKET;
+                        let mut event = event_info.finalize();
+                        if let Some(key) =
+                            is_packet.then(|| self.packet_key.lock().unwrap().take()).flatten()
+                        {
+                            event.logical_key = key;
+                        }
                         return MatchResult::MessagesToDispatch(self.pending.complete_pending(
                             pending_token,
                             MessageAsKeyEvent { event, is_synthetic: false },
@@ -541,7 +558,12 @@ impl PartialKeyEventInfo {
 
         let logical_key = if let Some(key) = code_as_key.clone() {
             PartialLogicalKey::This(key)
-        } else if is_pressed && key_is_char && !mods.contains(WindowsModifiers::CONTROL) {
+        } else if is_pressed
+            // zgx patch: a character injected with `SendInput` (UniKey, AutoHotkey) comes as
+            // `VK_PACKET`, which no layout has: what it types is its WM_CHAR.
+            && (key_is_char || vkey == VK_PACKET)
+            && !mods.contains(WindowsModifiers::CONTROL)
+        {
             // In some cases we want to use the UNICHAR text for logical_key in order to allow
             // dead keys to have an effect on the character reported by `logical_key`.
             PartialLogicalKey::TextOr(preliminary_logical_key)
@@ -1241,3 +1263,4 @@ pub(crate) fn scancode_to_physicalkey(scancode: u32) -> PhysicalKey {
         _ => return PhysicalKey::Unidentified(NativeKeyCode::Windows(scancode as u16)),
     })
 }
+
