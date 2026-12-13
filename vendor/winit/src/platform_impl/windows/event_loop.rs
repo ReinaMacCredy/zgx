@@ -1173,16 +1173,20 @@ fn mouse_keys(wparam: WPARAM) -> (bool, bool) {
 }
 
 #[cfg(test)]
-mod mouse_modifier_tests {
+mod posted_message_tests {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::SystemServices::MK_SHIFT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WHEEL_DELTA, WM_MOUSEWHEEL};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_PACKET;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WHEEL_DELTA, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL,
+    };
 
     use crate::application::ApplicationHandler;
-    use crate::event::{MouseScrollDelta, WindowEvent};
+    use crate::event::{ElementState, MouseScrollDelta, WindowEvent};
     use crate::event_loop::{ActiveEventLoop, EventLoop};
+    use crate::keyboard::Key;
     use crate::platform::pump_events::EventLoopExtPumpEvents;
     use crate::platform::windows::EventLoopBuilderExtWindows;
     use crate::window::{Window, WindowId};
@@ -1192,6 +1196,7 @@ mod mouse_modifier_tests {
         window: Option<Window>,
         shift: bool,
         seen: Vec<(MouseScrollDelta, bool)>,
+        keys: Vec<(ElementState, Key, Option<String>)>,
     }
 
     impl ApplicationHandler for Wheels {
@@ -1208,15 +1213,17 @@ mod mouse_modifier_tests {
                     self.shift = modifiers.state().shift_key()
                 },
                 WindowEvent::MouseWheel { delta, .. } => self.seen.push((delta, self.shift)),
+                WindowEvent::KeyboardInput { event, .. } => {
+                    self.keys.push((event.state, event.logical_key, event.text.map(Into::into)))
+                },
                 _ => {},
             }
         }
     }
 
-    // A hidden window never has focus, so the thread's key state has no
-    // Shift: only the message says it is down, as for a window behind another.
+    // One test: a process makes one event loop.
     #[test]
-    fn a_wheel_with_shift_down_has_shift_without_focus() {
+    fn messages_posted_to_a_hidden_window() {
         let mut event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
         let mut app = Wheels::default();
         for _ in 0..100 {
@@ -1226,6 +1233,8 @@ mod mouse_modifier_tests {
             }
         }
         let window = u64::from(app.window.as_ref().expect("a window").id()) as HWND;
+        // A hidden window never has focus, so the thread's key state has no
+        // Shift: only the message says it is down, as for a window behind another.
         let down = ((-(WHEEL_DELTA as i16)) as u16 as usize) << 16;
         unsafe {
             PostMessageW(window, WM_MOUSEWHEEL, down | MK_SHIFT as usize, 0);
@@ -1239,6 +1248,25 @@ mod mouse_modifier_tests {
         }
         let line = MouseScrollDelta::LineDelta(0.0, -1.0);
         assert_eq!(app.seen, [(line, true), (line, false)]);
+
+        // What `SendInput` with `KEYEVENTF_UNICODE` leaves in the queue as UniKey
+        // types a Vietnamese letter: `VK_PACKET` down, its character, then up.
+        unsafe {
+            PostMessageW(window, WM_KEYDOWN, VK_PACKET as usize, 1);
+            PostMessageW(window, WM_CHAR, 'ầ' as usize, 1);
+            PostMessageW(window, WM_KEYUP, VK_PACKET as usize, 1 | (1 << 30) | (1 << 31));
+        }
+        for _ in 0..100 {
+            event_loop.pump_app_events(Some(Duration::from_millis(1)), &mut app);
+            if app.keys.len() == 2 {
+                break;
+            }
+        }
+        let key = Key::Character("ầ".into());
+        assert_eq!(app.keys, [
+            (ElementState::Pressed, key.clone(), Some("ầ".into())),
+            (ElementState::Released, key, None),
+        ]);
     }
 }
 
