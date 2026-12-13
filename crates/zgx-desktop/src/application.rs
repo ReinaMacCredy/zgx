@@ -1353,6 +1353,32 @@ impl Rest {
 /// A window that has presented nothing for this long releases animation-only
 /// renderer memory.
 const TRIM_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Minimum interval between repeated idle trims while a window still has
+/// active frame demand (e.g. a continuous `anime.createTimer` such as an FPS
+/// counter that only repaints when its number dips). Without this floor, a
+/// full script GC + drawable teardown stall causes the timer to dip and repaint,
+/// re-arming another trim 1.5 s later in an infinite stutter loop.
+const ANIMATING_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// When an overdue trim should be deferred instead of running right now.
+fn defer_trim_until(
+    now: std::time::Instant,
+    scrolling: bool,
+    wants_frame: bool,
+    stage: TrimStage,
+    last_trim_at: Option<std::time::Instant>,
+) -> Option<std::time::Instant> {
+    if scrolling {
+        return Some(now + TRIM_DELAY);
+    }
+    if wants_frame
+        && stage == TrimStage::Trim
+        && let Some(last) = last_trim_at
+        && now.saturating_duration_since(last) < ANIMATING_TRIM_INTERVAL
+    {
+        return Some(last + ANIMATING_TRIM_INTERVAL);
+    }
+    None
+}
 /// A window idle this long past that gives back its GPU queue
 /// (`GpuRenderer::rest_queue`): idle that long, a queue starts as slowly as a
 /// new one, so the next frame pays no more for it than it would anyway.
@@ -2096,6 +2122,10 @@ struct Host {
     latch: Latch,
     #[cfg(target_os = "macos")]
     late_sample: LateSample,
+    #[cfg(target_os = "macos")]
+    current_refresh_start: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    frame_input_at: Option<std::time::Instant>,
     frame_timer: crate::frame_source::FrameTimer,
     frame_interval: std::time::Duration,
     /// The display the window shows on and its rate (`refresh_frame_interval`).
@@ -2135,6 +2165,8 @@ struct Host {
     /// What `trim_at` is for: renderer memory, then the GPU queue
     /// (`QUEUE_REST_DELAY`), then the glyph atlas (`ATLAS_TRIM_DELAY`).
     trim_stage: TrimStage,
+    /// When `TrimStage::Trim` last ran (`ANIMATING_TRIM_INTERVAL`).
+    last_trim_at: Option<std::time::Instant>,
     /// What's owed at rest after the trim (`TrimStage::Rest`).
     rest: Rest,
     /// When this window last gave its GPU queue back, while no frame has used
@@ -2148,6 +2180,8 @@ struct Host {
     startup_trim: StartupTrim,
     /// Timer tick (no native source) or watchdog deadline (native source).
     frame_deadline: Option<std::time::Instant>,
+    /// `frame_deadline` is the native source's watchdog (`arm_watchdog`).
+    frame_watchdog: bool,
     /// When frames started being wanted, or the last native tick since.
     frame_heartbeat: Option<std::time::Instant>,
     /// A Wayland redraw is pending on the compositor's frame callback.
@@ -2164,6 +2198,9 @@ struct Host {
     popup_revisions: u64,
     /// Geometry alone reaches assistive technology at most every 100 ms.
     accessibility_pacer: crate::accessibility::GeometryPacer,
+    /// What a client was sent, for a test standing in for one.
+    #[cfg(test)]
+    accessibility_read: Option<Vec<accesskit::TreeUpdate>>,
     /// The display text selection last published as the primary selection.
     #[cfg(target_os = "linux")]
     primary_revision: u64,
@@ -2577,6 +2614,10 @@ impl Host {
             latch: Latch::default(),
             #[cfg(target_os = "macos")]
             late_sample: LateSample::default(),
+            #[cfg(target_os = "macos")]
+            current_refresh_start: None,
+            #[cfg(target_os = "macos")]
+            frame_input_at: None,
             frame_arrived: false,
             current_frame: None,
             #[cfg(target_os = "macos")]
@@ -2585,6 +2626,7 @@ impl Host {
             refresh_frame: false,
             trim_at: None,
             trim_stage: TrimStage::Trim,
+            last_trim_at: None,
             rest: Rest::none(),
             queue_rested: None,
             lone_wake: None,
@@ -2601,6 +2643,7 @@ impl Host {
             #[cfg(target_os = "macos")]
             frame_starts: std::collections::VecDeque::new(),
             frame_deadline: None,
+            frame_watchdog: false,
             frame_heartbeat: None,
             frame_redraw_requested: false,
             focus_memory: crate::focus_memory::FocusMemory::default(),
@@ -2609,6 +2652,8 @@ impl Host {
             accessibility_revealed: false,
             popup_revisions: 0,
             accessibility_pacer: Default::default(),
+            #[cfg(test)]
+            accessibility_read: None,
             #[cfg(target_os = "linux")]
             primary_revision: 0,
             native_cursor: None,
@@ -2805,9 +2850,27 @@ impl Host {
             crate::accessibility::screen_reader,
         );
         let now = std::time::Instant::now();
+        // During active scrolling, rebuilding and pushing a large AccessKit
+        // tree every 100 ms blocks the main thread for 10–15 ms on dense lists
+        // (dropping 10 fps even when frame work is < 0.5 ms). Defer non-urgent
+        // geometry rebuilds until scrolling settles; urgent screen-reader text
+        // changes still go out as `Names` only.
+        let scrolling = self.scroll_live(now);
+        if scrolling && !focused && !revealed {
+            if !urgent {
+                if geometry || semantics || self.accessibility_pacer.deadline().is_some() {
+                    self.accessibility_pacer
+                        .defer(now + crate::accessibility::GEOMETRY_EVERY);
+                }
+                return;
+            }
+            self.accessibility_pacer
+                .defer(now + crate::accessibility::GEOMETRY_EVERY);
+        }
         // A reveal moves what it shows: its geometry goes with it, at once.
         let Some(kind) = (match revealed {
             true => Some(self.accessibility_pacer.full(now)),
+            false if scrolling && !focused => Some(crate::accessibility::TreeUpdateKind::Names),
             false => self
                 .accessibility_pacer
                 .update_kind(now, urgent, geometry || semantics),
@@ -2822,22 +2885,23 @@ impl Host {
         }
         if let (Some(adapter), Some(_)) = (&mut self.adapter, &self.window) {
             let ui = &self.context.ui;
-            adapter.update_if_active(|| {
+            let (tree, scale) = (&mut self.tree, self.scale_factor);
+            let title = &self.options.title;
+            let update = || {
                 let (scene, semantics) = (ui.scene.borrow(), ui.semantics.borrow());
-                let (focused, title) = (ui.input.focused(), &self.options.title);
+                let focused = ui.input.focused();
                 match full {
-                    true => self
-                        .tree
-                        .update(&scene, &semantics, focused, title, self.scale_factor),
-                    false => self.tree.update_names(
-                        &scene,
-                        &semantics,
-                        focused,
-                        title,
-                        self.scale_factor,
-                    ),
+                    true => tree.update(&scene, &semantics, focused, title, scale),
+                    false => tree.update_names(&scene, &semantics, focused, title, scale),
                 }
-            });
+            };
+            #[cfg(test)]
+            match &mut self.accessibility_read {
+                Some(read) => read.extend(std::iter::once_with(update)),
+                None => adapter.update_if_active(update),
+            }
+            #[cfg(not(test))]
+            adapter.update_if_active(update);
         }
         // Pages focus entered send what they held, after the focus above.
         #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
@@ -3145,6 +3209,11 @@ impl Host {
             let now = std::time::Instant::now();
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_frame_start(now);
+                renderer.set_frame_timing(
+                    self.current_refresh_start.take(),
+                    self.frame_input_at.take(),
+                    self.frame_interval.as_secs_f64() * 1e3,
+                );
             }
             if cfg!(debug_assertions) || zgx::profile::enabled() {
                 self.frame_starts.push_back(now);
@@ -3296,7 +3365,11 @@ impl Host {
                 self.native
                     .plan(&scene, &window, renderer, self.scale_factor as f32, zoom)?
             }
-            _ => Vec::new(),
+            Some(renderer) => {
+                renderer.present_with_native_views(false);
+                Vec::new()
+            }
+            None => Vec::new(),
         };
         let extended;
         let damage = if planned.is_empty() || forced {
@@ -3329,7 +3402,11 @@ impl Host {
                     self.scroll.active(std::time::Instant::now()),
                 );
                 #[cfg(target_os = "macos")]
-                let live = self.input_live(std::time::Instant::now());
+                let live = self.input_live(std::time::Instant::now())
+                    || self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|renderer| renderer.frame_presents_itself());
                 #[cfg(target_os = "macos")]
                 if let Some((origin, period)) =
                     self.refresh_grid().filter(|_| !started_late && !live)
@@ -6890,21 +6967,28 @@ impl Host {
         self.poll_frame_deadline(std::time::Instant::now());
         // A paced accessibility update falling due between frames goes out
         // now (frames send theirs as they draw): its deadline past, the
-        // loop would otherwise wake for it at once, again and again.
+        // loop would otherwise wake for it at once, again and again. While
+        // scrolling, defer it so the main thread never stalls mid-gesture.
+        let now_a11y = std::time::Instant::now();
         if self
             .accessibility_pacer
             .deadline()
-            .is_some_and(|at| at <= std::time::Instant::now())
+            .is_some_and(|at| at <= now_a11y)
         {
-            self.sync_accessibility();
+            if self.scroll_live(now_a11y) {
+                self.accessibility_pacer
+                    .defer(now_a11y + crate::accessibility::GEOMETRY_EVERY);
+            } else {
+                self.sync_accessibility();
+            }
         }
         // A timed interaction due (a drag resting on a destination long
         // enough to spring it open, a key sequence timing out, a caret
         // blinking): the event loop woke for it, and a frame runs it
-        // (`Ui::advance_interactions`) below, as input draws at once, paced
-        // or not. Not a redraw request: elsewhere than macOS that repaints
-        // the whole window.
-        let due = self
+        // (`Ui::advance_interactions`) below, as input draws at once when
+        // unpaced. While a display link paces frames, interactions advance on
+        // the next tick instead of injecting an extra unpaced drawable.
+        let _due = self
             .context
             .ui
             .next_interaction_deadline()
@@ -7007,6 +7091,10 @@ impl Host {
                         self.frame_interval.as_secs_f64() * 1000.
                     )
                 });
+                #[cfg(target_os = "macos")]
+                {
+                    self.frame_input_at = self.scroll.last_input();
+                }
                 let (x, y) = self.scroll.position;
                 self.dispatch_wheel(
                     InputEvent::Scroll {
@@ -7100,82 +7188,94 @@ impl Host {
             self.frame_save_at = None;
             self.save_frame();
         }
-        if self
-            .release_images_at
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
-            self.release_images_at = None;
-            zgx::image::release_decoded();
-        }
-        if self
-            .release_rows_at
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
-            self.release_rows_at = None;
-            self.context.ui.release_kept_rows()?;
-            // And what that freed goes back to the system: a whole trim, which
-            // owes what goes later at rest again.
-            self.trim_at = Some(std::time::Instant::now());
-            self.trim_stage = TrimStage::Trim;
-        }
-        if self
-            .trim_at
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
-            self.trim_at = None;
-            if self.trim_stage == TrimStage::Trim {
-                // What a large removal left where no frame came to free it,
-                // and garbage scripts made (`zgx::idle`), first: what they
-                // free, the trims below give back.
-                while self.context.ui.reclaim(zgx::widgets::RECLAIM_BUDGET) {}
-                zgx::idle::trim(&self.context.ui.runtime);
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.trim();
-                }
-                // What goes later, each at its own delay past this trim: the
-                // glyph atlas (a window that grew one), and Metal's queue once
-                // a frame would find it cold anyway.
-                self.rest = self.rest.after_trim(
-                    std::time::Instant::now(),
-                    self.renderer.as_ref().is_some_and(|r| r.atlas_grown()),
-                    self.renderer.is_some() && cfg!(target_os = "macos"),
-                );
-                // A lone wake gives the queue back now (`lone_wake`).
-                if queue_rests_at_trim(self.lone_wake.take(), self.context.ui.acted_at())
-                    && *QUEUE_REST_LONE
-                    && self.rest.queue
-                {
-                    self.rest.queue = false;
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.rest_queue();
-                    }
-                    self.queue_rested = Some(std::time::Instant::now());
-                }
-                self.trim_stage = TrimStage::Rest;
-                self.native.trim();
-                self.context.ui.scene.borrow_mut().rest();
-                self.context.ui.semantics.borrow_mut().rest();
-                zgx::theme::Themes::of(&self.context.ui.runtime).rest();
-                self.tree.rest();
-                release_freed_heap();
+        let idle_now = std::time::Instant::now();
+        let scrolling_now = self.scroll_live(idle_now);
+        if self.release_images_at.is_some_and(|at| idle_now >= at) {
+            if scrolling_now {
+                self.release_images_at = Some(idle_now + TRIM_DELAY);
             } else {
-                let now = std::time::Instant::now();
-                if self.rest.atlas && now >= self.rest.at + ATLAS_TRIM_DELAY {
-                    self.rest.atlas = false;
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.trim_atlas();
-                    }
-                }
-                if self.rest.queue && now >= self.rest.at + QUEUE_REST_DELAY {
-                    self.rest.queue = false;
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.rest_queue();
-                    }
-                    self.queue_rested = Some(now);
-                }
+                self.release_images_at = None;
+                zgx::image::release_decoded();
             }
-            // The next of what's still owed.
-            self.trim_at = self.rest.next();
+        }
+        if self.release_rows_at.is_some_and(|at| idle_now >= at) {
+            if scrolling_now {
+                self.release_rows_at = Some(idle_now + TRIM_DELAY);
+            } else {
+                self.release_rows_at = None;
+                self.context.ui.release_kept_rows()?;
+                // And what that freed goes back to the system: a whole trim, which
+                // owes what goes later at rest again.
+                self.trim_at = Some(idle_now);
+                self.trim_stage = TrimStage::Trim;
+            }
+        }
+        if self.trim_at.is_some_and(|at| idle_now >= at) {
+            if let Some(until) = defer_trim_until(
+                idle_now,
+                scrolling_now,
+                self.frames.wants_frame(),
+                self.trim_stage,
+                self.last_trim_at,
+            ) {
+                self.trim_at = Some(until);
+            } else {
+                self.trim_at = None;
+                if self.trim_stage == TrimStage::Trim {
+                    self.last_trim_at = Some(idle_now);
+                    // What a large removal left where no frame came to free it,
+                    // and garbage scripts made (`zgx::idle`), first: what they
+                    // free, the trims below give back.
+                    while self.context.ui.reclaim(zgx::widgets::RECLAIM_BUDGET) {}
+                    zgx::idle::trim(&self.context.ui.runtime);
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.trim();
+                    }
+                    // What goes later, each at its own delay past this trim: the
+                    // glyph atlas (a window that grew one), and Metal's queue once
+                    // a frame would find it cold anyway.
+                    self.rest = self.rest.after_trim(
+                        std::time::Instant::now(),
+                        self.renderer.as_ref().is_some_and(|r| r.atlas_grown()),
+                        self.renderer.is_some() && cfg!(target_os = "macos"),
+                    );
+                    // A lone wake gives the queue back now (`lone_wake`).
+                    if queue_rests_at_trim(self.lone_wake.take(), self.context.ui.acted_at())
+                        && *QUEUE_REST_LONE
+                        && self.rest.queue
+                    {
+                        self.rest.queue = false;
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.rest_queue();
+                        }
+                        self.queue_rested = Some(std::time::Instant::now());
+                    }
+                    self.trim_stage = TrimStage::Rest;
+                    self.native.trim();
+                    self.context.ui.scene.borrow_mut().rest();
+                    self.context.ui.semantics.borrow_mut().rest();
+                    zgx::theme::Themes::of(&self.context.ui.runtime).rest();
+                    self.tree.rest();
+                    release_freed_heap();
+                } else {
+                    let now = std::time::Instant::now();
+                    if self.rest.atlas && now >= self.rest.at + ATLAS_TRIM_DELAY {
+                        self.rest.atlas = false;
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.trim_atlas();
+                        }
+                    }
+                    if self.rest.queue && now >= self.rest.at + QUEUE_REST_DELAY {
+                        self.rest.queue = false;
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.rest_queue();
+                        }
+                        self.queue_rested = Some(now);
+                    }
+                }
+                // The next of what's still owed.
+                self.trim_at = self.rest.next();
+            }
         }
         loop {
             let task = self.pending.borrow_mut().pop_front();
@@ -7224,7 +7324,10 @@ impl Host {
         #[cfg(not(any(target_os = "macos", windows)))]
         let paced = false;
         // Scene damage accumulates until the refresh paints it in one frame.
-        if !paced || due || self.frame_arrived || self.force {
+        // Do not let a timed interaction (`_due`) bypass `paced` while the
+        // display link is running: that injected a second drawable 0.1 ms
+        // after the refresh's frame during elastic bounce and jammed the pool.
+        if !paced || self.frame_arrived || self.force {
             #[cfg(target_os = "macos")]
             {
                 self.refresh_frame = paced && self.frame_arrived;
@@ -7288,6 +7391,34 @@ impl Host {
         if let Some(link) = &self.display_link {
             link.consumed();
         }
+        // If a previous drawable frame overran past when this display-link
+        // callback was dispatched (e.g. a queued `CVDisplayLink` event arrived
+        // while the main thread was still presenting), drop the stale tick
+        // instead of presenting a second frame immediately after. Use
+        // `last_dispatched_at` rather than `last_fired_at` (`link.timestamp`)
+        // because ProMotion's `CADisplayLink` dispatches ~3–3.5 ms after
+        // `link.timestamp`, so comparing against `link.timestamp` falsely
+        // drops live 120 Hz refreshes after any ~5 ms frame.
+        #[cfg(target_os = "macos")]
+        let fired_at = self
+            .display_link
+            .as_ref()
+            .and_then(|link| link.last_fired_at());
+        #[cfg(target_os = "macos")]
+        let dispatched_at = self
+            .display_link
+            .as_ref()
+            .and_then(|link| link.last_dispatched_at());
+        #[cfg(target_os = "macos")]
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.drawables_showing())
+            && stale_drawable_tick(dispatched_at, self.presented_at)
+        {
+            zgx_gpu::present_log::log(|| "stale-tick dropped".into());
+            return;
+        }
         // Drawables a refresh behind (`zgx_gpu::GpuRenderer::take_rephase`):
         // on the view's link, this refresh draws nothing, the pool gets a
         // drawable back, and frames show a refresh sooner from the next.
@@ -7304,9 +7435,16 @@ impl Host {
             self.rephased(waited);
             return;
         }
+        #[cfg(target_os = "macos")]
+        {
+            self.current_refresh_start = fired_at.or_else(|| Some(std::time::Instant::now()));
+        }
         self.frame_arrived = true;
         self.current_frame = Some(frame);
-        self.frame_deadline = None;
+        // A native tick leaves the watchdog where it is (`arm_watchdog`).
+        if !self.frame_watchdog {
+            self.frame_deadline = None;
+        }
         self.frame_heartbeat = Some(std::time::Instant::now());
         if self.frames_presented() {
             self.frames.deliver(frame);
@@ -7340,6 +7478,16 @@ impl Host {
     }
     fn poll_frame_deadline(&mut self, now: std::time::Instant) {
         if self.frame_deadline.is_some_and(|deadline| now >= deadline) {
+            // The watchdog, left where it was as the native source ticked
+            // (`arm_watchdog`): due `WATCHDOG` after its last tick.
+            #[cfg(any(target_os = "macos", windows))]
+            if self.frame_watchdog
+                && let Some(due) = watchdog_moved_on(self.frame_heartbeat, now)
+            {
+                self.frame_deadline = Some(due);
+                return;
+            }
+            self.frame_deadline = None;
             #[cfg(target_os = "macos")]
             self.late_sample.start(now);
             let frame = self.frame_timer.frame(now, self.frame_interval);
@@ -7393,13 +7541,36 @@ impl Host {
         Some((now - phase, period))
     }
     /// Whether a scroll is live in the window: a gesture, its momentum
-    /// (macOS's coast) or a touch's fling.
+    /// (macOS's coast), a touch's fling, or an active elastic/paging/reveal
+    /// scroll animation.
     fn scroll_live(&self, now: std::time::Instant) -> bool {
         #[cfg(target_os = "macos")]
         if self.coast.active() {
             return true;
         }
-        self.scroll.active(now) || self.touch.flinging()
+        self.scroll.active(now) || self.touch.flinging() || self.context.ui.has_scroll_animation()
+    }
+    /// Whether a native display link or aligned refresh timer is actively
+    /// pacing this window's frames.
+    fn is_refresh_paced(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.vsync_paced
+                || self
+                    .display_link
+                    .as_ref()
+                    .is_some_and(|link| link.running())
+        }
+        #[cfg(windows)]
+        {
+            self.display_link
+                .as_ref()
+                .is_some_and(|link| link.running())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            false
+        }
     }
     /// Whether the frame being made answers someone: a scroll is live, or
     /// input that acts (a key, text, a press) came within `INPUT_LIVE`. Its
@@ -7426,6 +7597,16 @@ impl Host {
             self.trim_at = Some(std::time::Instant::now() + TRIM_DELAY);
             self.trim_stage = TrimStage::Trim;
         }
+    }
+    /// The native source's watchdog: due `WATCHDOG` after its last tick
+    /// (`frame_heartbeat`). Left where it is as ticks come, each frame, and
+    /// moved on only as it falls due (`poll_frame_deadline`): moved each
+    /// tick, the event loop armed its timer again each frame.
+    #[cfg(any(target_os = "macos", windows))]
+    fn arm_watchdog(&mut self, now: std::time::Instant) {
+        let heartbeat = *self.frame_heartbeat.get_or_insert(now);
+        self.frame_deadline = watchdog_armed(self.frame_watchdog, self.frame_deadline, heartbeat);
+        self.frame_watchdog = true;
     }
     /// Start, stop or schedule this window's frame source to match demand.
     fn sync_frames(&mut self) {
@@ -7459,6 +7640,9 @@ impl Host {
         #[cfg(target_os = "macos")]
         if let Some(link) = &mut self.display_link {
             let refresh = 1. / self.frame_interval.as_secs_f64();
+            let panel_max = link
+                .max_refresh_hz()
+                .map_or(refresh, |hz| refresh.max(hz as f64));
             // Scrolling and other input run at the display's full rate: frames
             // paced to a reduced rate (animations that asked for one) would
             // otherwise hold what input changed until their next tick, a drag
@@ -7466,8 +7650,8 @@ impl Host {
             let inputting = self.input_until.is_some_and(|until| now < until);
             let rate = self
                 .frames
-                .demanded_rate(refresh)
-                .filter(|rate| !scrolling && !inputting && *rate < refresh - 0.5);
+                .demanded_rate(panel_max)
+                .filter(|rate| !scrolling && !inputting && *rate < panel_max - 0.5);
             // Animating at the display's rate, or scrolling into CAMetalLayer
             // drawables, the link paces every frame: locked to the display (and
             // in phase with the layer's drawable pool via `CADisplayLink`),
@@ -7497,7 +7681,7 @@ impl Host {
             // 8.0%, near a composited view's 9.1%.
             link.set_view_clock(drawables);
             if wanted && drawables {
-                link.set_preferred_rate_with_max(refresh as f32, rate);
+                link.set_preferred_rate(rate);
             }
             // Once the link has reported the grid, the timer continues it:
             // a scroll starting after a pause, or the grid going stale, keeps
@@ -7528,6 +7712,7 @@ impl Host {
                         let next =
                             self.frame_timer
                                 .next_deadline_every(now, self.frame_interval, every);
+                        self.frame_watchdog = false;
                         self.frame_deadline = Some(if scrolling && every == 1 {
                             self.late_sample.deadline(now, next, self.frame_interval)
                         } else {
@@ -7536,8 +7721,7 @@ impl Host {
                     }
                 } else {
                     link.set_preferred_rate(rate);
-                    let heartbeat = *self.frame_heartbeat.get_or_insert(now);
-                    self.frame_deadline = Some(heartbeat + crate::frame_source::WATCHDOG);
+                    self.arm_watchdog(now);
                 }
             }
             return;
@@ -7569,8 +7753,7 @@ impl Host {
                 link.set_preferred_rate(rate);
                 link.set_running(wanted);
                 if wanted {
-                    let heartbeat = *self.frame_heartbeat.get_or_insert(now);
-                    self.frame_deadline = Some(heartbeat + crate::frame_source::WATCHDOG);
+                    self.arm_watchdog(now);
                 }
                 return;
             }
@@ -7588,6 +7771,7 @@ impl Host {
             return;
         }
         if self.frame_deadline.is_none() {
+            self.frame_watchdog = false;
             self.frame_deadline = Some(self.frame_timer.next_deadline(now, self.frame_interval));
         }
     }
@@ -9213,7 +9397,11 @@ impl WindowManager {
             .flat_map(|host| {
                 [
                     host.presentation.deadline(),
-                    host.context.ui.next_interaction_deadline(),
+                    if host.is_refresh_paced() {
+                        None
+                    } else {
+                        host.context.ui.next_interaction_deadline()
+                    },
                     host.frame_deadline,
                     host.popups.deadline(),
                     host.renderer_retry,
@@ -10209,9 +10397,94 @@ fn copy_or_cut_editor(
 ) -> bool {
     ui.copy_from(editor, cut, write)
 }
+
+/// The native source's watchdog deadline, armed (`Host::arm_watchdog`):
+/// where it was while it stands, else `WATCHDOG` after the last tick.
+#[cfg(any(target_os = "macos", windows))]
+fn watchdog_armed(
+    armed: bool,
+    deadline: Option<std::time::Instant>,
+    heartbeat: std::time::Instant,
+) -> Option<std::time::Instant> {
+    match deadline {
+        Some(deadline) if armed => Some(deadline),
+        _ => Some(heartbeat + crate::frame_source::WATCHDOG),
+    }
+}
+
+/// The watchdog falling due at `now` (`Host::poll_frame_deadline`): where
+/// it moves on to, `WATCHDOG` after the last tick, if a tick came since; else
+/// none (it fires).
+#[cfg(any(target_os = "macos", windows))]
+fn watchdog_moved_on(
+    heartbeat: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    heartbeat
+        .map(|beat| beat + crate::frame_source::WATCHDOG)
+        .filter(|due| *due > now)
+}
+
+/// Whether a display-link tick started at or before the previous drawable
+/// frame finished presenting (meaning the previous frame overran past this
+/// refresh's start and this tick is stale).
+#[cfg(any(target_os = "macos", test))]
+fn stale_drawable_tick(
+    fired_at: Option<std::time::Instant>,
+    presented_at: Option<std::time::Instant>,
+) -> bool {
+    matches!((fired_at, presented_at), (Some(fired), Some(presented)) if fired <= presented)
+}
+
 #[cfg(test)]
 mod tests {
     use zgx::scene::Rect;
+
+    /// A native source ticking at 120 Hz arms the watchdog each frame; its
+    /// deadline moves only as it falls due (about four times a second, not
+    /// each frame), and a link that stops ticking is backed up exactly
+    /// `WATCHDOG` after its last tick. (macOS and Windows: the native frame
+    /// sources and their watchdog.)
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn the_watchdog_stays_put_while_ticks_come_and_fires_after_the_last() {
+        use std::time::{Duration, Instant};
+        let watchdog = crate::frame_source::WATCHDOG;
+        let start = Instant::now();
+        let frame = Duration::from_micros(8_333);
+        let (mut deadline, mut armed, mut heartbeat) = (None, false, start);
+        let mut moves = 0;
+        let mut last = None;
+        // A second of ticks: each one the heartbeat, then the watchdog armed;
+        // the event loop polls the deadline as it comes.
+        for k in 1..=120u32 {
+            let now = start + frame * k;
+            if deadline.is_some_and(|d| now >= d) {
+                deadline = watchdog_moved_on(Some(heartbeat), now);
+                armed = deadline.is_some();
+            }
+            heartbeat = now;
+            deadline = watchdog_armed(armed, deadline, heartbeat);
+            armed = true;
+            if deadline != last {
+                moves += 1;
+                last = deadline;
+            }
+        }
+        assert!(moves <= 6, "the deadline moved {moves} times in 120 frames");
+        // The link stops: the deadline falls due once more, moves on to
+        // `WATCHDOG` after the last tick, and then fires.
+        let mut now = deadline.unwrap();
+        while let Some(next) = watchdog_moved_on(Some(heartbeat), now) {
+            assert!(next > now);
+            now = next;
+        }
+        assert_eq!(
+            now,
+            heartbeat + watchdog,
+            "it fires WATCHDOG after the last tick"
+        );
+    }
 
     /// A frame answers input that acted within `INPUT_LIVE` of it, and not
     /// after; no input, none.
@@ -10337,6 +10610,42 @@ mod tests {
         );
         // A queue that never rested (a window's first frames): not lone.
         assert_eq!(lone_wake(None, tick), None);
+    }
+    #[test]
+    fn idle_trim_defers_while_scrolling_or_repeatedly_animating() {
+        use super::{ANIMATING_TRIM_INTERVAL, TRIM_DELAY, TrimStage, defer_trim_until};
+        let now = std::time::Instant::now();
+        // Live scroll always defers idle trim past the scroll.
+        assert_eq!(
+            defer_trim_until(now, true, false, TrimStage::Trim, None),
+            Some(now + TRIM_DELAY)
+        );
+        assert_eq!(
+            defer_trim_until(now, true, false, TrimStage::Rest, None),
+            Some(now + TRIM_DELAY)
+        );
+        // Truly idle window trims immediately even right after a prior trim.
+        assert_eq!(
+            defer_trim_until(now, false, false, TrimStage::Trim, Some(now)),
+            None
+        );
+        // Continuous frame timer (e.g. FPS counter): first trim runs, then
+        // throttles repeated trims to `ANIMATING_TRIM_INTERVAL`.
+        assert_eq!(
+            defer_trim_until(now, false, true, TrimStage::Trim, None),
+            None
+        );
+        let recent = now;
+        let soon = recent + std::time::Duration::from_secs(2);
+        assert_eq!(
+            defer_trim_until(soon, false, true, TrimStage::Trim, Some(recent)),
+            Some(recent + ANIMATING_TRIM_INTERVAL)
+        );
+        let later = recent + ANIMATING_TRIM_INTERVAL;
+        assert_eq!(
+            defer_trim_until(later, false, true, TrimStage::Trim, Some(recent)),
+            None
+        );
     }
     #[test]
     fn rest_gives_back_the_atlas_then_the_queue() {
@@ -11798,6 +12107,142 @@ mod tests {
         assert_eq!(probe.clicks, 1, "the pointer tape pressed the button once");
     }
 
+    /// A geometry change held for pacing falls due in the event loop's turn
+    /// after a handler unmounted part of the window, before the frame that
+    /// shows it: the client is sent the tree without it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an owned X11 display and GPU; run alone with --test-threads=1"]
+    fn a_held_accessibility_update_due_before_the_frame_drops_what_unmounted() {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        use zgx::compose::prelude::*;
+        struct Probe {
+            factory: WindowFactory,
+            completed: bool,
+        }
+        impl ApplicationHandler<Event> for Probe {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let handle = self.factory.allocate();
+                let mut host = Host::new(WindowOptions::default(), handle, self.factory.clone());
+                let ui = &mut host.context.ui;
+                ui.set_assistive_technology(true);
+                let (open, wide) = (ui.signal(true), ui.signal(20.));
+                let (shown, name, width) = (open.clone(), open.clone(), wide.clone());
+                let _view = ui.mount(
+                    row().w(400.).h(300.).children([
+                        switch_or_none(
+                            move || shown.get(),
+                            move |open, _| {
+                                let width = width.clone();
+                                open.then(|| {
+                                    div()
+                                        .w(200.)
+                                        .h(300.)
+                                        .role(Role::Group)
+                                        .accessible_label("Sidebar")
+                                        .child(div().h(20.).reactive_style(move || {
+                                            Styles::new().w(width.get()).bg(rgb(0x808080))
+                                        }))
+                                })
+                            },
+                        ),
+                        // What says the sidebar went, and enough beside it
+                        // that an update looks at what changed alone.
+                        column().children(
+                            std::iter::once(div().h(20.).role(Role::Group).accessible_label_when(
+                                move || {
+                                    match name.get() {
+                                        true => "Hide",
+                                        false => "Show",
+                                    }
+                                    .into()
+                                },
+                            ))
+                            .chain((0..10).map(|i| {
+                                div()
+                                    .h(20.)
+                                    .role(Role::Group)
+                                    .accessible_label(format!("Row {i}"))
+                            })),
+                        ),
+                    ]),
+                );
+                host.create_window(event_loop).unwrap();
+                host.accessibility_read = Some(Vec::new());
+                // Not mapped yet, as the loop begins: drawn all the same.
+                host.draw_hidden = true;
+                // The first tree, and quiet.
+                for _ in 0..3 {
+                    host.force = true;
+                    host.draw().unwrap();
+                    std::thread::sleep(crate::accessibility::GEOMETRY_EVERY);
+                    host.update().unwrap();
+                }
+                // One move goes out at once, and the next is held.
+                for width in [30., 40.] {
+                    wide.set(width);
+                    host.draw().unwrap();
+                }
+                let due = host.accessibility_pacer.deadline().expect("held");
+                let sent = host.accessibility_read.as_ref().unwrap().len();
+                // A handler closes the sidebar; its frame is yet to come as
+                // the held update falls due.
+                open.set(false);
+                std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+                host.update().unwrap();
+                let read = host.accessibility_read.as_ref().unwrap();
+                // The held update, sent before the turn went on to draw.
+                let held = read.get(sent).expect("the held update went out");
+                let sidebar = read[..sent]
+                    .iter()
+                    .flat_map(|update| &update.nodes)
+                    .find(|(_, node)| node.label() == Some("Sidebar"))
+                    .expect("told of the sidebar")
+                    .0;
+                let root = held.tree.as_ref().unwrap().root;
+                let window = held.nodes.iter().find(|(id, _)| *id == root);
+                assert!(
+                    window.is_some_and(|(_, node)| !node.children().contains(&sidebar)),
+                    "the window is told it no longer holds the sidebar"
+                );
+                self.completed = true;
+                host.suspend();
+                event_loop.exit();
+            }
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+        let event_loop = EventLoop::<Event>::with_user_event()
+            .with_x11()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let factory = WindowFactory {
+            fonts: Default::default(),
+            text_language: Default::default(),
+            file_routes: Default::default(),
+            application_id: None,
+            activation: Rc::default(),
+            menus: Rc::new(RefCell::new(Vec::new())),
+            menus_left_out: Rc::default(),
+            reserved: Rc::default(),
+            pending: Rc::new(RefCell::new(VecDeque::new())),
+            next: Rc::new(Cell::new(1)),
+            alive: Rc::new(Cell::new(true)),
+            clipboard: Rc::new(RefCell::new(None)),
+            gpu_contexts: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(any(target_os = "macos", windows))]
+            early_gpu: Rc::default(),
+            proxy: event_loop.create_proxy(),
+            runtime: zgx::reactive::Runtime::new(),
+        };
+        let mut probe = Probe {
+            factory,
+            completed: false,
+        };
+        event_loop.run_app(&mut probe).unwrap();
+        assert!(probe.completed);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires an owned X11 display and GPU; run alone with --test-threads=1"]
@@ -12238,5 +12683,24 @@ mod tests {
     fn window_handles_can_close_from_worker_threads() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WindowHandle>();
+    }
+
+    #[test]
+    fn stale_drawable_tick_drops_only_overrun_refreshes() {
+        let now = std::time::Instant::now();
+        let earlier = now - std::time::Duration::from_millis(1);
+        let later = now + std::time::Duration::from_millis(4);
+        assert!(stale_drawable_tick(Some(earlier), Some(now)));
+        assert!(stale_drawable_tick(Some(now), Some(now)));
+        assert!(!stale_drawable_tick(Some(later), Some(now)));
+        assert!(!stale_drawable_tick(None, Some(now)));
+        assert!(!stale_drawable_tick(Some(earlier), None));
+        // ProMotion case: previous frame finished 0.4 ms after the next
+        // refresh's `link.timestamp`, but 3.0 ms BEFORE `CADisplayLink`
+        // dispatched the callback. Comparing `dispatched_at` (not
+        // `link.timestamp`) keeps the live 120 Hz tick.
+        let presented = now;
+        let dispatched = presented + std::time::Duration::from_millis(3);
+        assert!(!stale_drawable_tick(Some(dispatched), Some(presented)));
     }
 }
