@@ -5987,7 +5987,15 @@ impl Host {
                 let gesture = if cfg!(target_os = "macos")
                     && matches!(delta, MouseScrollDelta::PixelDelta(_))
                 {
-                    self.trackpad.phase(phase, std::time::Instant::now())
+                    // (A replay's events are no `NSEvent`: the one current is unrelated.)
+                    #[cfg(target_os = "macos")]
+                    let momentum = (!self.replaying_tape)
+                        .then(crate::coast::momentum)
+                        .flatten();
+                    #[cfg(not(target_os = "macos"))]
+                    let momentum = None;
+                    self.trackpad
+                        .phase(phase, std::time::Instant::now(), momentum)
                 } else {
                     None
                 };
@@ -9918,23 +9926,28 @@ fn cursor_for_role(role: Option<Role>) -> CursorIcon {
 enum Trackpad {
     Idle,
     Fingers,
-    /// The fingers lifted then: a start within a moment is momentum's.
+    /// The fingers lifted then: the next start is momentum's if the event
+    /// says so, or, where it doesn't, if it comes within a moment.
     Lifted(std::time::Instant),
     Momentum,
 }
 impl Trackpad {
-    /// The gesture phase `phase` reports at `now`, if any.
+    /// The gesture phase `phase` reports at `now`, if any. `momentum`:
+    /// whether the event is the system's momentum, where the platform says
+    /// (winit reports its start as a touch's): one taken late, behind a long
+    /// frame, is momentum still, not a new swipe.
     fn phase(
         &mut self,
         phase: winit::event::TouchPhase,
         now: std::time::Instant,
+        momentum: Option<bool>,
     ) -> Option<zgx::input::ScrollGesture> {
         use winit::event::TouchPhase;
         use zgx::input::ScrollGesture;
         const MOMENTUM: std::time::Duration = std::time::Duration::from_millis(50);
         let (next, gesture) = match (phase, *self) {
             (TouchPhase::Started, Trackpad::Lifted(at))
-                if now.saturating_duration_since(at) < MOMENTUM =>
+                if momentum.unwrap_or(now.saturating_duration_since(at) < MOMENTUM) =>
             {
                 (Trackpad::Momentum, Some(ScrollGesture::MomentumBegan))
             }
@@ -11712,17 +11725,29 @@ mod tests {
         let start = std::time::Instant::now();
         let at = |ms| start + std::time::Duration::from_millis(ms);
         let mut pad = Trackpad::Idle;
-        assert_eq!(pad.phase(Started, at(0)), Some(Began));
-        assert_eq!(pad.phase(Moved, at(8)), None);
-        assert_eq!(pad.phase(Ended, at(16)), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(0), None), Some(Began));
+        assert_eq!(pad.phase(Moved, at(8), None), None);
+        assert_eq!(pad.phase(Ended, at(16), None), Some(G::Ended));
         // A start right after the lift is the flick's momentum.
-        assert_eq!(pad.phase(Started, at(24)), Some(MomentumBegan));
-        assert_eq!(pad.phase(Moved, at(32)), None);
-        assert_eq!(pad.phase(Ended, at(400)), Some(MomentumEnded));
+        assert_eq!(pad.phase(Started, at(24), None), Some(MomentumBegan));
+        assert_eq!(pad.phase(Moved, at(32), None), None);
+        assert_eq!(pad.phase(Ended, at(400), None), Some(MomentumEnded));
         // Lifted without a flick, a later touch is a new gesture.
-        assert_eq!(pad.phase(Started, at(1000)), Some(Began));
-        assert_eq!(pad.phase(Ended, at(1100)), Some(G::Ended));
-        assert_eq!(pad.phase(Started, at(1500)), Some(Began));
+        assert_eq!(pad.phase(Started, at(1000), None), Some(Began));
+        assert_eq!(pad.phase(Ended, at(1100), None), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(1500), None), Some(Began));
+        // Where the event says which it is, that decides: momentum taken
+        // late (a swipe's step drew a long frame) still is, and a touch
+        // right after a lift is a new gesture.
+        assert_eq!(pad.phase(Ended, at(1600), Some(false)), Some(G::Ended));
+        assert_eq!(
+            pad.phase(Started, at(1720), Some(true)),
+            Some(MomentumBegan)
+        );
+        assert_eq!(pad.phase(Ended, at(2400), Some(true)), Some(MomentumEnded));
+        assert_eq!(pad.phase(Started, at(3000), Some(false)), Some(Began));
+        assert_eq!(pad.phase(Ended, at(3100), Some(false)), Some(G::Ended));
+        assert_eq!(pad.phase(Started, at(3110), Some(false)), Some(Began));
     }
     #[test]
     fn wheel_down_is_positive_in_logical_scene_coordinates() {

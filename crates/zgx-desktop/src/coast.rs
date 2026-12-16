@@ -275,6 +275,16 @@ pub(crate) fn event_time() -> Instant {
     }
 }
 
+/// Whether the scroll event being handled is the system's momentum rather
+/// than the fingers' (its `momentumPhase`), or None if no scroll event is.
+pub(crate) fn momentum() -> Option<bool> {
+    use objc2_app_kit::{NSApplication, NSEventPhase, NSEventType};
+    let mtm = objc2::MainThreadMarker::new()?;
+    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+    (event.r#type() == NSEventType::ScrollWheel)
+        .then(|| event.momentumPhase() != NSEventPhase::None)
+}
+
 /// A distance in whole points, as AppKit rounds its scroll views': within an
 /// eighth of a whole point, that point; otherwise the nearest, halves toward
 /// zero.
