@@ -12395,6 +12395,9 @@ impl GpuRenderer {
         };
         #[cfg(not(own_surfaces))]
         let shown: Option<usize> = None;
+        if !self.in_layer {
+            self.free_blur_groups();
+        }
         let regions: Vec<(Rect, (u32, u32, u32, u32))> = damage
             .iter()
             .filter_map(|region| {
@@ -15300,6 +15303,27 @@ impl GpuRenderer {
             draws,
             mixed,
         })
+    }
+    /// Let go of the blur's groups reading what no frame of this window's
+    /// draws into any more: a surface given up, a layer's view (made anew
+    /// each time it paints). A group keeps the texture it reads alive, and a
+    /// window that never rests never trims.
+    fn free_blur_groups(&mut self) {
+        let Some(scratch) = &mut self.blur_scratch else {
+            return;
+        };
+        let spare = self.spare.as_ref().map(|spare| &spare.view);
+        let backdrop = self.backdrop.as_ref().map(|(_, view)| view);
+        let drawn = [Some(&self.view), spare, backdrop];
+        #[cfg(own_surfaces)]
+        let surfaces = self.layer_present.as_ref().map_or(&[][..], |p| &p.buffers);
+        scratch.groups.retain(|groups| {
+            #[cfg(own_surfaces)]
+            if surfaces.iter().any(|(b, _)| b.view == groups.source) {
+                return true;
+            }
+            drawn.contains(&Some(&groups.source))
+        });
     }
     /// Blur a batch of backdrop filters (see `plan_blur`): the reduce,
     /// across and down passes, every slot of the batch drawn in each. Its

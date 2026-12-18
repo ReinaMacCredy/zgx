@@ -1457,6 +1457,8 @@ fn main() {
         println!("layer_frames: rounded corners scrolled by a copy match drawing whole");
         moves_before_a_frame_copy_once_and_match_drawing_whole();
         println!("layer_frames: moves before a frame copy once and match drawing whole");
+        surfaces_a_window_gives_up_are_freed_while_it_never_rests();
+        println!("layer_frames: surfaces a window gives up are freed while it never rests");
     }
 }
 
@@ -1721,6 +1723,44 @@ fn a_scroll_under_glass_copies_beside_it_and_matches_drawing_whole() {
         let copies = scrolled_matches_drawing_whole_at(under_glass, &steps, scale);
         assert!(copies > 0, "scale {scale}: no copy beside the glass");
     }
+}
+/// Glass over a window going in and out of full rate, its frames drawn through
+/// wgpu: the third surface each full rate makes is freed as the window gives it
+/// up. (The blur's bind groups once held each one until the window rested, which
+/// one whose text streams doesn't.)
+#[cfg(target_os = "macos")]
+fn surfaces_a_window_gives_up_are_freed_while_it_never_rests() {
+    let host = objc2_quartz_core::CALayer::new();
+    let (width, height) = (SIZE.0 as u32 * 2, SIZE.1 as u32 * 2);
+    let mut gpu = GpuRenderer::debug_for_layer(host, width, height).unwrap();
+    gpu.set_scale_factor(2.);
+    gpu.set_direct_metal(false);
+    let mut ui = Ui::new(SIZE.0, SIZE.1);
+    ui.scene.borrow_mut().set_pixel_scale(2.);
+    gpu.install_text(&mut ui.scene.borrow_mut());
+    let offset = ui.signal(0.);
+    ui.mount(under_glass(offset.clone()));
+    let rounds = |gpu: &mut GpuRenderer| {
+        for round in 0..20 {
+            for frame in 0..10 {
+                gpu.set_full_rate(frame < 6);
+                offset.set((round * 10 + frame) as f32);
+                ui.prepare_frame();
+                let damage = ui.scene.borrow_mut().flush().damage;
+                gpu.render(&ui.scene.borrow(), &damage).unwrap();
+                gpu.present().unwrap();
+            }
+        }
+        gpu.debug_device_allocated_bytes().expect("Metal")
+    };
+    let before = rounds(&mut gpu);
+    let after = rounds(&mut gpu);
+    let surface = u64::from(width * height * 4);
+    assert!(
+        after < before + surface * 2,
+        "{} more surfaces held after 20 more full rates",
+        (after - before) / surface
+    );
 }
 /// A faded scroll copies its interior and repaints its bands and what it
 /// scrolls in: each frame as the scene drawn whole, at scale 1 and 1.5.
