@@ -258,6 +258,10 @@ struct FlushChanges {
     moved: Vec<NodeId>,
     /// Nodes painted differently, which may be shown or hidden now.
     painted: Vec<NodeId>,
+    /// The texts among them: what they show may look otherwise (a colour
+    /// fading in), which their labels and fields tell (`TextLook`). Kept, as
+    /// `moved` is, by an update of names alone.
+    texts: Vec<NodeId>,
     /// Scroll content that scrolled (a holder's, `Walk::contents`), still
     /// showing: its holder's transform changes, not the tree.
     scrolled: Vec<NodeId>,
@@ -367,13 +371,26 @@ impl AccessibilityTree {
             }
             if flags & repaint::PAINT != 0 {
                 changes.painted.push(*id);
+                let text = |kind: &zgx::scene::NodeKind| {
+                    use zgx::scene::NodeKind::{RichText, Text};
+                    matches!(kind, Text { .. } | RichText { .. })
+                };
+                if scene.contains(*id) && text(scene.kind(*id)) {
+                    changes.texts.push(*id);
+                }
             }
         }
-        if changes.moved.len() + changes.painted.len() + changes.scrolled.len() > CHANGES_KEPT {
+        if changes.moved.len()
+            + changes.painted.len()
+            + changes.texts.len()
+            + changes.scrolled.len()
+            > CHANGES_KEPT
+        {
             changes.structure = true;
             changes.geometry = true;
             changes.moved = Vec::new();
             changes.painted = Vec::new();
+            changes.texts = Vec::new();
             changes.scrolled = Vec::new();
         }
     }
@@ -427,9 +444,9 @@ impl AccessibilityTree {
             }
         }
         if geometry {
-            for id in &changes.moved {
+            for id in changes.moved.iter().chain(&changes.texts) {
                 // A node without its own is its nearest around it, which may
-                // read where it is (the text showing its name).
+                // read where it is and how it looks (the text showing its name).
                 let shown = std::iter::once(*id)
                     .chain(scene.ancestors(*id))
                     .find(|node| walk.nodes.contains_key(node));
@@ -1658,6 +1675,7 @@ impl AccessibilityTree {
         if geometry {
             self.changes.geometry = false;
             self.changes.moved.clear();
+            self.changes.texts.clear();
             self.changes.scrolled.clear();
         }
         let mut tree = Tree::new(root);
@@ -5407,6 +5425,43 @@ mod vocabulary_tests {
         ui.prepare_frame();
         tree.update(&ui.scene.borrow(), &ui.semantics.borrow(), None, "Test", 1.);
         assert!(!tree.looked_at_changes);
+    }
+    /// A text recoloured alone (streamed words fading in) says so in an
+    /// update of what changed, one of names alone between or not.
+    #[test]
+    fn a_recoloured_text_is_looked_at_again() {
+        let mut ui = Ui::new(400., 300.);
+        let red = |red: u8| zgx::scene::Color(red, 0, 0, 255);
+        let ink = ui.signal(red(10));
+        let (spans, line) = (ink.clone(), ink.clone());
+        ui.mount(
+            column()
+                .children((0..6).map(|i| text(format!("Line {i}"))))
+                .child(rich_text_signal(move || {
+                    vec![
+                        text_span("Plain "),
+                        text_span("words").text_color(spans.get()),
+                    ]
+                }))
+                .child(text("Alone").reactive_style(move || Styles::new().text_color(line.get()))),
+        );
+        let mut tree = AccessibilityTree::new();
+        for _ in 0..2 {
+            frame(&mut ui, &mut tree, None);
+        }
+        let reds = |update: &TreeUpdate| {
+            let mut told: Vec<_> = (update.nodes.iter())
+                .filter(|(_, n)| matches!(n.value(), Some("words" | "Alone")))
+                .filter_map(|(_, n)| n.foreground_color().map(|c| c.red))
+                .collect();
+            told.dedup();
+            told
+        };
+        ink.set(red(20));
+        assert_eq!(reds(&frame(&mut ui, &mut tree, None)), [20]);
+        ink.set(red(30));
+        frame_names(&mut ui, &mut tree, None);
+        assert_eq!(reds(&frame(&mut ui, &mut tree, None)), [30]);
     }
     fn project(ui: &mut Ui) -> Vec<Node> {
         ui.prepare_frame();
