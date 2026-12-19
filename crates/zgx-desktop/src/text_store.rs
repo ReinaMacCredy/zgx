@@ -1,5 +1,6 @@
 //! The document an input method on Windows (the Text Services Framework)
-//! reads and edits through `ITextStoreACP2` (`tsf.rs`): the focused editor's
+//! reads and edits through `ITextStoreACP2` (`tsf.rs`), and one on macOS
+//! through the view's `NSTextInputClient` (`services.rs`): the focused editor's
 //! committed text, with its composition in place of the selection while one
 //! is open, in UTF-16 offsets as Windows counts. Kept apart from the COM
 //! interface so its logic is tested on every platform.
@@ -51,6 +52,9 @@ pub(crate) struct TextStore {
     /// The committed text a composition opened over (reconversion: the
     /// person selected it and pressed Convert, or Hanja), while it is open.
     reconverting: Option<String>,
+    /// The editor's selection (anchor, focus) before a composition opened
+    /// over committed text: one ending unchanged leaves it as it was.
+    selection_before: (usize, usize),
     /// The editor's `composition_cancel_revision` as the composition began:
     /// once it moves, the editor dropped it.
     cancels: u64,
@@ -64,6 +68,7 @@ impl TextStore {
             composition: None,
             composing: String::new(),
             reconverting: None,
+            selection_before: (0, 0),
             cancels: 0,
             seen: None,
         }
@@ -118,6 +123,19 @@ impl TextStore {
                 len: e.utf16_len(),
             },
         }
+    }
+    /// Where the editor's composition is in the document, while it shows
+    /// one (macOS's `markedRange`).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn marked(&self) -> Option<Range<usize>> {
+        let parts = self.parts(self.editor.as_ref()?);
+        let preedit = parts.preedit?;
+        Some(parts.before..parts.before + preedit.len())
+    }
+    /// Whether an input method may edit the document: a field not read-only.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn editable(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| !e.is_read_only())
     }
     /// The document's length (`GetEndACP`).
     pub(crate) fn len(&self) -> usize {
@@ -329,6 +347,7 @@ impl TextStore {
             let mut e = editor.editor.borrow_mut();
             (e.utf16_to_byte(range.start), e.utf16_to_byte(end))
         };
+        self.selection_before = editor.selection();
         editor.set_selection(from, to);
         let text = editor.editor.borrow().slice(from..to).into_owned();
         editor.set_composition(&text, Some((text.len(), text.len())), &[]);
@@ -402,8 +421,15 @@ impl TextStore {
             std::mem::take(&mut self.composing),
             self.reconverting.take(),
         ) {
-            // Reconverted to what it was: nothing to commit (no undo step).
-            (text, Some(original)) if text == original => editor.cancel_composition(),
+            // Reconverted to what it was: nothing to commit (no undo step),
+            // and the selection as it was before. (Microsoft Pinyin writes
+            // what it committed again, over it, a moment later: had it stayed
+            // selected, its next edit would take it.)
+            (text, Some(original)) if text == original => {
+                editor.cancel_composition();
+                let (anchor, focus) = self.selection_before;
+                editor.set_selection(anchor, focus);
+            }
             // Reconverted, even to nothing: in place of what it was.
             (text, Some(_)) => {
                 editor.commit_composition(&text);
@@ -415,10 +441,20 @@ impl TextStore {
         }
         self.seen = Some(seen(&editor));
     }
+    /// Whether the input method has heard of all there is.
+    pub(crate) fn told(&self) -> bool {
+        match (&self.editor, &self.seen) {
+            (Some(editor), Some(seen)) => seen.is(editor),
+            _ => true,
+        }
+    }
     /// What changed in the editor since the input method last heard, from
     /// edits it didn't make (typing, the app writing its value, undo): to
-    /// tell it (`OnTextChange`, `OnSelectionChange`). The whole text, once,
-    /// for a text change: Windows takes a wider range than changed.
+    /// tell it (`OnTextChange`, `OnSelectionChange`). One edit is told as
+    /// what it changed: an input method told its whole document changed
+    /// forgets what it was following there. More than one, or a composition
+    /// beside it, as the whole text, once: Windows takes a wider range than
+    /// changed. `old_len`: the document's length when it last heard.
     pub(crate) fn changes(&mut self, old_len: usize) -> Vec<Change> {
         let cancelled = self.drop_cancelled();
         let Some(editor) = &self.editor else {
@@ -435,11 +471,15 @@ impl TextStore {
         };
         let mut changes = Vec::new();
         if before.revision != now.revision || before.preedit != now.preedit {
-            changes.push(Change::Text {
+            let composing = before.preedit.is_some() || now.preedit.is_some();
+            let one = (!composing)
+                .then(|| one_edit(editor, before.revision, old_len))
+                .flatten();
+            changes.push(one.unwrap_or(Change::Text {
                 start: 0,
                 old_end: old_len,
                 new_end: self.len(),
-            });
+            }));
         }
         if before.selection != now.selection || before.preedit != now.preedit {
             changes.push(Change::Selection);
@@ -528,6 +568,24 @@ impl Seen {
                 _ => false,
             }
     }
+}
+
+/// The one edit `editor` took since `revision`, if it was one, of a document
+/// that was `old_len` long. What follows it is as it was, so its old end is
+/// as far from the old document's end as its new end is from the new one's:
+/// the text it replaced isn't needed, nor a copy of the document.
+fn one_edit(editor: &EditorHandle, revision: u64, old_len: usize) -> Option<Change> {
+    let mut e = editor.editor.borrow_mut();
+    let (start, _, put) = e.edit_after(revision)?;
+    let new_end = e.byte_to_utf16(start + put);
+    let after = e.utf16_len().checked_sub(new_end)?;
+    let start = e.byte_to_utf16(start);
+    let old_end = old_len.checked_sub(after).filter(|end| *end >= start)?;
+    Some(Change::Text {
+        start,
+        old_end,
+        new_end,
+    })
 }
 
 fn seen(editor: &EditorHandle) -> Seen {
@@ -772,10 +830,12 @@ mod tests {
         assert!(store.is_composing());
         assert_eq!(store.text(0, 99), utf16("a日本b"), "the document as it was");
         assert_eq!(store.len(), 4);
-        // Unchanged: nothing committed, no undo step.
+        // Unchanged: nothing committed, no undo step, and the selection as
+        // it was (the caret at the end).
         store.end_composition();
         assert_eq!(value.get(), "a日本b");
         assert_eq!(store.editor().unwrap().editor.borrow().revision(), revision);
+        assert_eq!(store.selection(), (4, 4, false));
         // Converted to another: in place of the text it opened over.
         store.start_composition(1..3);
         assert_eq!(store.replace(1, 3, &utf16("二本")), Some(1..3));
@@ -793,6 +853,72 @@ mod tests {
         store.replace(1, 1, &utf16("x"));
         store.end_composition();
         assert_eq!(value.get(), "axb");
+    }
+
+    /// "see @file.pdf now" in a text area, the atom on "@file.pdf" (4..13).
+    fn store_with_atom() -> (Ui, TextStore, zgx::reactive::Signal<String>, u64) {
+        let mut ui = Ui::new(400., 200.);
+        let value = ui.signal("see  now".to_owned());
+        let view = ui.mount(text_area("Notes", value.clone()).size(300., 100.));
+        ui.prepare_frame();
+        ui.input.focus(&ui.scene, Some(view.node()));
+        let editor = ui.focused_editor().unwrap();
+        editor.set_selection(4, 4);
+        let id = editor.insert_atom("@file.pdf", None, None, None).unwrap();
+        let mut store = TextStore::new();
+        store.focus(ui.focused_editor());
+        (ui, store, value, id)
+    }
+
+    /// A composition typed right after an atom, and one right before it,
+    /// commit beside it, the atom whole and the caret after what went in.
+    #[test]
+    fn a_composition_beside_an_atom_commits_without_splitting_it() {
+        let (_ui, mut store, value, id) = store_with_atom();
+        let atom = || store_atoms(&_ui);
+        store.set_selection(13, 13, false);
+        store.start_composition(13..13);
+        store.replace(13, 13, &utf16("に"));
+        store.replace(13, 14, &utf16("日"));
+        store.end_composition();
+        assert_eq!(value.get(), "see @file.pdf日 now");
+        assert_eq!(atom(), [zgx::text_edit::Atom::new(id, 4..13)]);
+        assert_eq!(store.selection(), (14, 14, false));
+        store.set_selection(4, 4, false);
+        store.start_composition(4..4);
+        store.replace(4, 4, &utf16("火"));
+        store.end_composition();
+        assert_eq!(value.get(), "see 火@file.pdf日 now");
+        assert_eq!(atom(), [zgx::text_edit::Atom::new(id, 7..16)]);
+    }
+
+    /// A selection the input method sets inside an atom (and a
+    /// reconversion over part of one) takes it whole, never a piece of its
+    /// label.
+    #[test]
+    fn a_reconversion_into_an_atom_never_splits_it() {
+        let (ui, mut store, value, _) = store_with_atom();
+        store.set_selection(6, 6, false);
+        let (caret, ..) = store.selection();
+        assert!(caret == 4 || caret == 13, "{caret}");
+        store.start_composition(2..6);
+        store.replace(2, 6, &utf16("X"));
+        store.end_composition();
+        let now = value.get();
+        assert!(
+            store_atoms(&ui).len() == 1 && now.contains("@file.pdf") || !now.contains("le.pdf"),
+            "the atom stays whole or goes whole: {now} {:?}",
+            store_atoms(&ui)
+        );
+        assert_eq!(
+            now.matches("@fi").count(),
+            now.matches("@file.pdf").count(),
+            "{now}"
+        );
+    }
+
+    fn store_atoms(ui: &Ui) -> Vec<zgx::text_edit::Atom> {
+        ui.focused_editor().unwrap().atoms()
     }
 
     /// An editor's input mode (HTML's `inputmode`) is the input scope the
@@ -858,18 +984,149 @@ mod tests {
         let (_ui, mut store, _) = store("ab");
         let len = store.len();
         store.editor().unwrap().paste("c");
+        assert!(!store.told(), "an edit it hasn't heard of");
         assert_eq!(
             store.changes(len),
             [
                 Change::Text {
-                    start: 0,
+                    start: 2,
                     old_end: 2,
                     new_end: 3
                 },
                 Change::Selection
             ]
         );
+        assert!(store.told(), "once told, there is nothing more");
         assert!(store.changes(3).is_empty());
+        // In the middle, and a deletion there: what changed alone.
+        store.editor().unwrap().set_selection(1, 1);
+        store.changes(3);
+        store.editor().unwrap().paste("1");
+        let text = |start, old_end, new_end| Change::Text {
+            start,
+            old_end,
+            new_end,
+        };
+        assert_eq!(store.changes(3), [text(1, 1, 2), Change::Selection]);
+        store.editor().unwrap().replace_text(1..2, "");
+        assert_eq!(store.changes(4)[0], text(1, 2, 1));
+        // More than one since it heard: the whole text.
+        store.editor().unwrap().paste("1");
+        store.editor().unwrap().paste("2");
+        assert_eq!(store.changes(3)[0], text(0, 3, 5));
+    }
+
+    /// Numbers in a fixed order (Knuth's MMIX generator).
+    struct Numbers(u64);
+    impl Numbers {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = (self.0.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % n
+        }
+    }
+
+    /// The changes told, applied in turn to what the input method knew, make
+    /// the document: whatever edits the app, the person and the input method
+    /// make, with atoms, pairs and open compositions; and none of them starts
+    /// or ends inside a surrogate pair.
+    #[test]
+    fn the_changes_told_make_the_document() {
+        let inside_pair = |units: &[u16], at: usize| {
+            at > 0
+                && at < units.len()
+                && (0xD800..0xDC00).contains(&units[at - 1])
+                && (0xDC00..0xE000).contains(&units[at])
+        };
+        let (mut told, mut narrow) = (0, 0);
+        for seed in 1..=20 {
+            let (ui, mut store, value, _) = store_with_atom();
+            let editor = ui.focused_editor().unwrap();
+            let mut numbers = Numbers(seed);
+            let mut known = store.text(0, store.len());
+            for step in 0..300 {
+                let text = value.get();
+                let mut places: Vec<_> = text.char_indices().map(|(i, _)| i).collect();
+                places.push(text.len());
+                let (a, b) = (
+                    places[numbers.below(places.len())],
+                    places[numbers.below(places.len())],
+                );
+                let (a, b) = (a.min(b), a.max(b));
+                let words = ["1", "。", "😀", "😁", "é", "aa", "", "好", "a😀"];
+                let word = words[numbers.below(words.len())];
+                let op = numbers.below(12);
+                let mut own = false;
+                match op {
+                    0 | 1 => {
+                        editor.set_selection(a, a);
+                        editor.insert_text(word);
+                    }
+                    2 | 3 => {
+                        editor.replace_text(a..b, word);
+                    }
+                    4 => {
+                        editor.set_selection(a, b);
+                        editor.insert_atom("@x😀.y", None, None, None);
+                    }
+                    5 => {
+                        editor.undo();
+                    }
+                    6 => {
+                        value.set(format!("{word}{}{word}", &text[a..b]));
+                    }
+                    7 | 8 if !store.is_composing() => {
+                        own = true;
+                        let (start, end, _) = store.selection();
+                        store.start_composition(start..start);
+                        store.replace(start, end, &utf16(word));
+                    }
+                    7..=9 if store.is_composing() => {
+                        own = true;
+                        let (start, ..) = store.selection();
+                        store.replace(start, start, &utf16(word));
+                    }
+                    10 if store.is_composing() => {
+                        own = true;
+                        store.end_composition();
+                    }
+                    _ => editor.set_selection(a, b),
+                }
+                ui.prepare_frame();
+                let now = store.text(0, store.len());
+                // Its own edits it knows.
+                if own {
+                    known = now.clone();
+                }
+                for change in store.changes(known.len()) {
+                    let Change::Text {
+                        start,
+                        old_end,
+                        new_end,
+                    } = change
+                    else {
+                        continue;
+                    };
+                    let what = format!("seed {seed} step {step} op {op}: {change:?}");
+                    for (units, at) in [
+                        (&known, start),
+                        (&known, old_end),
+                        (&now, start),
+                        (&now, new_end),
+                    ] {
+                        assert!(at <= units.len(), "{what}: past the end");
+                        assert!(!inside_pair(units, at), "{what}: inside a pair");
+                    }
+                    told += 1;
+                    narrow += usize::from(old_end - start < known.len().max(1));
+                    known.splice(start..old_end, now[start..new_end].iter().copied());
+                }
+                assert_eq!(known, now, "seed {seed} step {step} op {op}");
+            }
+        }
+        assert!(
+            told > 1000 && narrow * 4 > told,
+            "{narrow} of {told} told narrowly"
+        );
     }
 
     #[test]

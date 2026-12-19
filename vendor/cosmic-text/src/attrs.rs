@@ -189,6 +189,12 @@ impl FontFeatures {
     /// have it, as `HYPHENS`.
     pub const HAN: FeatureTag = FeatureTag::new(b"_han");
 
+    /// zgx: `HAN` taken from a line's kana or hangul or the app's language
+    /// (`ShapeLine::build`'s hint), not said by the text itself: only a
+    /// text's own `lang` picks its script's standard font
+    /// (`said_language`). As `HAN`, no font has it.
+    pub const HAN_HINTED: FeatureTag = FeatureTag::new(b"_hhn");
+
     pub const fn new() -> Self {
         Self {
             features: Vec::new(),
@@ -202,6 +208,16 @@ impl FontFeatures {
         (self.features.iter())
             .find(|feature| feature.tag == Self::HAN)
             .map_or(0, |feature| feature.value)
+    }
+
+    /// zgx: the language these say their text is in, as `HAN` gives it,
+    /// where the text says it (`lang`) rather than a hint (`HAN_HINTED`):
+    /// 0 for none.
+    pub fn said_language(&self) -> u32 {
+        match (self.features.iter()).any(|feature| feature.tag == Self::HAN_HINTED) {
+            true => 0,
+            false => self.han(),
+        }
     }
 
     /// zgx: whether these ask for hyphenation (`HYPHENS`).
@@ -475,6 +491,12 @@ pub struct Attrs<'a> {
     /// `opsz` axis), in pixels: CSS's `font-optical-sizing: auto` sets it to
     /// the font size. 0 leaves the font's default.
     pub optical: u16,
+    /// zgx: the size (pixels) the platform's fallback is asked for a face
+    /// at (`FontSystem::set_platform_fallback`): the text's size on the
+    /// device, where Core Text gives a size its own face (PingFang's
+    /// Display cut from 20 px). 0: `optical`.
+    #[cfg(target_os = "macos")]
+    pub platform_size: u16,
     /// zgx: shown masked, a bullet for each character (a password), each
     /// bullet keeping its character's place in the text.
     pub masked: bool,
@@ -499,6 +521,8 @@ impl<'a> Attrs<'a> {
             letter_spacing_opt: None,
             padding_opt: None,
             optical: 0,
+            #[cfg(target_os = "macos")]
+            platform_size: 0,
             masked: false,
             font_features: FontFeatures::new(),
             text_decoration: TextDecoration::new(),
@@ -565,10 +589,41 @@ impl<'a> Attrs<'a> {
         self
     }
 
+    /// zgx: take the ascent and descent of the face `index` names
+    /// (`FontSystem::strut_index`; 0 the span's own face's), in the
+    /// attributes' spare flag bits (`CacheKeyFlags::STRUT`): kept out of a
+    /// field of their own, which every span's attributes would copy, compare
+    /// and hash.
+    pub const fn strut(mut self, index: u16) -> Self {
+        let kept = self.cache_key_flags.bits() & !CacheKeyFlags::STRUT.bits();
+        self.cache_key_flags = CacheKeyFlags::from_bits_retain(kept | (index as u32) << 16);
+        self
+    }
+
     /// zgx: set the optical size (pixels; 0 for the font's default)
     pub const fn optical(mut self, optical: u16) -> Self {
         self.optical = optical;
         self
+    }
+
+    /// zgx: set the size the platform's fallback is asked for faces at
+    /// (pixels; 0 for `optical`)
+    #[cfg(target_os = "macos")]
+    pub const fn platform_size(mut self, size: u16) -> Self {
+        self.platform_size = size;
+        self
+    }
+
+    /// zgx: the size the platform's fallback is asked for faces at
+    /// (`platform_size`, else `optical`)
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) const fn fallback_size(&self) -> u16 {
+        if self.platform_size != 0 {
+            self.platform_size
+        } else {
+            self.optical
+        }
     }
 
     /// zgx: set the span's inline padding (in EM)
@@ -741,6 +796,8 @@ pub struct AttrsOwned {
     pub letter_spacing_opt: Option<LetterSpacing>,
     pub padding_opt: Option<LetterSpacing>,
     pub optical: u16,
+    #[cfg(target_os = "macos")]
+    pub platform_size: u16,
     pub masked: bool,
     pub font_features: FontFeatures,
     pub text_decoration: TextDecoration,
@@ -760,6 +817,8 @@ impl AttrsOwned {
             letter_spacing_opt: attrs.letter_spacing_opt,
             padding_opt: attrs.padding_opt,
             optical: attrs.optical,
+            #[cfg(target_os = "macos")]
+            platform_size: attrs.platform_size,
             masked: attrs.masked,
             font_features: attrs.font_features.clone(),
             text_decoration: attrs.text_decoration,
@@ -779,6 +838,8 @@ impl AttrsOwned {
             letter_spacing_opt: self.letter_spacing_opt,
             padding_opt: self.padding_opt,
             optical: self.optical,
+            #[cfg(target_os = "macos")]
+            platform_size: self.platform_size,
             masked: self.masked,
             font_features: self.font_features.clone(),
             text_decoration: self.text_decoration,
@@ -857,6 +918,18 @@ impl AttrsList {
     pub fn has_padding(&self) -> bool {
         self.defaults.padding_opt.is_some()
             || self.spans.iter().any(|(_, attrs)| attrs.padding_opt.is_some())
+    }
+
+    /// zgx: whether the text at `index` is on a grid of cells (a
+    /// terminal's, `Attrs::cell_grid`), read where its attributes are held:
+    /// `get_span` copies them out.
+    #[inline]
+    pub(crate) fn on_grid(&self, index: usize) -> bool {
+        self.spans
+            .get(&index)
+            .unwrap_or(&self.defaults)
+            .padding_opt
+            .is_some_and(|padding| padding.cell().is_some())
     }
 
     /// zgx: the defaults, borrowed (`defaults` copies them out).

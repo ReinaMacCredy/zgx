@@ -80,6 +80,27 @@ struct Look {
     /// Whether assistive technology has it (a ScrollBar, its value the
     /// offset); an app's rail can leave it out, as its own did.
     accessible: bool,
+    /// Whether its thumb is as long as the view's share of the view, less
+    /// the track's `ends` (Chrome's macOS overlay scrollbar), rather than
+    /// the share of the track left between them.
+    view_share: bool,
+    /// Whether, as an overlay over its view's own background, its thumb is
+    /// picked from that ground's lightness as macOS and Chrome pick theirs:
+    /// light over a dark ground, dark over a light one (unless an app's
+    /// theme sets the thumb's colour).
+    ground: bool,
+    /// Where scrollbars always show, this look instead (Windows': Chrome's
+    /// classic Fluent scrollbar, not WinUI's indicator).
+    classic: Option<&'static Look>,
+    /// Chrome's Fluent parts (`fluent_parts`): sized and placed in whole
+    /// device pixels, its arrow buttons as thick as its track and `arrows`
+    /// long, their carets Chrome's triangles; its colours Chrome's where
+    /// the theme's scrollbar colours are zgx's or the system's.
+    fluent: bool,
+    /// Chrome's classic macOS scrollbar (`mac_thumb`): `fluent`'s parts
+    /// with no buttons, its thumb drawn inset from its place and its track
+    /// bordered, in Chrome's macOS colours.
+    mac: bool,
 }
 /// What every look shares unless it says otherwise.
 const PLAIN: Look = Look {
@@ -109,16 +130,29 @@ const PLAIN: Look = Look {
     focusable: true,
     always_overlay: false,
     accessible: true,
+    view_share: false,
+    ground: false,
+    classic: None,
+    fluent: false,
+    mac: false,
 };
-/// zgx's: 6 across, 8 under the pointer, in an 8 track at the edge.
+/// zgx's, as Chrome draws macOS's overlay scrollbar: a thumb 7 across
+/// (9 under the pointer), 2 from the view's edge in an 11 track, running
+/// 2 short of each end, as long as the view's share of it less those, at
+/// least 22; light over a dark ground of its view's, dark over a light
+/// one.
 const BUILT_IN: Look = Look {
-    thumb: 6.,
-    thumb_wide: 8.,
-    inset: 2.,
+    thumb: 7.,
+    thumb_wide: 9.,
+    inset: 0.,
     radius: f32::INFINITY,
-    track: 8.,
+    track: 11.,
     margin: 0.,
-    min_thumb: 24.,
+    min_thumb: 22.,
+    ends: 2.,
+    side: Some(2.),
+    view_share: true,
+    ground: true,
     linger: Duration::from_millis(1000),
     fade: Duration::from_millis(200),
     widen: None,
@@ -166,6 +200,26 @@ const WINDOWS: Look = Look {
     // RepeatButton's `Delay` (500, its default) and the scrollbar's
     // `Interval` (50).
     repeat: (Duration::from_millis(500), Duration::from_millis(50)),
+    classic: Some(&FLUENT),
+    ..PLAIN
+};
+/// Windows' where scrollbars always show, as Chrome draws its classic
+/// Fluent scrollbar there (`ScrollbarThemeFluent`, `NativeThemeFluent`): a
+/// 15 track (`kScrollbarThickness`) with arrow buttons 18 long
+/// (`kScrollbarButtonSideLength`) at its ends, a fully round thumb 9 across
+/// (`kScrollbarThumbThickness`, an even number of pixels from either side)
+/// and at least 17 long, centred; a press on the track pages, a held
+/// button repeats after 250 ms every 50 (`InitialAutoscrollTimerDelay`,
+/// `AutoscrollTimerDelay`).
+const FLUENT: Look = Look {
+    thumb: 9.,
+    thumb_wide: 9.,
+    radius: f32::INFINITY,
+    track: 15.,
+    min_thumb: 17.,
+    arrows: Some(18.),
+    repeat: (Duration::from_millis(250), Duration::from_millis(50)),
+    fluent: true,
     ..PLAIN
 };
 /// GNOME's, as libadwaita and GTK draw an overlay scrollbar
@@ -174,7 +228,8 @@ const WINDOWS: Look = Look {
 /// (its CSS transition), fully round, at least 40 long, 4 from the edge,
 /// its slider the text at 20% (40% under the pointer) over a trough at 10%
 /// while widened; fading out over 1000 ms on an ease-out cubic 2 s after
-/// scrolling stops. Where scrollbars always show, 8 wide with no trough.
+/// scrolling stops. Where scrollbars always show, Chrome's classic Fluent
+/// one, as Chrome draws it on Linux (`FLUENT`).
 const GNOME: Look = Look {
     thumb: 3.,
     thumb_wide: 8.,
@@ -192,12 +247,37 @@ const GNOME: Look = Look {
     track_always: false,
     arrows: None,
     repeat: (Duration::ZERO, Duration::ZERO),
+    classic: Some(&FLUENT),
+    ..PLAIN
+};
+/// macOS's: zgx's own (`BUILT_IN`), and where scrollbars always show
+/// Chrome's classic one there (`MAC_CLASSIC`).
+const MACOS: Look = Look {
+    classic: Some(&MAC_CLASSIC),
+    ..BUILT_IN
+};
+/// macOS's where scrollbars always show, as Chrome draws its legacy
+/// scrollbar there (`ScrollbarThemeMac`'s legacy regular values,
+/// `NativeThemeMac`): a 15 track with no buttons, bordered a pixel on
+/// either side across, a fully round thumb inset 3 from its place and a
+/// pixel more from the inner border (8 across), at least 20 long; a press
+/// on the track pages.
+const MAC_CLASSIC: Look = Look {
+    thumb: 8.,
+    thumb_wide: 8.,
+    radius: f32::INFINITY,
+    track: 15.,
+    min_thumb: 20.,
+    fluent: true,
+    mac: true,
     ..PLAIN
 };
 const LOOK: Look = if cfg!(windows) {
     WINDOWS
 } else if cfg!(target_os = "linux") {
     GNOME
+} else if cfg!(target_os = "macos") {
+    MACOS
 } else {
     BUILT_IN
 };
@@ -292,6 +372,11 @@ impl ScrollbarStyle {
         set(&mut look.thumb_wide, self.active_thickness);
         set(&mut look.track, self.strip);
         set(&mut look.ends, self.ends);
+        // Its own ends: its thumb the share of the track between them, as
+        // an app's rail draws its whole within them.
+        if self.ends.is_some() {
+            look.view_share = false;
+        }
         set(&mut look.inset, self.inset);
         if let Some(side) = self.side.filter(|v| v.is_finite() && *v >= 0.) {
             look.side = Some(side);
@@ -550,9 +635,22 @@ pub(crate) fn advance_fades(ui: &Ui, now: Instant) -> bool {
 /// taking `reserve` at each end) for a view showing `shown` of `total`: the
 /// thumb's length (at least `min`), how far it travels, and where its
 /// travel starts.
-fn thumb_geometry(length: f64, shown: f64, total: f64, reserve: f64, min: f64) -> (f64, f64, f64) {
+fn thumb_geometry(
+    length: f64,
+    shown: f64,
+    total: f64,
+    reserve: f64,
+    min: f64,
+    view_share: bool,
+) -> (f64, f64, f64) {
     let room = (length - 2. * reserve).max(0.);
-    let thumb = (room * shown / total.max(1.)).max(min).min(room);
+    // The view's share of the view less the ends (`Look::view_share`), or
+    // of the room between them.
+    let share = match view_share {
+        true => length * shown / total.max(1.) - 2. * reserve,
+        false => room * shown / total.max(1.),
+    };
+    let thumb = share.max(min).min(room);
     ((thumb).max(0.), (room - thumb).max(0.), reserve)
 }
 
@@ -604,6 +702,320 @@ fn caret(color: Color, cell: f32, toward: u8) -> NodeKind {
     NodeKind::Canvas(std::sync::Arc::new(canvas))
 }
 
+/// Chrome's classic Fluent scrollbar (`Look::fluent`) at device scale
+/// `scale`, each part in whole device pixels as Blink sizes it: the track
+/// as thick as its points rounded (`ScrollbarThickness`), at most the
+/// view's `cross`; the thumb as its points rounded less a pixel where that
+/// leaves an odd number around it (`ThumbThickness`); each arrow button its
+/// points rounded long, or half the track where two do not fit
+/// (`ButtonSize`); the thumb the view's share (`shown` of `total`) of the
+/// track between them rounded, at least its least truncated
+/// (`MinimumThumbLength`), placed `at` (0..1) of the rest truncated, a
+/// pixel in once it has moved at all (`ThumbPosition`). Thickness, thumb
+/// thickness, button length, then the thumb's start and length along
+/// `length`, in points.
+#[cold]
+#[inline(never)]
+fn fluent_parts(
+    look: &Look,
+    scale: f32,
+    (length, cross): (f32, f32),
+    (shown, total, at): (f32, f32, f32),
+) -> [f32; 5] {
+    // Unset (no host gave the window's scale): whole points, as at 1x.
+    let scale = if scale > 0. { scale } else { 1. };
+    let px = |points: f32| (points * scale).round();
+    // macOS's truncated (`ScrollbarThemeMac::ScrollbarThickness`).
+    let bar = match look.mac {
+        true => (look.track * scale).trunc(),
+        false => px(look.track),
+    };
+    let thickness = bar.min(px(cross)).max(0.);
+    let thumb = px(look.thumb).min(thickness);
+    let thumb = (thumb - (thickness - thumb).rem_euclid(2.)).max(0.);
+    let length = px(length).max(0.);
+    let button = px(look.arrows.unwrap_or(0.));
+    let button = if length < 2. * button {
+        (length / 2.).floor()
+    } else {
+        button
+    };
+    let track = length - 2. * button;
+    let least = (look.min_thumb as f32 * scale).trunc();
+    let thumb_length = (shown / total.max(1.) * track)
+        .round()
+        .max(least)
+        .min(track)
+        .max(0.);
+    let moved = at.clamp(0., 1.) * (track - thumb_length);
+    let moved = if moved > 0. && moved < 1. {
+        1.
+    } else {
+        moved.trunc()
+    };
+    [
+        thickness / scale,
+        thumb / scale,
+        button / scale,
+        (button + moved) / scale,
+        thumb_length / scale,
+    ]
+}
+
+/// Chrome's Fluent arrow, its icon font's solid caret (Segoe Fluent Icons'
+/// `CaretUpSolid8` and the rest, drawn here as the outline they show) in a
+/// button `w` by `h` device pixels pointing `toward` (0 up, 1 right, 2
+/// down, 3 left), at device scale `scale`: in a square 9 across at an 18
+/// button, its sides' ceiling at others, centred and moved a pixel toward
+/// the end it points at (`NativeThemeFluent::GetArrowRect`).
+#[cold]
+#[inline(never)]
+fn fluent_caret(color: Color, (w, h): (f32, f32), toward: u8, scale: f32) -> NodeKind {
+    let factor = w.max(h) / 18.;
+    let side = (9. * factor).ceil();
+    let nudge = factor.round();
+    let (x, y) = ((w - side) / 2., (h - side) / 2.);
+    let (x, y) = match toward {
+        0 => (x, y - nudge),
+        2 => (x, y + nudge),
+        3 => (x - nudge, y),
+        _ => (x + nudge, y),
+    };
+    // Its outline pointing up in a unit square (as measured from Chrome's
+    // screenshots at 1, 1.5 and 2): a flat top a quarter across, sides
+    // widening 0.6 to the full width, its foot's corners rounded.
+    const UP: [(f32, f32); 6] = [
+        (0.375, 0.13),
+        (0.625, 0.13),
+        (1., 0.755),
+        (1., 0.81),
+        (0., 0.81),
+        (0., 0.755),
+    ];
+    let place = |(u, v): (f32, f32)| {
+        let (u, v) = match toward {
+            0 => (u, v),
+            2 => (u, 1. - v),
+            3 => (v, u),
+            _ => (1. - v, u),
+        };
+        ((x + u * side) / scale, (y + v * side) / scale)
+    };
+    let p = UP.map(place);
+    // Its foot, between its rounded corners.
+    let [far, far_corner, near, near_corner] =
+        [(0.92, 0.87), (1., 0.87), (0.08, 0.87), (0., 0.87)].map(place);
+    let mut path = crate::canvas::Path::builder();
+    path.move_to(p[0].0, p[0].1)
+        .line_to(p[1].0, p[1].1)
+        .line_to(p[2].0, p[2].1)
+        .line_to(p[3].0, p[3].1)
+        .quadratic_to(far_corner.0, far_corner.1, far.0, far.1)
+        .line_to(near.0, near.1)
+        .quadratic_to(near_corner.0, near_corner.1, p[4].0, p[4].1)
+        .line_to(p[5].0, p[5].1)
+        .close();
+    let mut canvas = crate::canvas::Canvas::new();
+    if let Ok(path) = path.build() {
+        canvas.fill(path, color);
+    }
+    NodeKind::Canvas(std::sync::Arc::new(canvas))
+}
+
+/// Chrome's Fluent colours (`fluent_ui_color_mixer.cc`): the thumb and its
+/// arrows', the same under the pointer or pressed, and the track's, light
+/// or dark.
+fn fluent_colors(dark: bool) -> [Color; 3] {
+    match dark {
+        true => [
+            Color(0x9F, 0x9F, 0x9F, 255),
+            Color(0xD1, 0xD1, 0xD1, 255),
+            Color(0x2C, 0x2C, 0x2C, 255),
+        ],
+        false => [
+            Color(0x8B, 0x8B, 0x8B, 255),
+            Color(0x63, 0x63, 0x63, 255),
+            Color(0xFC, 0xFC, 0xFC, 255),
+        ],
+    }
+}
+
+/// Chrome's regular Fluent arrow where its icon font isn't installed (as
+/// on Linux and macOS: `NativeThemeBase::PathForArrow`, filled without
+/// antialiasing) in a button `w` by `h` device pixels pointing `toward` (0
+/// up, 1 right, 2 down, 3 left), at device scale `scale`: a triangle in
+/// `GetArrowRect`'s square (9 at an 18 button, its sides' ceiling at
+/// others, a pixel more where that centres it in whole pixels, its corner
+/// floored), moved toward its end, as tall as half the square and a pixel;
+/// drawn as the whole pixels whose centres it holds, a rectangle a row (a
+/// column across): shapes a renderer draws as quads, with no raster made.
+#[cold]
+#[inline(never)]
+fn fluent_triangle(color: Color, (w, h): (f32, f32), toward: u8, scale: f32) -> NodeKind {
+    let mut canvas = crate::canvas::Canvas::new();
+    let scale = if scale > 0. { scale } else { 1. };
+    for (line, start, end) in fluent_triangle_rows((w, h), toward) {
+        let (x, y, width, height) = match toward {
+            0 | 2 => (start, line, end - start, 1.),
+            _ => (line, start, 1., end - start),
+        };
+        let rect = crate::scene::Rect::new(x / scale, y / scale, width / scale, height / scale);
+        canvas.fill(crate::canvas::Path::rectangle(rect), color);
+    }
+    NodeKind::Canvas(std::sync::Arc::new(canvas))
+}
+
+/// `fluent_triangle`'s pixels in a button `w` by `h` device pixels pointing
+/// `toward`: each row's (a column's, across) line, and its first and end
+/// pixel across.
+fn fluent_triangle_rows((w, h): (f32, f32), toward: u8) -> Vec<(f32, f32, f32)> {
+    let factor = w.max(h) / 18.;
+    let side = (9. * factor).ceil();
+    let side = side + (w.min(h) - side).rem_euclid(2.);
+    let (x, y) = (((w - side) / 2.).floor(), ((h - side) / 2.).floor());
+    let nudge = factor.round();
+    let (x, y) = match toward {
+        0 => (x, y - nudge),
+        2 => (x, y + nudge),
+        3 => (x - nudge, y),
+        _ => (x + nudge, y),
+    };
+    // Along its axis (down for up and down, across for the others): its
+    // base, its tip, and its middle across, as up and right draw them.
+    let tall = (side.round() / 2.).floor() + 1.;
+    let (base, tip, middle) = match toward {
+        0 | 2 => {
+            let base = y + side - (tall / 2.).floor() + 1.;
+            (base, base - tall, x + side / 2.)
+        }
+        _ => {
+            let base = x + (tall / 2.).floor();
+            (base, base + tall, y + side / 2.)
+        }
+    };
+    // Down and left mirror up and right about the square's middle.
+    let (base, tip) = match toward {
+        2 => (2. * y + side - base, 2. * y + side - tip),
+        3 => (2. * x + side - base, 2. * x + side - tip),
+        _ => (base, tip),
+    };
+    // Each edge from its nearest pixel boundary, as Skia's scan converter
+    // rounds it.
+    let edge = |at: f32| (at + 0.5).floor();
+    let (from, to) = (base.min(tip), base.max(tip));
+    let mut rows = Vec::new();
+    let mut line = edge(from);
+    while line < edge(to) {
+        // Half its width at this row's centre.
+        let half = side / 2. * (line + 0.5 - tip).abs() / tall;
+        let (start, end) = (edge(middle - half), edge(middle + half));
+        if end > start {
+            rows.push((line, start, end));
+        }
+        line += 1.;
+    }
+    rows
+}
+
+/// Chrome's classic macOS thumb (`Look::mac`) at device scale `scale`, in
+/// its place (`fluent_parts`' `parts`): inset 3 rounded at either end and
+/// side, and a border's pixel more on its start side across
+/// (`PaintMacScrollbarThumb`), the insets shrunk where they would leave it
+/// less than 6 across or 18 along (`ConstrainInsets`). Its start across
+/// and thickness, then its start and length along, in points.
+#[cold]
+#[inline(never)]
+fn mac_thumb(scale: f32, parts: [f32; 5]) -> [f32; 4] {
+    let scale = if scale > 0. { scale } else { 1. };
+    let px = |points: f32| (points * scale).round();
+    let (base, border) = (px(3.), scale.floor());
+    // Each pair's sum kept to what leaves `min`, the far one truncated.
+    let constrain = |width: f32, min: f32, near: f32, far: f32| {
+        let (asked, room) = (near + far, width - min);
+        if asked == 0. || asked < room {
+            (near, far)
+        } else if room < 0. {
+            (0., 0.)
+        } else {
+            let far = (far * (room / asked)).trunc();
+            (room - far, far)
+        }
+    };
+    let (thickness, start, length) = (px(parts[0]), px(parts[3]), px(parts[4]));
+    let (across, across_far) = constrain(thickness, px(6.), base + border, base);
+    let (along, along_far) = constrain(length, px(18.), base, base);
+    [
+        across / scale,
+        (thickness - across - across_far).max(0.) / scale,
+        (start + along) / scale,
+        (length - along - along_far).max(0.) / scale,
+    ]
+}
+
+/// Chrome's classic macOS colours (`NativeThemeMac`): the thumb at rest
+/// and under the pointer, the track, its inner border (beside the view's
+/// content) and its outer one, light or dark (the dark track a gradient
+/// from #2D2D2D to #2B2B2B, here its middle).
+fn mac_colors(dark: bool) -> [Color; 5] {
+    match dark {
+        true => [
+            Color(0x6B, 0x6B, 0x6B, 255),
+            Color(0x93, 0x93, 0x93, 255),
+            Color(0x2C, 0x2C, 0x2C, 255),
+            Color(0x3D, 0x3D, 0x3D, 255),
+            Color(0x51, 0x51, 0x51, 255),
+        ],
+        false => [
+            Color(0, 0, 0, 0x3A),
+            Color(0, 0, 0, 0x80),
+            Color(0xFA, 0xFA, 0xFA, 255),
+            Color(0xE8, 0xE8, 0xE8, 255),
+            Color(0xED, 0xED, 0xED, 255),
+        ],
+    }
+}
+
+/// Chrome's classic macOS track (`PaintMacScrollBarTrackOrCorner`) `size`
+/// across `horizontal` or not, at device scale `scale`: `fill`, its
+/// `inner` border a pixel (floored) along the side toward the view's
+/// content (its top, or beside the content: its right `on_left`), its
+/// `outer` one along the other.
+#[cold]
+#[inline(never)]
+fn mac_track(
+    [fill, inner, outer]: [Color; 3],
+    (width, height): (f32, f32),
+    horizontal: bool,
+    on_left: bool,
+    scale: f32,
+) -> NodeKind {
+    let scale = if scale > 0. { scale } else { 1. };
+    let border = scale.floor() / scale;
+    let rect = crate::scene::Rect::new;
+    let (inner_at, outer_at) = match (horizontal, on_left) {
+        (true, _) => (
+            rect(0., 0., width, border),
+            rect(0., height - border, width, border),
+        ),
+        (false, false) => (
+            rect(0., 0., border, height),
+            rect(width - border, 0., border, height),
+        ),
+        (false, true) => (
+            rect(width - border, 0., border, height),
+            rect(0., 0., border, height),
+        ),
+    };
+    let mut canvas = crate::canvas::Canvas::new();
+    canvas.fill(
+        crate::canvas::Path::rectangle(rect(0., 0., width, height)),
+        fill,
+    );
+    canvas.fill(crate::canvas::Path::rectangle(inner_at), inner);
+    canvas.fill(crate::canvas::Path::rectangle(outer_at), outer);
+    NodeKind::Canvas(std::sync::Arc::new(canvas))
+}
+
 /// Start or step `fade`'s widening due by `now` (`duration` long, a step
 /// each `interval`); whether it did.
 fn step_widening(fade: &Fade, now: Instant, duration: Duration, interval: Duration) -> bool {
@@ -634,6 +1046,37 @@ fn step_widening(fade: &Fade, now: Instant, duration: Duration, interval: Durati
     true
 }
 
+/// The thumb (at rest, then emphasised) over a view whose own background
+/// is `kind`'s fill, as Chrome picks macOS's overlay thumb: light (white
+/// at half) where the fill's HSL lightness is at most a half, otherwise
+/// dark (black at half), each 65% emphasised; `None` where the view has no
+/// ground of its own (a fill not fully transparent).
+fn ground_thumb(kind: &NodeKind) -> Option<[Color; 2]> {
+    let fill = match kind {
+        NodeKind::Rect(fill) => *fill,
+        NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.fill,
+        _ => return None,
+    };
+    let Color(r, g, b, a) = fill;
+    if a == 0 {
+        return None;
+    }
+    let lightness = u16::from(r.max(g).max(b)) + u16::from(r.min(g).min(b));
+    let knob = if lightness <= 255 { 255 } else { 0 };
+    Some([Color(knob, knob, knob, 128), Color(knob, knob, knob, 166)])
+}
+/// `color` seen over a ground that wants a `knob` thumb (`ground_thumb`:
+/// 255 light, 0 dark): as it is where it already is light (or dark) as
+/// asked, else that knob at its own alpha.
+fn against_ground(color: Color, knob: u8) -> Color {
+    let Color(r, g, b, a) = color;
+    let light = u16::from(r.max(g).max(b)) + u16::from(r.min(g).min(b)) > 255;
+    if light == (knob == 255) {
+        color
+    } else {
+        Color(knob, knob, knob, a)
+    }
+}
 /// A rounded thumb of `color`, `thickness` across.
 fn thumb_kind(color: Color, thickness: f32, radius: f32) -> NodeKind {
     NodeKind::Quad(QuadStyle {
@@ -655,6 +1098,11 @@ pub(crate) fn mount(
     let style = ui.take_scrollbar_style(owner);
     let style = style.as_deref();
     let look = style.map_or(LOOK, |style| style.over(LOOK));
+    // Where scrollbars always show, its classic look (Windows': Chrome's
+    // Fluent bar), the view's style over it too.
+    let classic = look
+        .classic
+        .map(|classic| style.map_or(*classic, |style| style.over(*classic)));
     let overlay = ui.container(owner, Layout::Overlay, Style::default());
     // The view's own fade (`fade`) fades its rows, not its scrollbar.
     ui.scene.borrow_mut().set_outside_fade(overlay);
@@ -671,7 +1119,7 @@ pub(crate) fn mount(
         Style::default(),
     );
     // Its arrow buttons' carets (Windows'): decrease, increase.
-    let arrows = look.arrows.map(|cell| {
+    let arrows = look.arrows.or(classic.and_then(|c| c.arrows)).map(|cell| {
         let mut scene = ui.scene.borrow_mut();
         let color = Color(0, 0, 0, 0);
         let mut button = |toward| {
@@ -757,12 +1205,17 @@ pub(crate) fn mount(
     let write_active = active.clone();
     let mut grab = None;
     let (event_fade, event_ui) = (fade.clone(), ui.downgrade());
+    let event_mode = overlay_mode.clone();
     // Focusable for its keys, unless its style says not (then out of the
     // Tab order too, as an app's rail is).
     ui.on_event(track, look.focusable, move |cx| {
         if cx.phase == EventPhase::Capture {
             return;
         }
+        let look = match classic {
+            Some(classic) if !event_mode.with_untracked(|overlay| *overlay) => classic,
+            _ => look,
+        };
         if matches!(cx.event, InputEvent::Focus) {
             write_focus.set(true);
         }
@@ -818,6 +1271,7 @@ pub(crate) fn mount(
             total,
             reserve + look.ends as f64,
             look.min_thumb,
+            look.view_share,
         );
         // Right to left, a horizontal bar counts from its right end.
         let rtl = horizontal && scene.borrow().direction(owner) == crate::scene::Direction::Rtl;
@@ -1027,11 +1481,33 @@ pub(crate) fn mount(
     });
     ui.retain(overlay, fade.clone());
     let weak = ui.downgrade();
+    // What its Chrome-drawn parts were last drawn as (each arrow's colour,
+    // device size, direction and scale; the macOS track's colours, size,
+    // side and scale): a scroll moves the thumb alone, so they are made
+    // again only when they change.
+    type CaretKey = (Color, (f32, f32), u8, f32);
+    type TrackKey = ([Color; 3], (f32, f32), bool, bool, f32);
+    let drawn_carets: [Cell<Option<CaretKey>>; 2] = Default::default();
+    // Each arrow button as last placed: its wash's and caret's colours,
+    // size, place, direction, cell and scale.
+    type ButtonKey = (Color, Color, (f32, f32), (f32, f32), u8, f32, f32);
+    let placed_buttons: [Cell<Option<ButtonKey>>; 2] = Default::default();
+    // Chrome's palette and borders for the look, and whether the theme
+    // leaves the track's and thumb's colours to the platform, by the look
+    // and the theme's revision they were found at.
+    type Chromes = (Option<[Color; 3]>, Option<[Color; 2]>, bool, bool);
+    type Found = ((bool, bool, u64), Chromes);
+    let chromes: Cell<Option<Found>> = Cell::new(None);
+    let drawn_track: Cell<Option<TrackKey>> = Cell::new(None);
     ui.bind(overlay, move || {
         let Some(mut ui) = weak.upgrade() else {
             return;
         };
         let overlay_mode = overlay_mode.get();
+        let look = match classic {
+            Some(classic) if !overlay_mode => classic,
+            _ => look,
+        };
         let alpha = if overlay_mode { fade.alpha.get() } else { 1. };
         // Fading in from nothing, it is there from its first step.
         let there = !overlay_mode || alpha > 0. || fade.rise.get().is_some();
@@ -1067,9 +1543,30 @@ pub(crate) fn mount(
                 ..fixed(0., 0.)
             },
         );
-        let thickness = if horizontal { height } else { width }.min(look.track);
         // Its track: the view's length, or its own from the view's start.
         let track_len = track_length.as_ref().map_or(length, |track| track.get());
+        let cross = if horizontal { height } else { width };
+        // Chrome's Fluent parts, in whole device pixels: thickness, thumb
+        // thickness, button length, thumb start and length.
+        let fluent = look.fluent.then(|| {
+            let at = match limit > 0. {
+                true => offset.get().clamp(0., limit) / limit,
+                false => 0.,
+            };
+            fluent_parts(
+                &look,
+                scene.pixel_scale(),
+                (track_len, cross),
+                (length, total, at),
+            )
+        });
+        let thickness = fluent.map_or(cross.min(look.track), |parts| parts[0]);
+        // macOS's classic thumb, inset in its place: across its start and
+        // thickness, along its start and length.
+        let mac = match (look.mac, fluent) {
+            (true, Some(parts)) => Some(mac_thumb(scene.pixel_scale(), parts)),
+            _ => None,
+        };
         // Hidden, the pointer reaches what is under it.
         let track_size = if !visible || !there {
             (0., 0.)
@@ -1101,7 +1598,10 @@ pub(crate) fn mount(
             (Some(cell), _) => cell,
             (None, _) => 0.,
         };
-        let arrow_room = arrow_room.min(track_len / 4.);
+        let arrow_room = match fluent {
+            Some(parts) => parts[2],
+            None => arrow_room.min(track_len / 4.),
+        };
         reserve.set(arrow_room);
         let (thumb_length, travel, from) = thumb_geometry(
             track_len as f64,
@@ -1109,11 +1609,14 @@ pub(crate) fn mount(
             total as f64,
             (arrow_room + look.ends) as f64,
             look.min_thumb,
+            look.view_share,
         );
-        let (thumb_length, travel, from) = if visible && there {
-            (thumb_length as f32, travel as f32, from as f32)
-        } else {
-            (0., 0., 0.)
+        let (thumb_length, travel, from) = match (mac, fluent) {
+            _ if !visible || !there => (0., 0., 0.),
+            // Placed already, in whole device pixels.
+            (Some(thumb), _) => (thumb[3], 0., thumb[2]),
+            (None, Some(parts)) => (parts[4], 0., parts[3]),
+            (None, None) => (thumb_length as f32, travel as f32, from as f32),
         };
         // Drawn slimmer than the track it hits in, centred across it, its
         // rounded ends inset along it.
@@ -1125,7 +1628,11 @@ pub(crate) fn mount(
             Some(_) if !overlay_mode => 1.,
             Some(_) => fade.widened.get(),
         };
-        let across = (look.thumb + (look.thumb_wide - look.thumb) * widened).min(thickness);
+        let across = match (mac, fluent) {
+            (Some(thumb), _) => thumb[1],
+            (None, Some(parts)) => parts[1],
+            (None, None) => (look.thumb + (look.thumb_wide - look.thumb) * widened).min(thickness),
+        };
         let along = if thumb_length > 0. {
             (thumb_length - 2. * look.inset).max(across)
         } else {
@@ -1150,13 +1657,85 @@ pub(crate) fn mount(
             _ if !look.track_always => 0.,
             _ => alpha,
         };
-        scene.set_kind(
-            background,
-            NodeKind::Rect(faded(theme.color(tok::SCROLLBAR_TRACK), track_alpha)),
+        // Chrome's Fluent colours (thumb, under the pointer, track) for the
+        // tokens the app's theme leaves to zgx or the system.
+        let (track_color, thumb_color) = (
+            theme.color(tok::SCROLLBAR_TRACK),
+            theme.color(tok::SCROLLBAR_THUMB),
         );
-        let thumb_color = theme.color(tok::SCROLLBAR_THUMB);
-        let color = if focused.get() || (active && look.active_token) {
-            theme.color(tok::SCROLLBAR_THUMB_ACTIVE)
+        // macOS's, its track's borders after (the theme asked only for
+        // these looks).
+        // Kept while the theme's tokens and the look are as they were: a
+        // scroll asks the theme nothing new.
+        let chrome = (look.fluent, look.mac, theme.revision());
+        let (palette, borders, platform_track, platform_thumb) = match chromes.get() {
+            Some((at, found)) if at == chrome => found,
+            _ => {
+                let dark = || theme.theme_kind().is_dark();
+                let (palette, borders) = match (look.fluent, look.mac) {
+                    (true, true) => {
+                        let [rest, on, track, inner, outer] = mac_colors(dark());
+                        (Some([rest, on, track]), Some([inner, outer]))
+                    }
+                    (true, false) => (Some(fluent_colors(dark())), None),
+                    _ => (None, None),
+                };
+                let found = (
+                    palette,
+                    borders,
+                    palette.is_some() && theme.is_platform(tok::SCROLLBAR_TRACK),
+                    palette.is_some() && theme.is_platform(tok::SCROLLBAR_THUMB),
+                );
+                chromes.set(Some((chrome, found)));
+                found
+            }
+        };
+        let track_color = match palette {
+            Some([_, _, track]) if platform_track => track,
+            _ => track_color,
+        };
+        let palette = palette.filter(|_| platform_thumb);
+        match borders {
+            // An app's track colour borders it too, as Chrome's does.
+            Some([inner, outer]) if platform_track && track_alpha > 0. => {
+                let colors = [track_color, inner, outer].map(|color| faded(color, track_alpha));
+                let key = (colors, track_size, horizontal, rtl, scene.pixel_scale());
+                if drawn_track.get() != Some(key) {
+                    drawn_track.set(Some(key));
+                    let kind = mac_track(colors, track_size, horizontal, rtl, key.4);
+                    scene.set_kind(background, kind);
+                }
+            }
+            _ => {
+                drawn_track.set(None);
+                scene.set_kind(background, NodeKind::Rect(faded(track_color, track_alpha)));
+            }
+        }
+        // An overlay over its view's own ground (no track under it), light
+        // or dark by that ground, where the app's theme leaves the thumb's
+        // colour to zgx's.
+        let ground = match (look.ground && overlay_mode).then(|| ground_thumb(scene.kind(owner))) {
+            Some(Some(on)) if theme.is_built_in(tok::SCROLLBAR_THUMB) => Some(on),
+            _ => None,
+        };
+        let thumb_color = ground.map_or(thumb_color, |[rest, _]| rest);
+        // Another look's thumb, the system's (the text at some alpha), over
+        // a ground of its view's own as dark as it (or as light): light over
+        // a dark ground, dark over a light one, at its own alpha.
+        let thumb_color = match (overlay_mode && !look.ground && palette.is_none())
+            .then(|| ground_thumb(scene.kind(owner)))
+        {
+            Some(Some([Color(knob, ..), _])) if theme.is_platform(tok::SCROLLBAR_THUMB) => {
+                against_ground(thumb_color, knob)
+            }
+            _ => thumb_color,
+        };
+        let thumb_color = palette.map_or(thumb_color, |[rest, _, _]| rest);
+        let color = if let Some([rest, on, _]) = palette {
+            // Chrome's: darker under the pointer or dragged, focused or not.
+            if active { on } else { rest }
+        } else if focused.get() || (active && look.active_token) {
+            ground.map_or_else(|| theme.color(tok::SCROLLBAR_THUMB_ACTIVE), |[_, on]| on)
         } else if active && look.brighten != 1. {
             // Brighter: the colour's alpha raised (`Look::brighten`).
             let Color(r, g, b, a) = thumb_color;
@@ -1184,17 +1763,27 @@ pub(crate) fn mount(
         {
             let hovered = arrow_hover.get();
             let strength = if arrow_room > 0. && visible && there {
-                alpha * (arrow_room / cell)
+                // Windows' grow in as it widens; Chrome's are whole.
+                alpha * fluent.map_or(arrow_room / cell, |_| 1.)
             } else {
                 0.
             };
-            let shown = faded(theme.color(tok::SCROLLBAR_THUMB), strength);
+            let shown = faded(thumb_color, strength);
             let (start, end) = if horizontal {
                 if rtl { (1, 3) } else { (3, 1) }
             } else {
                 (0, 2)
             };
-            let across = (thickness - cell) / 2.;
+            // Square buttons centred across the track, or Chrome's Fluent
+            // ones as thick as it.
+            let (across, cell, (long, thick)) = match fluent {
+                Some(_) => (0., arrow_room, (arrow_room, thickness)),
+                None => ((thickness - cell) / 2., cell, (cell, cell)),
+            };
+            let (w, h) = match horizontal {
+                true => (long, thick),
+                false => (thick, long),
+            };
             let (first, last) = match rtl && horizontal {
                 true => (track_len - cell, 0.),
                 false => (0., track_len - cell),
@@ -1203,27 +1792,70 @@ pub(crate) fn mount(
                 (decrease_wash, decrease, start, first, 1),
                 (increase_wash, increase, end, last, 2),
             ] {
-                let size = if strength > 0. { cell } else { 0. };
+                let size = match strength > 0. {
+                    true => (w, h),
+                    false => (0., 0.),
+                };
                 // Under the pointer: a wash (the text at 5%), its caret in
                 // the secondary text's colour
-                // (`ScrollBarButtonArrowForegroundPointerOver`).
-                let (wash_color, caret_color) = match hovered == which && size > 0. {
-                    true => (
+                // (`ScrollBarButtonArrowForegroundPointerOver`); Chrome's
+                // Fluent caret darker, on the track's colour.
+                let (wash_color, caret_color) = match (hovered == which && size.0 > 0., palette) {
+                    (true, Some([_, on, _])) => (Color(0, 0, 0, 0), faded(on, strength)),
+                    (true, None) => (
                         faded(theme.color(tok::TEXT_PRIMARY), 0.05 * strength),
                         faded(theme.color(tok::TEXT_SECONDARY), strength),
                     ),
-                    false => (Color(0, 0, 0, 0), shown),
+                    (false, _) => (Color(0, 0, 0, 0), shown),
                 };
-                let place = if horizontal {
-                    Transform { x: at, y: across }
-                } else {
-                    Transform { x: across, y: at }
+                let place = match horizontal {
+                    true => (at, across),
+                    false => (across, at),
                 };
-                scene.set_style(wash, fixed(size, size));
+                // Unset: whole points, as `fluent_parts` takes it.
+                let scale = scene.pixel_scale();
+                let scale = if scale > 0. { scale } else { 1. };
+                // As it was: a scroll moves the thumb alone.
+                let button = (wash_color, caret_color, size, place, toward, cell, scale);
+                let placed = &placed_buttons[usize::from(which == 2)];
+                if placed.get() == Some(button) {
+                    continue;
+                }
+                placed.set(Some(button));
+                let place = Transform {
+                    x: place.0,
+                    y: place.1,
+                };
+                // A wash with no colour takes no room in the frame's walks.
+                let washed = match wash_color.3 > 0 {
+                    true => size,
+                    false => (0., 0.),
+                };
+                scene.set_style(wash, fixed(washed.0, washed.1));
                 scene.set_kind(wash, wash_kind(wash_color, look.radius));
                 scene.set_transform(wash, place);
-                scene.set_style(node, fixed(size, size));
-                scene.set_kind(node, caret(caret_color, cell, toward));
+                scene.set_style(node, fixed(size.0, size.1));
+                let drawn = &drawn_carets[usize::from(which == 2)];
+                match fluent {
+                    Some(_) => {
+                        let device = ((size.0 * scale).round(), (size.1 * scale).round());
+                        let key = (caret_color, device, toward, scale);
+                        if drawn.get() != Some(key) {
+                            drawn.set(Some(key));
+                            // Its icon font's caret on Windows (Segoe
+                            // Fluent Icons), elsewhere Chrome's triangle.
+                            let kind = match cfg!(windows) {
+                                true => fluent_caret(caret_color, device, toward, scale),
+                                false => fluent_triangle(caret_color, device, toward, scale),
+                            };
+                            scene.set_kind(node, kind);
+                        }
+                    }
+                    None => {
+                        drawn.set(None);
+                        scene.set_kind(node, caret(caret_color, cell, toward));
+                    }
+                }
                 scene.set_transform(node, place);
             }
         }
@@ -1231,6 +1863,8 @@ pub(crate) fn mount(
         // `side` from the view's edge (its right, or its left right to left;
         // a horizontal one's foot).
         let side = match look.side {
+            // macOS's classic, from its track's start across.
+            _ if mac.is_some() => mac.map_or(0., |thumb| thumb[0]),
             Some(side) if !horizontal && rtl => side,
             Some(side) => thickness - side - across,
             None => (thickness - look.margin * 2. - across) / 2. + look.margin,
@@ -1267,4 +1901,135 @@ pub(crate) fn mount(
             ui.semantics.borrow_mut().remove(track);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FLUENT, MAC_CLASSIC, fluent_parts, fluent_triangle, fluent_triangle_rows, mac_thumb,
+    };
+    use crate::scene::{Color, NodeKind};
+
+    /// The rows (a column's, across) a triangle fills: each its first pixel
+    /// and how many, in device pixels.
+    fn triangle_rows(button: (f32, f32), toward: u8, scale: f32) -> Vec<(f32, f32, f32)> {
+        let NodeKind::Canvas(canvas) = fluent_triangle(Color(0, 0, 0, 255), button, toward, scale)
+        else {
+            panic!("a canvas");
+        };
+        let rows = fluent_triangle_rows(button, toward);
+        // A rectangle a row, placed in points.
+        assert_eq!(canvas.commands().len(), rows.len());
+        for (draw, &(line, start, end)) in canvas.commands().iter().zip(&rows) {
+            let crate::canvas::Draw::Fill { path, .. } = draw else {
+                panic!("fills");
+            };
+            let Some(crate::canvas::Shape::Rect { rect, .. }) = path.shape() else {
+                panic!("rectangles");
+            };
+            let (along, across) = match toward {
+                0 | 2 => (rect.y, rect.x),
+                _ => (rect.x, rect.y),
+            };
+            assert_eq!(
+                ((along * scale).round(), (across * scale).round()),
+                (line, start)
+            );
+            let _ = end;
+        }
+        rows.into_iter()
+            .map(|(line, start, end)| (line, start, end - start))
+            .collect()
+    }
+
+    /// Chrome's Fluent arrows where its icon font is missing, as its Linux
+    /// screenshots show them (Chrome 158, `scrollbars_classic`): an up arrow
+    /// in a 15 by 18 button, rows 6 to 10 from 1 to 9 pixels wide; at 2x
+    /// (30 by 36) rows 12 to 20 from 2 to 18; the down arrow on the same
+    /// rows of its button, mirrored; a right arrow in an 18 by 15 button,
+    /// columns 7 to 11.
+    #[test]
+    fn fluent_triangles_fill_chromes_pixels() {
+        let up = triangle_rows((15., 18.), 0, 1.);
+        assert_eq!(
+            up,
+            [
+                (6., 7., 1.),
+                (7., 6., 3.),
+                (8., 5., 5.),
+                (9., 4., 7.),
+                (10., 3., 9.)
+            ]
+        );
+        let down = triangle_rows((15., 18.), 2, 1.);
+        assert_eq!(
+            down,
+            [
+                (6., 3., 9.),
+                (7., 4., 7.),
+                (8., 5., 5.),
+                (9., 6., 3.),
+                (10., 7., 1.)
+            ]
+        );
+        let up_2x = triangle_rows((30., 36.), 0, 2.);
+        assert_eq!(up_2x.len(), 9);
+        assert_eq!(up_2x[0], (12., 14., 2.));
+        assert_eq!(up_2x[8], (20., 6., 18.));
+        let right = triangle_rows((18., 15.), 1, 1.);
+        assert_eq!(right.first(), Some(&(7., 3., 9.)));
+        assert_eq!(right.last(), Some(&(11., 7., 1.)));
+    }
+
+    /// Chrome's classic macOS thumb in its place: inset 3 rounded and a
+    /// border's pixel (floored) across, 3 along, kept at least 18 long.
+    #[test]
+    fn mac_thumbs_inset_as_chromes() {
+        let parts = |scale| fluent_parts(&MAC_CLASSIC, scale, (100., 100.), (100., 400., 0.));
+        // 1x: 15 across, 25 along at the start.
+        assert_eq!(mac_thumb(1., parts(1.)), [4., 8., 3., 19.]);
+        // 2x: 30 across, 50 along; inset 6 and 2.
+        assert_eq!(mac_thumb(2., parts(2.)), [4., 8., 3., 19.]);
+        // 1.5x: 22 across (15 truncated), inset 5 and 1.
+        let [across, thick, _, _] = mac_thumb(1.5, parts(1.5));
+        assert_eq!((across * 1.5, thick * 1.5), (6., 11.));
+        // A thumb 20 long keeps 18 of it, its insets 1 and 1.
+        let short = fluent_parts(&MAC_CLASSIC, 1., (100., 100.), (10., 400., 0.));
+        assert_eq!(short[4], 20.);
+        assert_eq!(mac_thumb(1., short)[2..], [1., 18.]);
+    }
+
+    /// No window scale given (a scene no host has set): its parts in whole
+    /// points, as at 1x, not none.
+    #[test]
+    fn fluent_parts_with_no_scale_are_in_points() {
+        let parts = |scale| fluent_parts(&FLUENT, scale, (64., 112.), (64., 400., 0.5));
+        assert_eq!(parts(0.), parts(1.));
+        assert_eq!(parts(0.), [15., 9., 18., 23., 17.]);
+    }
+
+    /// Chrome's classic Fluent scrollbar's parts as its Windows screenshots
+    /// show them (Chrome 157, `scrollbars_classic`), in device pixels: a
+    /// 120 view showing 120 of 400 at its middle, then 900 of its 1200 down,
+    /// and a 100 one across showing 100 of 400 scrolled 140.
+    #[test]
+    fn fluent_parts_land_where_chromes_do() {
+        let device = |scale: f32, view: (f32, f32), at: f32| {
+            fluent_parts(&FLUENT, scale, (view.0, 100.), (view.0, view.1, at))
+                .map(|points| points * scale)
+        };
+        // Thickness, thumb thickness, button, thumb start, thumb length.
+        assert_eq!(device(1., (120., 400.), 0.5), [15., 9., 18., 47., 25.]);
+        assert_eq!(device(1.5, (120., 400.), 0.5), [23., 13., 27., 71., 38.]);
+        assert_eq!(device(2., (120., 400.), 0.5), [30., 18., 36., 95., 50.]);
+        // Its least thumb, near its end.
+        assert_eq!(device(1., (120., 1200.), 900. / 1080.)[3..], [73., 17.]);
+        assert_eq!(device(2., (120., 1200.), 900. / 1080.)[3..], [147., 34.]);
+        // Across: a 100 track.
+        assert_eq!(device(1., (100., 400.), 140. / 300.)[3..], [39., 17.]);
+        assert_eq!(device(1.5, (100., 400.), 140. / 300.)[3..], [60., 25.]);
+        assert_eq!(device(2., (100., 400.), 140. / 300.)[3..], [79., 34.]);
+        // Too short for two buttons, each half of it, and no thumb.
+        assert_eq!(device(1., (30., 400.), 0.)[2..], [15., 15., 0.]);
+    }
 }

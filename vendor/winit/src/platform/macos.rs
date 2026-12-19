@@ -542,6 +542,60 @@ pub trait SelectionServices {
     fn selection_editable(&self, window: crate::window::WindowId) -> bool;
     /// Put `text` in place of `window`'s selection; whether it did.
     fn replace_selection(&self, window: crate::window::WindowId, text: &str) -> bool;
+    /// The focused field's text in `window` as an input method reads it,
+    /// NSTextView's way: its committed text with any composition in place
+    /// of the selection, in UTF-16 units. Its selection (the caret in the
+    /// composition while there is one) and the composition's range, which
+    /// the view's `selectedRange` and `markedRange` answer. `None` (no
+    /// field, the default): `{NSNotFound, 0}` and the marked text's own
+    /// range, winit's answers.
+    fn input_ranges(
+        &self,
+        _window: crate::window::WindowId,
+    ) -> Option<(std::ops::Range<usize>, Option<std::ops::Range<usize>>)> {
+        None
+    }
+    /// `range` of that text, cut to it, and the range it is
+    /// (`attributedSubstringForProposedRange:actualRange:`).
+    fn input_text(
+        &self,
+        _window: crate::window::WindowId,
+        _range: std::ops::Range<usize>,
+    ) -> Option<(String, std::ops::Range<usize>)> {
+        None
+    }
+    /// Where `range` of that text shows (`firstRectForCharacterRange:`):
+    /// `(x, y, width, height)` in the view's logical points, from its top
+    /// left, as `Window::set_ime_cursor_area` takes. `None`: the IME cursor
+    /// area.
+    fn input_area(
+        &self,
+        _window: crate::window::WindowId,
+        _range: std::ops::Range<usize>,
+    ) -> Option<(f64, f64, f64, f64)> {
+        None
+    }
+    /// Put `text` in place of `range` of that text, as an input method
+    /// correcting committed text asks (`insertText:replacementRange:` with
+    /// nothing composed); whether it did.
+    fn replace_input_range(
+        &self,
+        _window: crate::window::WindowId,
+        _range: std::ops::Range<usize>,
+        _text: &str,
+    ) -> bool {
+        false
+    }
+    /// Select `range` of that text, for a composition to stand in its place
+    /// (`setMarkedText:selectedRange:replacementRange:` over committed
+    /// text, reconversion); whether it did.
+    fn select_input_range(
+        &self,
+        _window: crate::window::WindowId,
+        _range: std::ops::Range<usize>,
+    ) -> bool {
+        false
+    }
 }
 
 /// zgx patch: give windows' views `services`, as they answer the Services
@@ -582,6 +636,27 @@ pub trait NavigationSwipes {
 /// thread only; with none, a swipe goes up the responder chain as before.
 pub fn set_navigation_swipes(swipes: Option<std::rc::Rc<dyn NavigationSwipes>>) {
     crate::platform_impl::set_navigation_swipes(swipes);
+}
+
+/// zgx patch: what a terminate gate (`set_terminate_gate`) answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Terminate {
+    /// The app goes on: it finishes what it holds (a save) and exits itself.
+    Cancel,
+    /// It quits. Asked inside the event handler, the quit is cancelled and
+    /// sent again (`terminate:`) once the handler returns, as the events it
+    /// ends with can't be handled inside it.
+    Quit,
+    /// It quits at once, as the session ends (a logout), which a cancel would
+    /// hold for the whole system. Inside the event handler, the event loop's
+    /// last events are left out.
+    EndSession,
+}
+
+/// zgx patch: asked when the app is told to quit (⌘Q, the app menu's Quit,
+/// a logout). Main thread only; with none, a quit proceeds (`Terminate::Quit`).
+pub fn set_terminate_gate(gate: Option<std::rc::Rc<dyn Fn() -> Terminate>>) {
+    crate::platform_impl::set_terminate_gate(gate);
 }
 
 /// zgx patch: whether a trackpad's two-finger horizontal scroll can swipe

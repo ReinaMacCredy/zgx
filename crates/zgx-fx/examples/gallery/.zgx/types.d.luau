@@ -1,5 +1,5 @@
 -- zgx's definitions with this app's own theme tokens (`ui.theme.tokens`)
--- and the ids and hooks its plugins may target, its message keys and routes.
+-- and the ids and hooks scripts may target, its message keys and routes.
 -- Written by `zgx types` (and `zgx check`, and the debug host after a
 -- reload that changes the names): don't edit it, and leave it out of
 -- version control. Editors list it in place of zgx.d.luau.
@@ -595,6 +595,55 @@ export type HighlightSpan = {
 	strike: boolean?,
 	-- A wash behind it (inline code).
 	bg: Color?,
+	-- Its font size in points (a heading in a note): shapes its line.
+	size: number?,
+	-- Its line pitch in points: the line takes its runs' tallest.
+	line_height: number?,
+	-- A line under it (a link).
+	underline: boolean?,
+	-- `"mono"`: in the monospaced font (inline code); shapes its line.
+	font: "mono"?,
+}
+-- A textarea line's room (`line_insets`), in points: before its text (it
+-- wraps in what this leaves), above and below it; `hidden` takes the line
+-- and its room away (a closed toggle's lines). Lines sharing a `group`
+-- scroll sideways together (a code block's), shown from the first one's
+-- `left` to the area's edge; a `nowrap` line never wraps (the web's
+-- `white-space: pre`): shaped once at its full width, it scrolls with its
+-- group.
+export type LineInset = {
+	left: number?,
+	above: number?,
+	below: number?,
+	hidden: boolean?,
+	group: number?,
+	nowrap: boolean?,
+}
+-- A shape beside a textarea line (`line_marks`), in points from the line's
+-- left edge (its right with `from_right`) and from the top of its text:
+-- `w = "fill"` reaches the area's right edge, `h = "fill"` the line's
+-- bottom (less `bottom`). A list item's number is a `label`; `over_text`
+-- draws it over the text. A mark of a line in a scroll group moves with
+-- its text, cut to the group's frame, unless `pinned` (a code block's
+-- wash and line numbers stay still).
+export type LineMark = {
+	x: number?,
+	y: number?,
+	w: (number | "fill")?,
+	h: (number | "fill")?,
+	bottom: number?,
+	fill: Color?,
+	radius: number?,
+	border_color: Color?,
+	border_width: number?,
+	from_right: boolean?,
+	label: string?,
+	label_color: Color?,
+	label_size: number?,
+	mono: boolean?,
+	tabular: boolean?,
+	over_text: boolean?,
+	pinned: boolean?,
 }
 -- A number, or a number token: a standard one (`"$radius.md"`, see
 -- `NumberToken`) or an app's (`"$terminal.inset"`), hence any string.
@@ -618,6 +667,19 @@ export type Shadow = string | ShadowSpec | { ShadowSpec } | false
 -- `center` (fractions of the box) and `radius` (1 reaches the farthest corner).
 export type RadialGradient = { any } | { center: { number }?, radius: number?, stops: { any } }
 export type Gradient = { read [number]: Color | { Color } } | { angle: number?, stops: { read [number]: Color | { Color } } }
+-- One of `bg_layers`' layers: the box's background properties for one
+-- layer, a `gradient` or a `bg_image` (a path or a bitmap), each of the
+-- rest unset for the box's own or CSS's default.
+export type BackgroundLayer = {
+	gradient: Gradient?,
+	bg_image: (string | Bitmap)?,
+	bg_clip: ("border-box" | "padding-box" | "content-box")?,
+	bg_origin: ("border-box" | "padding-box" | "content-box")?,
+	bg_size: string?,
+	bg_position: string?,
+	bg_repeat: string?,
+	bg_attachment: ("scroll" | "fixed" | "local")?,
+}
 
 export type Direction = "row" | "row_reverse" | "column" | "column_reverse"
 -- `items` and `self`.
@@ -630,6 +692,8 @@ export type TextAlign = "start" | "end" | "left" | "center" | "right"
 -- "mono" (or "monospace"), "sans" ("sans-serif"), "serif", or a family name.
 -- A family name, or a font token (`FontToken`).
 export type Font = string
+-- CSS's `isolation`: "isolate" makes the node a group of its own.
+export type Isolation = "auto" | "isolate"
 -- How a node mixes with what lies beneath it: CSS `mix-blend-mode`.
 export type BlendMode =
 	"normal"
@@ -823,6 +887,10 @@ export type MessageKey = string
 declare extern type Locale with
 	-- The locale shown: the one asked for, or preferred, as the app has it.
 	read current: string
+	-- The way the locale shown runs.
+	read direction: "ltr" | "rtl"
+	-- The locales the app has, the source first.
+	function locales(self): { string }
 	function get(self): string?
 	function peek(self): string?
 	function set(self, locale: string?): ()
@@ -846,6 +914,19 @@ end
 declare extern type Bitmap with
 	w: number
 	h: number
+	-- Its straight RGBA, four bytes a pixel, row by row.
+	function pixels(self): buffer
+end
+-- `ui.json.data`'s (and `load`'s) list or object, read-only, its parts made
+-- as they are read (one of up to 512 values, or of plain values alone, a
+-- read-only table): index it, take `#`, and loop `for k, v in data do`. Not
+-- a table, it fails `pairs`, `ipairs`, `next` and the `table` library
+-- (`ui.json.decode` gives tables). Handed to state or a list, it's never
+-- made into tables.
+declare extern type JsonData with
+	[string | number]: any
+	function __iter(self): ((JsonData, any) -> (any, any), JsonData)
+	function __len(self): number
 end
 declare extern type Shader with
 end
@@ -871,8 +952,9 @@ declare extern type Brush with
 end
 -- `ui.radial`'s and `ui.conic`'s options: `ry` an ellipse's vertical
 -- radius, `angle` where a conic one starts, `transform` a matrix
--- { a, b, c, d, e, f } (x' = a x + c y + e, y' = b x + d y + f) mapping it.
-export type GradientOptions = { ry: number?, angle: number?, transform: { number }? }
+-- { a, b, c, d, e, f } (x' = a x + c y + e, y' = b x + d y + f) mapping it;
+-- `offsets` (`ui.linear`'s too) where each colour lies, 0 to 1 in order.
+export type GradientOptions = { ry: number?, angle: number?, transform: { number }?, offsets: { number }? }
 
 -- What failed (`ui.try`'s error, a promise's `error`, `:after`'s
 -- `on_error`): the same from every source. Still text where text goes:
@@ -979,6 +1061,26 @@ export type FolderPickerOptions = {
 -- A value to come (`ui.call`, `ui.fetch`, the file functions), of type
 -- `T`. Reads of its fields are tracked: what reads them follows it as it
 -- settles.
+-- What `ui.frames` measured: each frame's time from the start (ms), the
+-- start on `ui.now`'s clock, frames and those after a gap over 50 ms;
+-- `duration_ms` the second frame's time, `blocked_ms` the sum of the gaps
+-- over 50 ms, `settled_ms` the later of `duration_ms` and the last such
+-- gap's end (a sample cut short has `duration_ms` alone, if two frames
+-- came), each rounded; `capped` once `begin` reached 30 s.
+export type FrameSample = {
+	start_ms: number,
+	times: { number },
+	frames: number,
+	long_frames: number,
+	duration_ms: number?,
+	settled_ms: number?,
+	blocked_ms: number?,
+	capped: boolean?,
+}
+-- A gesture's measure (`ui.frames.begin`): `finish` ends it.
+declare extern type FrameMeasure with
+	function finish(self): Promise<FrameSample>
+end
 export type Promise<T = unknown> = {
 	-- It settled, with a value or an error.
 	done: boolean,
@@ -1199,6 +1301,28 @@ export type Socket = {
 	reconnect: () -> (),
 }
 
+-- A caret move or a deletion `el:edit` runs.
+export type EditName =
+	| "left"
+	| "right"
+	| "word_left"
+	| "word_right"
+	| "line_start"
+	| "line_end"
+	| "paragraph_up"
+	| "paragraph_down"
+	| "paragraph_start_up"
+	| "paragraph_start_down"
+	| "document_start"
+	| "document_end"
+	| "backspace"
+	| "delete_word_backward"
+	| "delete_forward"
+	| "delete_word_forward"
+	| "delete_to_line_start"
+	| "delete_to_line_end"
+	| "transpose"
+
 -- A mounted node a script reaches: through `on_mount`, `on_resize`, a ref
 -- or an animation's function values.
 declare extern type Element with
@@ -1221,6 +1345,10 @@ declare extern type Element with
 	-- list of measured rows measures those around it as it lands, so it
 	-- ends where asked. False for elements that are not lists.
 	function scroll_to_row(self, i: number, options: { align: ("start" | "center" | "end" | "nearest")? }?): boolean
+	-- How far a scroll view or list is scrolled along its axis and how far it
+	-- can go, in points: `at_start` and `at_end` say whether it rests at
+	-- that end, with no further to go. Nil for anything else.
+	function scroll_info(self): { offset: number, range: number, at_start: boolean, at_end: boolean }?
 	-- (Hidden until its API is settled.) The scroll views around it moved
 	-- so it shows, innermost first, as the web's scrollIntoView: `block`
 	-- down ("start" by default) and `inline` across ("nearest"), easing
@@ -1246,6 +1374,21 @@ declare extern type Element with
 	-- The selection replaced by `text`, as typing it would (one step of
 	-- undo): a search's Replace.
 	function replace_selection(self, text: string): boolean
+	-- A caret move or a deletion, as its key does it, a move extending the
+	-- selection with `extend`: whether the selection or the text changed.
+	function edit(self, edit: EditName, extend: boolean?): boolean
+	-- Its undo and redo stacks bounded each to `entries` steps and `bytes`
+	-- of the text they keep: false for other elements.
+	function set_history_limits(self, entries: number, bytes: number): boolean
+	-- Its selected text, as its Copy puts it on the clipboard (empty in a
+	-- password field); `cut` then deletes it where the field is editable.
+	-- Nil for other elements.
+	function copy(self): string?
+	function cut(self): string?
+	-- The box of each line its text from `first` to `last` (characters from
+	-- 0, as `selection` counts) runs on, in the window's points, in order:
+	-- a mention's chip wrapped across lines has one on each.
+	function range_boxes(self, first: number, last: number): { { x: number, y: number, width: number, height: number } }
 	-- An editor's text measured at `width` points, whatever its own size,
 	-- without insets or placeholder: its widest hard line, its height
 	-- wrapped at `width`. Read in an effect, it follows the text, an IME
@@ -1302,6 +1445,44 @@ declare extern type Ref with
 	function elements(self): { Element }
 end
 
+-- One control `ui.controls` lists, in window points.
+export type Control = {
+	-- ARIA's name for it: "button", "link", "checkbox", "menuitem", "tab", "dialog"…
+	role: string,
+	-- Its accessible name, else its text.
+	name: string,
+	-- The part of its box that shows.
+	x: number,
+	y: number,
+	w: number,
+	h: number,
+	disabled: boolean,
+	-- Nil where it cannot be selected, checked or opened. `checked`: a
+	-- checkbox, radio, switch, or a checked or radio menu item, on or off.
+	selected: boolean?,
+	checked: boolean?,
+	expanded: boolean?,
+	-- Pressed or not, a toggle button (`aria-pressed`); nil for any other.
+	pressed: boolean?,
+	-- What it opens, if anything: "dialog" or "menu".
+	haspopup: string?,
+	focused: boolean,
+	-- A menu's or list box's scroll view, when it has one: how far it is
+	-- scrolled and how far it can go, and whether it rests at either end,
+	-- with no further to go (`at_start`, `at_end`).
+	scroll_offset: number?,
+	scroll_range: number?,
+	at_start: boolean?,
+	at_end: boolean?,
+	-- Names it for `ui.press` while it is there.
+	handle: number,
+}
+
+export type ControlsOptions = {
+	-- At most this many, in order.
+	limit: number?,
+}
+
 export type ToastOptions = {
 	title: string | UiError,
 	body: (string | UiError)?,
@@ -1337,6 +1518,11 @@ declare extern type Path with
 	-- line from `canvas:line`) is drawn as that shape, not rasterized.
 	function rect(self, x: number, y: number, w: number, h: number, r: number?): Path
 	function ellipse(self, x: number, y: number, w: number, h: number): Path
+	-- `other`'s segments after these (`other` is fixed, as drawing it would).
+	function append(self, other: Path): Path
+	-- Every point mapped by `{ a, b, c, d, e, f }` (SVG's `matrix`) as it's
+	-- built, after any transform already given.
+	function transform(self, matrix: { number }): Path
 end
 export type Paint = Color | Brush
 export type LineCap = "butt" | "round" | "square"
@@ -1466,6 +1652,18 @@ export type CanvasTextOptions = {
 	-- y' = b x + d y + f) mapping the placed text, as a turned shape's.
 	transform: { number }?,
 }
+-- What `ui.measure_text` measures text in: a canvas text's font options,
+-- and the widest its lines may be (wrapped there).
+export type MeasureTextStyle = {
+	size: number?,
+	weight: number?,
+	italic: boolean?,
+	tabular: boolean?,
+	font: string?,
+	line_height: number?,
+	letter_spacing: number?,
+	max_w: number?,
+}
 -- How `c:image` fills its box, cuts its corners and fades it.
 export type CanvasImageOptions = {
 	fit: Fit?,
@@ -1593,12 +1791,40 @@ declare extern type Web with
 	-- The pointer over the page, in points from its top left; nil outside.
 	-- (Over a page zgx hears no pointer moves: its nodes had their leave.)
 	pointer: { x: number, y: number }?
+	-- The link under the pointer, as a status bar shows it; nil off links,
+	-- and on macOS (WKWebView doesn't say).
+	hovered_link: string?
+	-- The page's theme colour (`<meta name="theme-color">`) as "#rrggbbaa";
+	-- nil without one, and on Windows (WebView2 doesn't say).
+	theme_color: string?
+	-- The page's icon, with `favicons = true`; nil without one, and on macOS.
+	favicon: Bitmap?
+	-- The page's process stopped answering (not on macOS or with Ladybird).
+	unresponsive: boolean
+	-- Why the page's process last ended; nil while it hasn't.
+	termination: ("crashed" | "out_of_memory" | "killed" | "unknown")?
+	-- The pages back from this one, and forward, nearest first.
+	back_list: { WebHistoryItem }
+	forward_list: { WebHistoryItem }
 	function load(self, url: string): ()
 	function html(self, html: string, base_url: string?): ()
 	function back(self): ()
 	function forward(self): ()
+	-- `n` pages through its history (-1 back, 1 forward).
+	function go_to_history(self, n: number): ()
 	function reload(self): ()
 	function stop(self): ()
+	-- The platform's print dialog for the page, as its `window.print()`.
+	function print(self): ()
+	-- Find `text` as a browser's find bar does: the next match (the
+	-- previous with `backwards`) selected and in view, wrapping; asking
+	-- again steps on. `matches` is nil where the platform doesn't count.
+	function find(self, text: string, opts: { backwards: boolean?, case_sensitive: boolean? }?): Promise<{ found: boolean, matches: number? }>
+	-- The find's match unselected, its highlights gone.
+	function clear_find(self): ()
+	-- Decide each navigation before it starts, answering at once (false
+	-- cancels it); nil lets every one go.
+	function set_navigation_policy(self, policy: ((nav: WebNavigation) -> boolean)?): ()
 	function focus(self): ()
 	function blur(self): ()
 	function devtools(self): ()
@@ -1636,6 +1862,12 @@ declare extern type Web with
 	-- What shows, or the part `{ x, y, w, h }` (points from the page's top
 	-- left), as a PNG in base64 (an MCP image's data). macOS.
 	function snapshot_png(self, rect: { x: number, y: number, w: number, h: number }?): Promise<string>
+	-- An editing command, as a browser's Edit menu; raises where the
+	-- engine can't.
+	function edit(self, command: "copy" | "cut" | "paste" | "select_all" | "undo" | "redo"): ()
+	-- Reload, fetching everything again (Shift+reload); raises where the
+	-- engine can't.
+	function reload_ignoring_cache(self): ()
 	-- A page from `ui.web(id, opts)` leaves the host's registry: the next
 	-- `ui.web(id)` makes a new one.
 	function close(self): ()
@@ -1659,8 +1891,38 @@ export type WebOptions = {
 	-- page's scripts can't post. Elsewhere the channel stays in the
 	-- page's world and the scripts don't run (`web.isolated` is false).
 	isolated: (boolean | { string | { source: string, all_frames: boolean? } })?,
+	-- "platform" (the default) or "ladybird" where the host was built with
+	-- it; a page whose engine is missing shows a placeholder.
+	engine: ("platform" | "ladybird")?,
+	-- Keep each page's icon in `web.favicon`, as a browser's tab shows it.
+	favicons: boolean?,
+	-- Scripts run in each page before its own: in every frame, or the top
+	-- one alone with `main_frame_only`.
+	scripts: { string | { source: string, main_frame_only: boolean? } }?,
+	-- Schemes the app serves (`myapp = function(request) … end`, for
+	-- `myapp://…`): each request answered at once, nil failing it as a
+	-- network error does. Any page in the view can ask (an `<img>`, a
+	-- `fetch`): a scheme that does more than read checks
+	-- `main_document_url`.
+	schemes: { [string]: (request: WebSchemeRequest) -> WebSchemeResponse? }?,
 	[number]: never,
 }
+export type WebHistoryItem = { url: string, title: string }
+export type WebNavigation = {
+	url: string,
+	main_frame: boolean,
+	kind: "link" | "form" | "back_forward" | "reload" | "form_again" | "other",
+	-- The page of the frame that started it ("" for the app's own).
+	source_url: string,
+}
+export type WebSchemeRequest = {
+	url: string,
+	main_document_url: string,
+	method: string,
+	headers: { [string]: string },
+	body: string,
+}
+export type WebSchemeResponse = { status: number?, headers: { [string]: string }?, body: string? }
 export type WebEvent = { kind: "started" | "committed" | "finished" | "failed" | "changed", url: string }
 
 -- `ui.term(id, opts)`: a terminal session (a Ghostty surface with the
@@ -1778,7 +2040,7 @@ export type CommandOptions = {
 	key: (string | State<string> | (() -> string?))?,
 	-- The app's whatever has the keyboard: its key comes to the app before
 	-- a focused web page or terminal, which otherwise get each key first
-	-- (as a browser keeps ⌘T from its pages). Not a plugin's to set.
+	-- (as a browser keeps ⌘T from its pages).
 	reserved: boolean?,
 	-- Out of the menus, and its key with it, while true: a state or a
 	-- function saying it follows what it reads (a feature turned off).
@@ -1789,17 +2051,35 @@ export type CommandOptions = {
 	[number]: never,
 }
 
--- `ui.window { id, open = state, node }`: a window of the app's own (a
--- settings window), open while `open` is true; closing it sets `open` false.
--- Its node is its content. It shares the app's state.
-export type WindowOptions = {
-	read id: string,
+-- A glass's material (`ui.window`'s and zgx.json's `glass`): the platform's
+-- blur behind the window (macOS's `NSVisualEffectMaterial`; elsewhere the
+-- nearest the platform has).
+export type GlassMaterial =
+	"hud"
+	| "liquid"
+	| "under_window_background"
+	| "under_page_background"
+	| "window_background"
+	| "content_background"
+	| "titlebar"
+	| "header_view"
+	| "sidebar"
+	| "menu"
+	| "popover"
+	| "sheet"
+	| "tool_tip"
+	| "full_screen_ui"
+	| "selection"
+
+-- A window's keys: what `ui.window` takes besides its id, its `open` and its
+-- content, and what a platform's block (`macos`, `windows`, `linux`) may
+-- hold to replace them there.
+export type WindowKeys = {
 	-- Defaults to the id.
 	read title: string?,
 	-- Points; 480 by 360 by default.
 	read width: number?,
 	read height: number?,
-	read open: State<boolean>,
 	-- Its frame saved under this name as it moves and resizes, and reopened
 	-- where it was left (macOS).
 	read frame_autosave: string?,
@@ -1820,6 +2100,78 @@ export type WindowOptions = {
 	read min_height: number?,
 	read max_width: number?,
 	read max_height: number?,
+	-- The desktop blurred behind it: true (the HUD material), false, or a
+	-- material, `plain` for the blur alone (no tint or saturation of the
+	-- platform's).
+	read glass: (boolean | { read material: GlassMaterial?, read plain: boolean? })?,
+	-- The platform's own frame and title bar (true by default).
+	read decorations: boolean?,
+	-- Whether the person can resize it (true by default).
+	read resizable: boolean?,
+	-- See-through where nothing is drawn (false by default).
+	read transparent: boolean?,
+	-- The platform's shadow around it (true by default).
+	read shadow: boolean?,
+	-- Over the whole display, the menu bar and dock included (false by
+	-- default).
+	read covers_display: boolean?,
+	-- Where it sits among windows.
+	read level: ("normal" | "always_on_top")?,
+}
+
+-- `ui.window { id, open = state, node }`: a window of the app's own (a
+-- settings window), open while `open` is true; closing it sets `open` false.
+-- Its node is its content. It shares the app's state. A platform's block
+-- replaces its keys there, per key (a table such as `glass` whole):
+-- `macos = { decorations = true }`.
+export type WindowOptions = {
+	-- Defaults to the id.
+	read title: string?,
+	-- Points; 480 by 360 by default.
+	read width: number?,
+	read height: number?,
+	-- Its frame saved under this name as it moves and resizes, and reopened
+	-- where it was left (macOS).
+	read frame_autosave: string?,
+	-- AppKit's window tabs (macOS): as the user's setting says, always, or
+	-- never (a window with tabs of its own).
+	read tabbing: ("automatic" | "preferred" | "disallowed")?,
+	-- Where it opens: its top-left this far up and left of the pointer, as
+	-- `on_drag_outside`'s `{ e.grab_x, e.grab_y }` (a tab torn off stays
+	-- under the grab).
+	read under_pointer: { number }?,
+	-- False, or a state that is: made hidden, laid out and drawn meanwhile,
+	-- and shown whole as it turns true (on Wayland drawn as it shows).
+	read visible: (boolean | State<boolean>)?,
+	-- Its smallest and largest size in points, each width with its height.
+	-- The same for both: a window of fixed size, which a window manager can
+	-- still move (it refuses to move one that isn't resizable).
+	read min_width: number?,
+	read min_height: number?,
+	read max_width: number?,
+	read max_height: number?,
+	-- The desktop blurred behind it: true (the HUD material), false, or a
+	-- material, `plain` for the blur alone (no tint or saturation of the
+	-- platform's).
+	read glass: (boolean | { read material: GlassMaterial?, read plain: boolean? })?,
+	-- The platform's own frame and title bar (true by default).
+	read decorations: boolean?,
+	-- Whether the person can resize it (true by default).
+	read resizable: boolean?,
+	-- See-through where nothing is drawn (false by default).
+	read transparent: boolean?,
+	-- The platform's shadow around it (true by default).
+	read shadow: boolean?,
+	-- Over the whole display, the menu bar and dock included (false by
+	-- default).
+	read covers_display: boolean?,
+	-- Where it sits among windows.
+	read level: ("normal" | "always_on_top")?,
+	read id: string,
+	read open: State<boolean>,
+	read macos: WindowKeys?,
+	read windows: WindowKeys?,
+	read linux: WindowKeys?,
 	read [number]: Node | ((win: OwnWindow) -> Node),
 }
 
@@ -1905,6 +2257,17 @@ declare extern type WindowApi with
 	-- layout can't make (a sidebar collapsing to icons below a width).
 	-- Sizes themselves are layout's: percentages, `grow`, `max_w`.
 	size: State<{ width: number, height: number }>
+	-- Keep showing the window's frame while what it changes to comes (a
+	-- page opened before its content has arrived), for up to `ms`
+	-- milliseconds (at most 250), until `release_frames`: what changed
+	-- meanwhile then shows whole, in one frame, with no frame of the page
+	-- half there between. Asked again before a frame is drawn, it still
+	-- ends 250 ms after the first. Input still arrives and scripts still
+	-- run; a window resized meanwhile shows its frame at the new size. It
+	-- does nothing before the window's first frame. The app's own window
+	-- only.
+	hold_frames: (ms: number) -> ()
+	release_frames: () -> ()
 	function __call(self, opts: WindowOptions): ()
 end
 
@@ -2197,17 +2560,22 @@ export type Styles = {
 	border_color: Color?,
 	border_over: boolean?,
 	border_dash: Pair?,
-	-- "dotted": round dots as wide as the border, evenly round the box
-	-- (CSS's `border-style`); dashes are `border_dash`.
-	border_style: ("solid" | "dotted")?,
+	-- "dotted" and "dashed": CSS's `border-style`, its dots and dashes
+	-- laid out as Chrome lays them; dashes of a length are `border_dash`.
+	border_style: ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?,
 	-- An outline around the box (CSS's): its width, colour, and how far
 	-- outside it starts (negative: over the box's edge, an inset ring).
 	outline: Num?,
 	outline_color: Color?,
 	outline_offset: Num?,
-	-- How the outline is drawn (CSS's `outline-style`): dotted, or dashed
-	-- `{ length, gap }` (`outline_dash`).
-	outline_style: ("solid" | "dotted")?,
+	-- A second ring this wide inside the outline, between it and the box
+	-- (the background's colour until `outline_inner_color`): keyboard focus
+	-- as Windows draws it. Give the outline an offset at least as wide.
+	outline_inner: number?,
+	outline_inner_color: Color?,
+	-- How the outline is drawn (CSS's `outline-style`): dotted or dashed,
+	-- or dashes `{ length, gap }` (`outline_dash`).
+	outline_style: ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?,
 	outline_dash: Pair?,
 	shadow: Shadow?,
 	-- Under a text's glyphs, as CSS `text-shadow`: `{ x, y, blur, color }`, or
@@ -2225,13 +2593,27 @@ export type Styles = {
 	hue_rotate: number?,
 	sepia: number?,
 	invert: number?,
+	-- CSS's `filter`, its functions in order: "sepia(1) hue-rotate(90deg)",
+	-- "drop-shadow(0 4px 8px #0006) brightness(1.1)".
+	filter: string?,
+	-- CSS's `clip-path`: "circle(40% at 50% 50%)", "inset(8px round 12px)",
+	-- "polygon(50% 0, 100% 100%, 0 100%)", "path('M0 0 L40 0 L20 30 Z')",
+	-- each in "border-box" (its default), "padding-box" or "content-box".
+	clip_path: string?,
 	-- Mixes the node with what lies beneath it (CSS `mix-blend-mode`).
 	blend: BlendMode?,
+	-- CSS's `isolation`: "isolate" paints the subtree as one group, which
+	-- a blended node inside mixes within (as `layer = true`).
+	isolation: Isolation?,
 	blur: number?,
 	backdrop_blur: Num?,
 	fade: Pair?,
 	fade_x: Pair?,
 	fade_sides: Sides?,
+	-- Where `fade`'s and `fade_x`'s bands end, this far in from the clip's
+	-- edges ({ top, bottom }, { left, right }), hiding what runs past them.
+	fade_insets: Pair?,
+	fade_insets_x: Pair?,
 	-- Fade an edge only as far as content runs past it (a list at its top shows no top band).
 	fade_overflow: boolean?,
 	-- Lay its edges on whole points (crisp borders where percentages leave fractions).
@@ -2243,10 +2625,45 @@ export type Styles = {
 	-- At its own size whatever zooms are around it (the window's included).
 	zoom_fixed: boolean?,
 	clip_inset: Sides?,
+	-- `clip_inset` in percent of its own height (top, bottom) and width
+	-- (left, right), following it as it resizes.
+	clip_inset_percent: Sides?,
 	-- Where it clips (overflow = "hidden"), its content fades out over this
 	-- many points inside its rounded edge instead of being cut: with a large
 	-- `rounded` and an animated clip inset, a soft oval that opens.
 	clip_feather: number?,
+	corner_curve: ("circular" | "continuous")?,
+	-- The box its bg colour, gradient and image are cut to (CSS's
+	-- background-clip; "border-box" by default), and the one its gradient or
+	-- image is laid over, repeated out to the clip (background-origin;
+	-- "padding-box").
+	bg_clip: ("border-box" | "padding-box" | "content-box")?,
+	bg_origin: ("border-box" | "padding-box" | "content-box")?,
+	-- Its gradient's or image's tiles, in CSS's syntax: their size
+	-- (background-size: "cover", "40px 20px", "50% auto"), where the first
+	-- lies (background-position: "center", "right 10px bottom 20%") and how
+	-- they repeat (background-repeat: "repeat-x", "space", "round").
+	bg_size: string?,
+	bg_position: string?,
+	bg_repeat: string?,
+	-- What its gradient or image is laid over as things scroll (CSS's
+	-- background-attachment): "scroll", its box, moving with it (the
+	-- default); "fixed", the window, so it stays put as the box scrolls
+	-- past; "local", a scroll view's content, scrolling with it.
+	bg_attachment: ("scroll" | "fixed" | "local")?,
+	-- Its background as CSS's list of layers, the first on top, over `bg`
+	-- (cut to the last one's clip); it replaces `gradient` and `bg_image`.
+	bg_layers: { BackgroundLayer }?,
+	-- Its border drawn from a picture cut in nine (CSS's border-image): a
+	-- path, a bitmap or a gradient the size of the box, in the border's
+	-- place. Where it is cut (border-image-slice: "30", "25% fill"), how wide
+	-- its pieces lie (border-image-width: "1", the border's widths; "12px",
+	-- "auto") and how its edges fill their sides (border-image-repeat:
+	-- "stretch", "round", "repeat space"), in CSS's syntax.
+	border_image: (string | Bitmap | Gradient)?,
+	border_image_slice: string?,
+	border_image_width: string?,
+	border_image_repeat: string?,
 	layer: boolean?,
 	-- Where an image lies in its box, as fractions of the room to spare:
 	-- { 0.5, 0 } keeps a portrait's top under fit = "cover".
@@ -2421,11 +2838,13 @@ export type StyleProps = {
 	border_over: Reactive<boolean>?,
 	-- A function may return nil: a solid border.
 	border_dash: Reactive<Pair?>?,
-	border_style: ("solid" | "dotted")?,
+	border_style: ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?,
 	outline: Reactive<Num>?,
 	outline_color: Reactive<Color>?,
 	outline_offset: Reactive<Num>?,
-	outline_style: ("solid" | "dotted")?,
+	outline_inner: Reactive<number>?,
+	outline_inner_color: Reactive<Color>?,
+	outline_style: ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?,
 	outline_dash: Reactive<Pair?>?,
 	shadow: Reactive<Shadow>?,
 	text_shadow: Reactive<Shadow>?,
@@ -2438,18 +2857,36 @@ export type StyleProps = {
 	hue_rotate: Reactive<number>?,
 	sepia: Reactive<number>?,
 	invert: Reactive<number>?,
+	filter: Reactive<string>?,
+	clip_path: Reactive<string>?,
 	blend: Reactive<BlendMode>?,
+	isolation: Reactive<Isolation>?,
 	blur: Reactive<number>?,
 	backdrop_blur: Reactive<Num>?,
 	fade: Reactive<Pair>?,
 	fade_x: Reactive<Pair>?,
 	fade_sides: Reactive<Sides>?,
+	fade_insets: Reactive<Pair>?,
+	fade_insets_x: Reactive<Pair>?,
 	fade_overflow: Reactive<boolean>?,
 	snap: Reactive<boolean>?,
 	zoom: Reactive<number>?,
 	zoom_fixed: Reactive<boolean>?,
 	clip_inset: Reactive<Sides>?,
+	clip_inset_percent: Reactive<Sides>?,
 	clip_feather: Reactive<number>?,
+	corner_curve: ("circular" | "continuous")?,
+	bg_clip: Reactive<"border-box" | "padding-box" | "content-box">?,
+	bg_origin: Reactive<"border-box" | "padding-box" | "content-box">?,
+	bg_size: Reactive<string>?,
+	bg_position: Reactive<string>?,
+	bg_repeat: Reactive<string>?,
+	bg_attachment: Reactive<"scroll" | "fixed" | "local">?,
+	bg_layers: Reactive<{ BackgroundLayer }>?,
+	border_image: Reactive<string | Bitmap | Gradient>?,
+	border_image_slice: Reactive<string>?,
+	border_image_width: Reactive<string>?,
+	border_image_repeat: Reactive<string>?,
 	layer: Reactive<boolean>?,
 	object_position: Reactive<{ number }>?,
 	fit: Reactive<Fit>?,
@@ -2626,11 +3063,9 @@ export type NodeProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: ("target" | "shown")?,
 	window_drag: boolean?,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
-	hook: (string | boolean)?,
-	private: boolean?,
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
+	hook: string?,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -2730,6 +3165,10 @@ export type NodeProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: ((request: SelectionCopy) -> ...ClipboardContent?)?,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: ((url: string) -> boolean?)?,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: ((files: { File }, e: PointerEvent) -> ...unknown)?,
@@ -2933,6 +3372,8 @@ export type Props = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -2946,18 +3387,36 @@ export type Props = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -3094,11 +3553,9 @@ export type Props = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -3198,6 +3655,10 @@ export type Props = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -3381,11 +3842,13 @@ export type Props_border_sides = Reactive<Sides>?
 export type Props_border_color = Reactive<Color>?
 export type Props_border_over = Reactive<boolean>?
 export type Props_border_dash = Reactive<Pair?>?
-export type Props_border_style = ("solid" | "dotted")?
+export type Props_border_style = ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?
 export type Props_outline = Reactive<Num>?
 export type Props_outline_color = Reactive<Color>?
 export type Props_outline_offset = Reactive<Num>?
-export type Props_outline_style = ("solid" | "dotted")?
+export type Props_outline_inner = Reactive<number>?
+export type Props_outline_inner_color = Reactive<Color>?
+export type Props_outline_style = ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?
 export type Props_outline_dash = Reactive<Pair?>?
 export type Props_shadow = Reactive<Shadow>?
 export type Props_text_shadow = Reactive<Shadow>?
@@ -3398,18 +3861,36 @@ export type Props_saturate = Reactive<number>?
 export type Props_hue_rotate = Reactive<number>?
 export type Props_sepia = Reactive<number>?
 export type Props_invert = Reactive<number>?
+export type Props_filter = Reactive<string>?
+export type Props_clip_path = Reactive<string>?
 export type Props_blend = Reactive<BlendMode>?
+export type Props_isolation = Reactive<Isolation>?
 export type Props_blur = Reactive<number>?
 export type Props_backdrop_blur = Reactive<Num>?
 export type Props_fade = Reactive<Pair>?
 export type Props_fade_x = Reactive<Pair>?
 export type Props_fade_sides = Reactive<Sides>?
+export type Props_fade_insets = Reactive<Pair>?
+export type Props_fade_insets_x = Reactive<Pair>?
 export type Props_fade_overflow = Reactive<boolean>?
 export type Props_snap = Reactive<boolean>?
 export type Props_zoom = Reactive<number>?
 export type Props_zoom_fixed = Reactive<boolean>?
 export type Props_clip_inset = Reactive<Sides>?
+export type Props_clip_inset_percent = Reactive<Sides>?
 export type Props_clip_feather = Reactive<number>?
+export type Props_corner_curve = ("circular" | "continuous")?
+export type Props_bg_clip = Reactive<"border-box" | "padding-box" | "content-box">?
+export type Props_bg_origin = Reactive<"border-box" | "padding-box" | "content-box">?
+export type Props_bg_size = Reactive<string>?
+export type Props_bg_position = Reactive<string>?
+export type Props_bg_repeat = Reactive<string>?
+export type Props_bg_attachment = Reactive<"scroll" | "fixed" | "local">?
+export type Props_bg_layers = Reactive<{ BackgroundLayer }>?
+export type Props_border_image = Reactive<string | Bitmap | Gradient>?
+export type Props_border_image_slice = Reactive<string>?
+export type Props_border_image_width = Reactive<string>?
+export type Props_border_image_repeat = Reactive<string>?
 export type Props_layer = Reactive<boolean>?
 export type Props_object_position = Reactive<{ number }>?
 export type Props_fit = Reactive<Fit>?
@@ -3476,8 +3957,7 @@ export type Props_focus_group = ("vertical" | "horizontal" | "both")?
 export type Props_pointer_events = (PointerEvents | Readable<PointerEvents> | (() -> PointerEvents))?
 export type Props_hit = ("target" | "shown")?
 export type Props_window_drag = boolean?
-export type Props_hook = (string | boolean)?
-export type Props_private = boolean?
+export type Props_hook = string?
 export type Props_selectable = boolean?
 export type Props_selection_color = Reactive<Color>?
 export type Props_selected_text_color = Reactive<Color>?
@@ -3518,6 +3998,7 @@ export type Props_on_double_click = (((e: PointerEvent) -> ...unknown) | Action)
 export type Props_on_navigate = (((e: NavigateEvent) -> ...unknown) | Action)?
 export type Props_on_swipe = ((e: SwipeEvent) -> ...unknown)?
 export type Props_on_copy = ((request: SelectionCopy) -> ...ClipboardContent?)?
+export type Props_on_link_open = ((url: string) -> boolean?)?
 export type Props_on_file_drop = ((files: { File }, e: PointerEvent) -> ...unknown)?
 export type Props_on_file_hover = ((over: boolean) -> ...unknown)?
 export type Props_on_hover = (((inside: boolean) -> ...unknown) | Action)?
@@ -3659,6 +4140,8 @@ export type ContainerProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -3672,18 +4155,36 @@ export type ContainerProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -3820,11 +4321,9 @@ export type ContainerProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -3924,6 +4423,10 @@ export type ContainerProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -4142,6 +4645,8 @@ export type GlassProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -4155,18 +4660,36 @@ export type GlassProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -4302,11 +4825,9 @@ export type GlassProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -4406,6 +4927,10 @@ export type GlassProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -4632,6 +5157,8 @@ export type ScrollProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -4645,18 +5172,36 @@ export type ScrollProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -4793,11 +5338,9 @@ export type ScrollProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -4897,6 +5440,10 @@ export type ScrollProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -5140,6 +5687,8 @@ export type TextProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -5153,18 +5702,36 @@ export type TextProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -5301,11 +5868,9 @@ export type TextProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -5405,6 +5970,10 @@ export type TextProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -5607,6 +6176,8 @@ export type MarkdownViewProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -5620,18 +6191,36 @@ export type MarkdownViewProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -5768,11 +6357,9 @@ export type MarkdownViewProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -5872,6 +6459,10 @@ export type MarkdownViewProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -6204,6 +6795,8 @@ export type RichProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -6217,18 +6810,36 @@ export type RichProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -6365,11 +6976,9 @@ export type RichProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -6469,6 +7078,10 @@ export type RichProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -6665,6 +7278,8 @@ export type ImageProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -6678,18 +7293,36 @@ export type ImageProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -6826,11 +7459,9 @@ export type ImageProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -6930,6 +7561,10 @@ export type ImageProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -7143,6 +7778,8 @@ export type SvgProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -7156,18 +7793,36 @@ export type SvgProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -7304,11 +7959,9 @@ export type SvgProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -7408,6 +8061,10 @@ export type SvgProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -7732,6 +8389,8 @@ export type Scene3DProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -7745,18 +8404,36 @@ export type Scene3DProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -7893,11 +8570,9 @@ export type Scene3DProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -7997,6 +8672,10 @@ export type Scene3DProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -8216,6 +8895,8 @@ export type CanvasProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -8229,18 +8910,36 @@ export type CanvasProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -8377,11 +9076,9 @@ export type CanvasProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -8481,6 +9178,10 @@ export type CanvasProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -8709,6 +9410,8 @@ export type CheckboxProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -8722,18 +9425,36 @@ export type CheckboxProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -8870,11 +9591,9 @@ export type CheckboxProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -8974,6 +9693,10 @@ export type CheckboxProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -9180,6 +9903,8 @@ export type InputProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -9193,18 +9918,36 @@ export type InputProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -9341,11 +10084,9 @@ export type InputProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -9445,6 +10186,10 @@ export type InputProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -9547,6 +10292,10 @@ export type InputProps = {
 	-- The text on Enter, or on leaving the input changed: where an
 	-- inspector's field applies, and undo records.
 	on_commit: ((text: string) -> ...unknown)?,
+	-- The text as it is submitted: Enter in a one-line input (Shift+Enter
+	-- is the input's), ⌘Enter (Ctrl+Enter off macOS) in a textarea, whose
+	-- plain Enter inserts a line break. A composer's send.
+	on_submit: ((text: string) -> ...unknown)?,
 	label: Label?,
 	-- input only: several lines (textarea always has them).
 	multiline: boolean?,
@@ -9613,12 +10362,29 @@ export type InputProps = {
 	-- before left (0 before the first), it returns spans `{ from, to,
 	-- color }` (bytes counted from 1, as `string.find` gives them; `color`
 	-- a colour or `"$token"`, or left out) with `weight`, `italic`,
-	-- `strike` and `bg` by name (`HighlightSpan`), and what the line leaves
+	-- `strike`, `bg`, `size`, `line_height`, `underline` and `font` by
+	-- name (`HighlightSpan`), and what the line leaves
 	-- the next (a block comment or string running on: any value, a
 	-- number, a string, a table; the same string or number is the same
 	-- state, a table the same one only as itself). It must depend on
 	-- nothing but its arguments.
 	highlight: ((line: string, state: any) -> ({ HighlightSpan }?, any))?,
+	-- Several lines only: a line's room (`LineInset`): a list item's
+	-- indent, a heading's or a quote's space above and below. Given the
+	-- line and the state `highlight` was given for it (0 without one), so
+	-- a fenced block's lines know they're inside it. Asked once for each
+	-- line text and state, it must depend on nothing but its arguments.
+	-- An editor without it lays out as before.
+	line_insets: ((line: string, state: any) -> LineInset?)?,
+	-- Shapes beside each line (a quote's rule, a code block's wash, a list
+	-- item's number), given the line and the state `highlight` was given
+	-- for it. Asked once for each line text and state (and theme), it must
+	-- depend on nothing but its arguments.
+	line_marks: ((line: string, state: any) -> { LineMark }?)?,
+	-- Several lines only: its scroll groups (a `LineInset`'s `group`, a
+	-- code block's) show the scrollbar scroll views do, across the bottom
+	-- of the one that moved last.
+	group_scrollbar: boolean?,
 	-- Several lines only: ranges of the whole text marked behind it (a
 	-- search's matches), `{ { from, to, color? }, … }` in bytes counted
 	-- from 1; only those in view are drawn.
@@ -9653,11 +10419,14 @@ export type InputProps = {
 	-- The first line in view, from 1, whenever it changes: an outline following
 	-- the text.
 	on_top_line: ((line: number) -> ())?,
-	-- Its atoms (chips): ranges of the text that edit as one unit, `{ id,
+	-- Its atoms (chips): ranges of the text that edit as one unit (a caret
+	-- goes to one's nearer edge, a selection into one takes it whole), `{ id,
 	-- from, to, data?, style? }` each, `from` and `to` in characters from 0
 	-- (half-open), by `from`. Two-way, as `value` is: the editor writes it as
 	-- they are made, lost or moved, and setting it restores them (a draft's;
-	-- set the text first). The label stays in the text.
+	-- set the text first). The label stays in the text. A copy or a cut
+	-- puts them on the clipboard beside it, and a paste into a textarea with
+	-- `atoms` makes them again (a new `id` where its name is taken there).
 	atoms: State<{ AtomItem }>?,
 	-- Told after atoms are made, lost or moved (an edit, an undo): what was
 	-- added and removed (a removed one with its `label` and the range it had),
@@ -9686,10 +10455,26 @@ export type AtomLook = {
 	color: Color?,
 	weight: number?,
 	underline: (boolean | { color: Color?, offset: number? })?,
-	icon: { src: string?, code: string?, size: number?, gap: number?, tint: Color? }?,
+	-- `bg`, `radius` and `pad`: a rounded well behind the icon, `pad`
+	-- points around it.
+	icon: {
+		src: string?,
+		code: string?,
+		size: number?,
+		gap: number?,
+		tint: Color?,
+		bg: Color?,
+		radius: number?,
+		pad: number?,
+	}?,
 	-- Its text shown as a picture instead (an equation), sized in EM of the
 	-- textarea's text: one caret unit, its text kept for copy and search.
 	svg: { src: string?, code: string?, width: number, height: number, descent: number? }?,
+	-- Room inside its wash, in points: `x` on both sides, `{ x, y }`, or
+	-- `{ left, right, y }`; `y` hugs the wash around the text.
+	padding: (number | { number })?,
+	-- The corners of its wash, in points.
+	radius: number?,
 }
 export type AtomItem = {
 	id: string?,
@@ -9697,6 +10482,9 @@ export type AtomItem = {
 	to: number,
 	data: any?,
 	style: AtomLook?,
+	-- What assistive technology reads for it instead of its text (a
+	-- mention's full name); either way it is read as one unit.
+	name: string?,
 	-- Only on a removed atom: the text it had.
 	label: string?,
 }
@@ -9710,6 +10498,8 @@ export type InsertAtomOptions = {
 	id: string?,
 	data: any?,
 	style: { bg: string? }?,
+	-- What assistive technology reads for it instead of its text.
+	name: string?,
 	-- The characters it takes the place of (the `@que` typed to ask for it).
 	replace: { from: number, to: number }?,
 }
@@ -9820,6 +10610,8 @@ export type ProgressProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -9833,18 +10625,36 @@ export type ProgressProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -9981,11 +10791,9 @@ export type ProgressProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -10085,6 +10893,10 @@ export type ProgressProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -10282,6 +11094,8 @@ export type SliderProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -10295,18 +11109,36 @@ export type SliderProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -10440,11 +11272,9 @@ export type SliderProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -10544,6 +11374,10 @@ export type SliderProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -10759,6 +11593,8 @@ export type SegmentedProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -10772,18 +11608,36 @@ export type SegmentedProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -10920,11 +11774,9 @@ export type SegmentedProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -11024,6 +11876,10 @@ export type SegmentedProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -11232,6 +12088,8 @@ export type StepperProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -11245,18 +12103,36 @@ export type StepperProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -11393,11 +12269,9 @@ export type StepperProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -11497,6 +12371,10 @@ export type StepperProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -11706,6 +12584,8 @@ export type DisclosureProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -11719,18 +12599,36 @@ export type DisclosureProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -11867,11 +12765,9 @@ export type DisclosureProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -11971,6 +12867,10 @@ export type DisclosureProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -12191,6 +13091,8 @@ export type AccordionProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -12204,18 +13106,36 @@ export type AccordionProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -12352,11 +13272,9 @@ export type AccordionProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -12456,6 +13374,10 @@ export type AccordionProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -12652,6 +13574,8 @@ export type SectionProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -12665,18 +13589,36 @@ export type SectionProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -12811,11 +13753,9 @@ export type SectionProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -12915,6 +13855,10 @@ export type SectionProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -13134,6 +14078,8 @@ export type SeparatorProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -13147,18 +14093,36 @@ export type SeparatorProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -13295,11 +14259,9 @@ export type SeparatorProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -13399,6 +14361,10 @@ export type SeparatorProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -13601,6 +14567,8 @@ export type TabsProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -13614,18 +14582,36 @@ export type TabsProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -13762,11 +14748,9 @@ export type TabsProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -13866,6 +14850,10 @@ export type TabsProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -14090,6 +15078,8 @@ export type TreeProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -14103,18 +15093,36 @@ export type TreeProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -14251,11 +15259,9 @@ export type TreeProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -14355,6 +15361,10 @@ export type TreeProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -14575,6 +15585,8 @@ export type DataGridProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -14588,18 +15600,36 @@ export type DataGridProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -14736,11 +15766,9 @@ export type DataGridProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -14840,6 +15868,10 @@ export type DataGridProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -15056,6 +16088,8 @@ export type CalendarProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -15069,18 +16103,36 @@ export type CalendarProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -15217,11 +16269,9 @@ export type CalendarProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -15321,6 +16371,10 @@ export type CalendarProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -15530,6 +16584,8 @@ export type DatePickerProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -15543,18 +16599,36 @@ export type DatePickerProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -15691,11 +16765,9 @@ export type DatePickerProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -15795,6 +16867,10 @@ export type DatePickerProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -16002,6 +17078,8 @@ export type TimeFieldProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -16015,18 +17093,36 @@ export type TimeFieldProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -16163,11 +17259,9 @@ export type TimeFieldProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -16267,6 +17361,10 @@ export type TimeFieldProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -16473,6 +17571,8 @@ export type ComboboxProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -16486,18 +17586,36 @@ export type ComboboxProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -16634,11 +17752,9 @@ export type ComboboxProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -16738,6 +17854,10 @@ export type ComboboxProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -16952,6 +18072,8 @@ export type CommandPaletteProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -16965,18 +18087,36 @@ export type CommandPaletteProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -17113,11 +18253,9 @@ export type CommandPaletteProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -17217,6 +18355,10 @@ export type CommandPaletteProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -17419,6 +18561,8 @@ export type SelectProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -17432,18 +18576,36 @@ export type SelectProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -17580,11 +18742,9 @@ export type SelectProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -17684,6 +18844,10 @@ export type SelectProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -17893,6 +19057,8 @@ export type SplitProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -17906,18 +19072,36 @@ export type SplitProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -18054,11 +19238,9 @@ export type SplitProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -18158,6 +19340,10 @@ export type SplitProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -18285,7 +19471,7 @@ export type SplitProps = {
 export type ListEstimateText = {
 	-- The field holding it.
 	field: string,
-	-- Its font's size (14), and a line's height (1.4 times that).
+	-- Its font's size (14), and a line's height (1.3 times that).
 	size: number?,
 	line: number?,
 	-- A narrow character's average width in ems (0.5); wide ones count an em.
@@ -18423,6 +19609,8 @@ export type ListProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -18436,18 +19624,36 @@ export type ListProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -18584,11 +19790,9 @@ export type ListProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -18688,6 +19892,10 @@ export type ListProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -18984,6 +20192,8 @@ export type LayerProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -18997,18 +20207,36 @@ export type LayerProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -19145,11 +20373,9 @@ export type LayerProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -19249,6 +20475,10 @@ export type LayerProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -19465,6 +20695,8 @@ export type ModalProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -19478,18 +20710,36 @@ export type ModalProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -19626,11 +20876,9 @@ export type ModalProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -19730,6 +20978,10 @@ export type ModalProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -19964,6 +21216,8 @@ export type PopoverProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -19977,18 +21231,36 @@ export type PopoverProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -20125,11 +21397,9 @@ export type PopoverProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -20229,6 +21499,10 @@ export type PopoverProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -20475,6 +21749,8 @@ export type MenuItemProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -20488,18 +21764,36 @@ export type MenuItemProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -20632,11 +21926,9 @@ export type MenuItemProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -20736,6 +22028,10 @@ export type MenuItemProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -20941,6 +22237,8 @@ export type SubmenuProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -20954,18 +22252,36 @@ export type SubmenuProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -21102,11 +22418,9 @@ export type SubmenuProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -21206,6 +22520,10 @@ export type SubmenuProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -21431,6 +22749,8 @@ export type WebViewProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -21444,18 +22764,36 @@ export type WebViewProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -21592,11 +22930,9 @@ export type WebViewProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -21693,6 +23029,10 @@ export type WebViewProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -21799,6 +23139,20 @@ export type WebViewProps = {
 	-- page's scripts can't post. Elsewhere the channel stays in the
 	-- page's world and the scripts don't run (`web.isolated` is false).
 	isolated: (boolean | { string | { source: string, all_frames: boolean? } })?,
+	-- "platform" (the default) or "ladybird" where the host was built with
+	-- it; a page whose engine is missing shows a placeholder.
+	engine: ("platform" | "ladybird")?,
+	-- Keep each page's icon in `web.favicon`, as a browser's tab shows it.
+	favicons: boolean?,
+	-- Scripts run in each page before its own: in every frame, or the top
+	-- one alone with `main_frame_only`.
+	scripts: { string | { source: string, main_frame_only: boolean? } }?,
+	-- Schemes the app serves (`myapp = function(request) … end`, for
+	-- `myapp://…`): each request answered at once, nil failing it as a
+	-- network error does. Any page in the view can ask (an `<img>`, a
+	-- `fetch`): a scheme that does more than read checks
+	-- `main_document_url`.
+	schemes: { [string]: (request: WebSchemeRequest) -> WebSchemeResponse? }?,
 	[number]: never,
 	-- A `ui.web()` controller, so the page outlives the node; the options
 	-- above make one otherwise.
@@ -21817,6 +23171,8 @@ export type WebViewProps = {
 	on_message: ((value: any, origin: string, main_frame: boolean, frame: number) -> ...unknown)?,
 	on_error: ((url: string, err: string) -> ...unknown)?,
 	on_new_window: ((url: string) -> ...unknown)?,
+	-- A page was visited (a navigation finished), with its title then.
+	on_visit: ((url: string, title: string) -> ...unknown)?,
 	-- A download the page started: save it (`d:save_to`, `d:ask`) or
 	-- not. Without this, none is saved.
 	on_download: ((d: Download) -> ...unknown)?,
@@ -21932,6 +23288,8 @@ export type TerminalProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -21945,18 +23303,36 @@ export type TerminalProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -22093,11 +23469,9 @@ export type TerminalProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -22197,6 +23571,10 @@ export type TerminalProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -22394,6 +23772,8 @@ export type GpuViewProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -22407,18 +23787,36 @@ export type GpuViewProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -22555,11 +23953,494 @@ export type GpuViewProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
+	-- The pointer selects the text in it and everything it holds, as on a
+	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
+	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
+	selectable: Props_selectable,
+	-- A selectable node's highlight and selected-text colours (CSS
+	-- `::selection`), over the theme's `$selection` and `$selection.text`
+	-- tokens; a state or function follows.
+	selection_color: Props_selection_color,
+	selected_text_color: Props_selected_text_color,
+	selection_radius: Props_selection_radius,
+	-- Shown over it while the pointer rests on it (after 300 ms; at once
+	-- within a second of another): text in the theme's look, or a node of
+	-- the app's own. Above it, centred, unless `tooltip_placement` says.
+	tooltip: Props_tooltip,
+	tooltip_placement: Props_tooltip_placement,
+	-- A hover card the pointer can move into and click in: it stays while
+	-- the pointer is over the node or the card.
+	tooltip_interactive: Props_tooltip_interactive,
+	-- Milliseconds the pointer rests before it shows (300; once one
+	-- shows, the next shows at once). Keyboard focus shows it too.
+	tooltip_delay: Props_tooltip_delay,
+	-- A condition (true disables), or the styles it shows while disabled.
+	disabled: Props_disabled,
+	-- Internal, subject to change: whether it looks disabled (a control is
+	-- dimmed while disabled unless it styles itself). `false` keeps it as it
+	-- is; a state or function decides as it changes (a sending button stays
+	-- disabled but keeps its ink). It stays disabled to input and assistive
+	-- technology either way.
+	dim: Props_dim,
+	hover: Props_hover,
+	active: Props_active,
+	focus: Props_focus,
+	-- Its descendants' `queries` read its size, as CSS's `container-type`.
+	-- Its content doesn't size its width: give it one, a percentage or
+	-- `grow`, or let its parent stretch it.
+	container: Props_container,
+	-- Styles while the container above is within bounds, as CSS
+	-- `@container` rules, in order (the last that holds wins): `{ {
+	-- min_width = 900, style = { hidden = false } } }`. They follow its size
+	-- as layout changes it, in that frame, without running the script.
+	queries: Props_queries,
+	-- Size animation ("height", "width", "size"; `true` is "height") or
+	-- position animation ("position"). A `layout_id` node mounting as
+	-- another with the same id unmounts (or while it is mounted) moves and
+	-- scales from that one's box.
+	layout: Props_layout,
+	layout_id: Props_layout_id,
+	layout_ease: Props_layout_ease,
+	-- Milliseconds.
+	layout_duration: Props_layout_duration,
+	layout_enter: Props_layout_enter,
+	layout_clip: Props_layout_clip,
+	-- The content shows through the bitmap's alpha: `mask = bitmap`, or
+	-- `{ bitmap, w = …, h = …, x = …, y = …, sweep = … }`.
+	mask: Props_mask,
+	bg_shader: Props_bg_shader,
+	-- Up to four vec4s: lists of numbers, or colors (0 to 1).
+	shader_params: Props_shader_params,
+	-- The subtree, cached as a layer, composites through it: each pixel of
+	-- the box passes through its `layer` function.
+	layer_shader: Props_layer_shader,
+	-- Up to four vec4s: lists of numbers, or colors (0 to 1).
+	layer_params: Props_layer_params,
+	-- How many points past the box the layer shader paints (a glow, a ripple): cut by the clips around the node, not its own.
+	layer_bleed: Props_layer_bleed,
+	-- How many points past the box and bleed its `zgx_backdrop(p)` reads.
+	layer_reach: Props_layer_reach,
+	-- The engine steps the layer shader's time on the frame clock while the node shows and it's not reduced motion: no script per step.
+	layer_clock: Props_layer_clock,
+	-- The same for a `bg_shader`'s time.
+	shader_clock: Props_shader_clock,
+	-- While false: no layer shader, no layer, no clock.
+	layer_on: Props_layer_on,
+	-- Events.
+	on_click: Props_on_click,
+	-- What plays on the `ui` bus as it's activated (a press, Enter or --@audio
+	-- Space, assistive technology's), before `on_click` (zgx-script's --@audio
+	-- `audio` feature). --@audio
+	sound: Props_sound, --@audio
+	-- Primary pointer down and up.
+	on_press: Props_on_press,
+	on_release: Props_on_release,
+	-- The middle (or another extra) button pressed and released on it: a
+	-- browser tab closes on it, a link opens in the background.
+	on_aux_click: Props_on_aux_click,
+	-- The primary button clicked twice on one spot, as the DOM's `dblclick`.
+	on_double_click: Props_on_double_click,
+	-- Back or forward on the platform's gesture over it (a trackpad's swipe
+	-- between pages, where nothing under the fingers scrolls that way).
+	on_navigate: Props_on_navigate,
+	-- A two-finger swipe over it, step by step: tracked here, not by the
+	-- platform (with it, three fingers still reach `on_navigate`).
+	on_swipe: Props_on_swipe,
+	-- On a `selectable` region: what a copy out of it (⌘C, the Edit menu,
+	-- its context menu) puts on the clipboard. Handed the selection's text
+	-- and HTML and, for each text node it spans in order, the id of the
+	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
+	-- for the selection's own.
+	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
+	-- Files dropped on it from outside the window (Finder, Explorer): the
+	-- innermost node with one takes them.
+	on_file_drop: Props_on_file_drop,
+	-- Files dragged from outside the window come over it (true), then
+	-- leave, are dropped or the drag ends (false).
+	on_file_hover: Props_on_file_hover,
+	on_hover: Props_on_hover,
+	on_pointer_move: Props_on_pointer_move,
+	-- It took the pointer's lock (`el:lock_pointer()`: true) or lost it
+	-- (false): let go, Escape, the window losing focus, or another took it.
+	on_pointer_lock: Props_on_pointer_lock,
+	-- Return true to consume the key.
+	on_key: Props_on_key,
+	on_key_up: Props_on_key_up,
+	on_focus: Props_on_focus,
+	on_blur: Props_on_blur,
+	-- Return true to take the gesture from the scroll views around it.
+	on_wheel: Props_on_wheel,
+	on_pinch: Props_on_pinch,
+	-- Its zoom, bound to this state: Control-wheel or a pinch over it zooms it (0.25 to 5).
+	zoomable: Props_zoomable,
+	on_mount: Props_on_mount,
+	-- When layout gives it a new size, and at its first layout.
+	on_resize: Props_on_resize,
+	-- When any of it comes into view or all of it leaves (inside every
+	-- clip and scroll viewport above it), and at its first layout: for
+	-- building what only matters on screen. Told once a frame, before
+	-- paint, as an IntersectionObserver: a handler in the same frame reads
+	-- the frame before's; an element's `x`, `y`, `width` and `height` are
+	-- read fresh.
+	on_visible: Props_on_visible,
+	-- With `on_visible`: in view once any of it comes within this many
+	-- points of showing (an IntersectionObserver's `rootMargin`), to build
+	-- what is about to scroll in before it does.
+	visible_margin: Props_visible_margin,
+	-- Drag and drop within the window. Payloads are what `on_drag`
+	-- returns: the script's own plain values, so they are `any` here.
+	-- A source: `on_drag` returns the payload once the pointer moves 4
+	-- points; `drag_preview` builds what follows the pointer.
+	on_drag: Props_on_drag,
+	drag_preview: Props_drag_preview,
+	-- Where the preview goes: its point `drag_preview_anchor` (fractions
+	-- of its size, `{ 0.5, 0 }` its top middle) `drag_preview_offset`
+	-- points from the pointer. `{ 0.5, 0 }` and `{ 0, 16 }` hang it below
+	-- the pointer, leaving what the drag is over in view; without either,
+	-- it keeps the grab point under the pointer.
+	drag_preview_anchor: Props_drag_preview_anchor,
+	drag_preview_offset: Props_drag_preview_offset,
+	-- The preview drawn in the window while the pointer is over it, so
+	-- what it shows can ease and move; past the window, in one of its own.
+	drag_preview_in_window: Props_drag_preview_in_window,
+	-- On the source as its drag starts and as the pointer moves.
+	on_drag_move: Props_on_drag_move,
+	on_drag_end: Props_on_drag_end,
+	-- What the drag carries to other apps as it leaves the window (macOS):
+	-- Finder takes files, Mail text, a browser links.
+	drag_export: Props_drag_export,
+	-- Released outside every window of the app (macOS): a tab torn off its
+	-- window. `grab_x`/`grab_y` are where the source was held.
+	on_drag_outside: Props_on_drag_outside,
+	-- The drag moves its window instead, with no preview (macOS): a
+	-- window's only tab. Dropped on another window's destination it drops
+	-- there; elsewhere the window stays where it was let go.
+	drag_moves_window: Props_drag_moves_window,
+	-- A destination: `drop_when` filters payloads (default: all).
+	drop_when: Props_drop_when,
+	on_drag_over: Props_on_drag_over,
+	on_drag_leave: Props_on_drag_leave,
+	on_drop: Props_on_drop,
+	-- Spring-loading: an accepted drag has rested on it for the system's
+	-- delay (0.5 s by default), or Space was pressed. Open what it stands
+	-- for (show a tab); return `false` to decline. Once per stay.
+	on_drag_spring: Props_on_drag_spring,
+	-- A secondary click (control-click on macOS) shows the returned
+	-- `menu_item`s, `submenu`s and separators as a menu at the pointer;
+	-- returning nil (or nothing) shows none.
+	context_menu: Props_context_menu,
+	-- The context menu panel's look: bg, rounded, p, gap, backdrop_blur,
+	-- border, shadow, w, …
+	context_menu_style: Props_context_menu_style,
+	-- Open the context menu under the node, from its left edge (a tab's),
+	-- rather than at the pointer.
+	context_menu_below: Props_context_menu_below,
+	-- Internal, subject to change: kept saying whether its context menu
+	-- shows (true as it opens; false as it closes, however it does: Escape,
+	-- a pick, a click outside, Tab, the window losing focus). Written false,
+	-- the menu closes: a floating panel hides while the menu shows.
+	context_menu_open: Props_context_menu_open,
+	[number]: never,
+	view: string,
+	label: string?,
+}
+-- The name the host registered with `zgx_script::host_view`.
+export type HostViewProps = {
+	-- Size and position.
+	w: Props_w,
+	h: Props_h,
+	size: Props_size,
+	min_w: Props_min_w,
+	max_w: Props_max_w,
+	min_h: Props_min_h,
+	max_h: Props_max_h,
+	w_full: Props_w_full,
+	h_full: Props_h_full,
+	aspect: Props_aspect,
+	absolute: Props_absolute,
+	relative: Props_relative,
+	top: Props_top,
+	left: Props_left,
+	inset_start: Props_inset_start,
+	inset_end: Props_inset_end,
+	right: Props_right,
+	bottom: Props_bottom,
+	-- Spacing.
+	p: Props_p,
+	px: Props_px,
+	py: Props_py,
+	pt: Props_pt,
+	pr: Props_pr,
+	pb: Props_pb,
+	pl: Props_pl,
+	ps: Props_ps,
+	pe: Props_pe,
+	m: Props_m,
+	mx: Props_mx,
+	my: Props_my,
+	mt: Props_mt,
+	mr: Props_mr,
+	mb: Props_mb,
+	ml: Props_ml,
+	ms: Props_ms,
+	me: Props_me,
+	gap: Props_gap,
+	gap_x: Props_gap_x,
+	gap_y: Props_gap_y,
+	-- Flex and grid.
+	direction: Props_direction,
+	dir: Props_dir,
+	grow: Props_grow,
+	shrink: Props_shrink,
+	basis: Props_basis,
+	flex_wrap: Props_flex_wrap,
+	wrap_reverse: Props_wrap_reverse,
+	items: Props_items,
+	justify: Props_justify,
+	self: Props_self,
+	content: Props_content,
+	grid: Props_grid,
+	display: Props_display,
+	cols: Props_cols,
+	rows: Props_rows,
+	areas: Props_areas,
+	flow: Props_flow,
+	area: Props_area,
+	grid_column: Props_grid_column,
+	grid_row: Props_grid_row,
+	col_start: Props_col_start,
+	row_start: Props_row_start,
+	col_span: Props_col_span,
+	row_span: Props_row_span,
+	col_span_full: Props_col_span_full,
+	row_span_full: Props_row_span_full,
+	overflow: Props_overflow,
+	overflow_x: Props_overflow_x,
+	overflow_y: Props_overflow_y,
+	z: Props_z,
+	-- Inside a scroll view, hold this far below its top as it scrolls past,
+	-- inside the parent (CSS's `position: sticky` with `top`).
+	sticky_top: Props_sticky_top,
+	hidden: Props_hidden,
+	invisible: Props_invisible,
+	-- Paint.
+	bg: Props_bg,
+	gradient: Props_gradient,
+	radial: Props_radial,
+	mask_gradient: Props_mask_gradient,
+	mask_radial: Props_mask_radial,
+	text_gradient: Props_text_gradient,
+	text_radial: Props_text_radial,
+	color: Props_color,
+	bg_image: Props_bg_image,
+	bg_fit: Props_bg_fit,
+	rounded: Props_rounded,
+	corners: Props_corners,
+	rounded_tl: Props_rounded_tl,
+	rounded_tr: Props_rounded_tr,
+	rounded_br: Props_rounded_br,
+	rounded_bl: Props_rounded_bl,
+	border: Props_border,
+	border_sides: Props_border_sides,
+	border_color: Props_border_color,
+	border_over: Props_border_over,
+	-- A function may return nil: a solid border.
+	border_dash: Props_border_dash,
+	border_style: Props_border_style,
+	outline: Props_outline,
+	outline_color: Props_outline_color,
+	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
+	outline_style: Props_outline_style,
+	outline_dash: Props_outline_dash,
+	shadow: Props_shadow,
+	text_shadow: Props_text_shadow,
+	drop_shadow: Props_drop_shadow,
+	inset_shadow: Props_inset_shadow,
+	opacity: Props_opacity,
+	brightness: Props_brightness,
+	contrast: Props_contrast,
+	saturate: Props_saturate,
+	hue_rotate: Props_hue_rotate,
+	sepia: Props_sepia,
+	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
+	blend: Props_blend,
+	isolation: Props_isolation,
+	blur: Props_blur,
+	backdrop_blur: Props_backdrop_blur,
+	fade: Props_fade,
+	fade_x: Props_fade_x,
+	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
+	fade_overflow: Props_fade_overflow,
+	snap: Props_snap,
+	zoom: Props_zoom,
+	zoom_fixed: Props_zoom_fixed,
+	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
+	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
+	layer: Props_layer,
+	object_position: Props_object_position,
+	fit: Props_fit,
+	image_rendering: Props_image_rendering,
+	slice: Props_slice,
+	tint: Props_tint,
+	decode: Props_decode,
+	dither: Props_dither,
+	characters: Props_characters,
+	cursor: Props_cursor,
+	-- Text.
+	text_size: Props_text_size,
+	weight: Props_weight,
+	bold: Props_bold,
+	italic: Props_italic,
+	align: Props_align,
+	font: Props_font,
+	wrap: Props_wrap,
+	truncate: Props_truncate,
+	lines: Props_lines,
+	line_height: Props_line_height,
+	letter_spacing: Props_letter_spacing,
+	-- Tabular figures: every digit the same width.
+	tabular: Props_tabular,
+	-- OpenType features (CSS's `font-feature-settings`): "ss01 cv02=3 liga=0",
+	-- a tag on, or `tag=value` (0 off). Replaces `tabular`: give "tnum" here too.
+	font_features: Props_font_features,
+	-- Underlined text (inherited, as CSS's `text-decoration`), and how far
+	-- below the baseline the line sits.
+	underline: Props_underline,
+	underline_offset: Props_underline_offset,
+	-- The language its text is in (HTML's `lang`, a BCP 47 tag: "ja",
+	-- "zh-TW"), inherited: Han characters take its fonts (a Chinese quote's
+	-- in a Japanese app), over the app's locale and a line's kana, and
+	-- assistive technology reads it in that language.
+	lang: Props_lang,
+	-- Its rounded box, where it is each frame, read by layer shaders asking
+	-- for this tag (`ui.layer_shader(src, { geometry = "tag" })`).
+	geometry: Props_geometry,
+	-- Transforms: after layout, about `origin` (fractions of the node).
+	x: Props_x,
+	y: Props_y,
+	scale: Props_scale,
+	scale_x: Props_scale_x,
+	scale_y: Props_scale_y,
+	rotate: Props_rotate,
+	skew: Props_skew,
+	skew_x: Props_skew_x,
+	skew_y: Props_skew_y,
+	rotate_x: Props_rotate_x,
+	rotate_y: Props_rotate_y,
+	perspective: Props_perspective,
+	origin: Props_origin,
+	-- The subtree's theme: a theme's name (`"zgx-light"`), or tokens to
+	-- override (`{ accent = "#e5484d" }`, with `theme = name` to start from).
+	theme: Props_theme,
+	-- Values the components and rows built in this subtree read with
+	-- `ui.use_context(name)`, as React's context gives them: a state, a
+	-- table, a function. Nearer ones win.
+	provide: Props_provide,
+	-- Identity, for selectors, refs and animations.
+	id: Props_id,
+	-- Space-separated class names.
+	class: Props_class,
+	-- Styles chosen from a `ui.variants` definition: `button { tone =
+	-- "ghost" }`, or the recipe itself for its defaults. The element's own
+	-- properties win over them.
+	variants: Props_variants,
+	ref: Props_ref,
+	focusable: Props_focusable,
+	-- `false`: a press on it (or anything inside it) leaves focus where it
+	-- is, as the web's `mousedown` with `preventDefault()`; its clicks still
+	-- come. A list hanging from a field: its rows and tabs take clicks, the
+	-- field keeping the keys and its caret.
+	focus_on_press: Props_focus_on_press,
+	-- While focus is in it, every key goes to what is focused: no shortcut
+	-- or menu item takes one (a field recording a shortcut). As focus
+	-- leaves, shortcuts work again.
+	capture_keys: Props_capture_keys,
+	-- What assistive technology takes it for (ARIA's `role`), instead of
+	-- what it is: a clickable row as an "option", a row of buttons as a
+	-- "toolbar". It keeps what it does.
+	role: Props_role,
+	-- A section title of this level, 1 to 6 (`h1`…`h6`): screen readers
+	-- list headings and move between them.
+	heading: Props_heading,
+	-- Internal, subject to change: a tree item's depth, 1 for the top
+	-- (`aria-level`), as virtualised rows are flat siblings a reader can't
+	-- infer it from. A state or function is followed: a row moved into
+	-- another branch is read at its new depth without a rebuild.
+	level: Props_level,
+	-- Whether this option, tab or item is the chosen one (`aria-selected`).
+	selected: Props_selected,
+	-- Whether a switch, checkbox or radio of the app's own is on
+	-- (`aria-checked`), and whether what a control opens shows
+	-- (`aria-expanded`): a custom disclosure's.
+	checked: Props_checked,
+	expanded: Props_expanded,
+	-- Whether a toggle button of the app's own is pressed (`aria-pressed`):
+	-- a toolbar's bold. It reads as a toggle button with its state.
+	pressed: Props_pressed,
+	-- Announce changes to the text in it (`aria-live`): a count, a "Sent"
+	-- note, a message arriving.
+	live: Props_live,
+	-- Read after its name, as a hint (`aria-description`); a state or a
+	-- function follows what it says (a sheet grabber's "expand" or "collapse").
+	description: Props_description,
+	-- What it reads as besides its name (`aria-valuetext`): a slider's value
+	-- in words, or any element's, as a Settings row's detail.
+	value_text: Props_value_text,
+	-- What is wrong with its value (`aria-invalid`), followed: nil while it
+	-- is fine. Assistive technology hears it with the field.
+	error: Props_error,
+	-- Left out of the accessibility tree with what it holds (`aria-hidden`):
+	-- decoration, or what is said elsewhere.
+	aria_hidden: Props_aria_hidden,
+	-- While it shows, assistive technology reads it alone, not what lies behind
+	-- it (aria-modal): a sheet or dialog the app builds itself.
+	aria_modal: Props_aria_modal,
+	-- One Tab stop for the focusable things inside; the arrows along this
+	-- axis (and Home, End) move among them, as ARIA's composite widgets
+	-- behave. `role = "listbox"` is vertical, "toolbar" and "tablist"
+	-- horizontal, without asking.
+	focus_group: Props_focus_group,
+	-- A press on it (or on what inside takes no input) moves the window; a
+	-- double click zooms it. Buttons and inputs inside keep their clicks.
+	-- CSS pointer-events: "none" (or false) lets the pointer through to what
+	-- is under the node (presses, hover, the wheel, drops, a native view);
+	-- descendants with handlers still take it. A state or function follows.
+	pointer_events: Props_pointer_events,
+	-- "target": while `x`, `y`, `scale`, `rotate` or `opacity` animate
+	-- (`ui.tween`, `ui.spring`, `anime`) or a layout animation moves it, it and what
+	-- it holds take clicks and hover where they're going, not where they
+	-- show. "shown" (the default) hits where it shows.
+	hit: Props_hit,
+	window_drag: Props_window_drag,
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
+	hook: Props_hook,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -22659,6 +24540,10 @@ export type GpuViewProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -22748,10 +24633,9 @@ export type GpuViewProps = {
 	-- the menu closes: a floating panel hides while the menu shows.
 	context_menu_open: Props_context_menu_open,
 	[number]: never,
-	view: string,
-	label: string?,
+	name: string,
 }
--- `from`: only what that plugin (by name) contributes.
+-- `from`: only what that script (by name) contributes.
 export type SlotProps = {
 	-- Size and position.
 	w: Props_w,
@@ -22857,6 +24741,8 @@ export type SlotProps = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -22870,18 +24756,36 @@ export type SlotProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -23018,11 +24922,9 @@ export type SlotProps = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -23122,6 +25024,10 @@ export type SlotProps = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -23214,7 +25120,7 @@ export type SlotProps = {
 	context: unknown?,
 	from: string?,
 }
--- What a plugin targets: an element by its `id` (`"#save"`), declared hook
+-- What a script targets: an element by its `id` (`"#save"`), declared hook
 -- (`"hook:toolbar.save"`) or class (`".session-row"`). An app's own
 -- definitions (`zgx types`) name every one it declares, for an editor to
 -- offer.
@@ -23229,40 +25135,90 @@ export type HookChain = string
 export type Selector = { __zgx_selector: never }
 -- `ui.override`'s table.
 export type ModuleOverride = {
-	-- The app's module: "@app/components/card".
+	-- The root script's module: "@app/components/card".
 	module: string,
-	-- The plugin's replacement, relative to the plugin: "./card".
+	-- The replacement, relative to the script: "./card".
 	with: string,
 }
--- A plugin's node at an element of the app's, by `target` (`"#save"`,
+-- A script's node at an element, by `target` (`"#save"`,
 -- `"hook:toolbar.save"`, `".session-row"`, `"#sidebar >> .session-row"`,
--- `ui.selector('role:button "Save"')`): before it,
--- after it, or in its place (replacing takes `Capability::Override`).
+-- `ui.selector('role:button "Save"')`): before it, after it, or in its
+-- place. The app's elements and what other owners added are targets;
+-- what this script added is not.
 export type HookContribution = {
 	target: HookTarget | HookChain | Selector,
 	before: Node?,
 	after: Node?,
 	replace: Node?,
+	-- The element's first child, its own children kept.
+	prepend: Node?,
+	-- The element's last child, its own children kept.
+	append: Node?,
+	-- `true`: the element isn't built at all; as the removal
+	-- goes (the script reloads without it), it is built fresh.
+	remove: boolean?,
+	-- The element inside what this makes of it: given `el`, a
+	-- node standing for the element, it returns a node holding `el`. Run
+	-- once, as a component is; wraps stack by `priority`, the lowest
+	-- innermost, and the element keeps its state as they come and go (the
+	-- first owner wrapping builds the interface again, once).
+	wrap: ((el: Node) -> Node)?,
+	-- Where it goes among what other owners add at its target:
+	-- lower first (default 0), then by script, then as each added. A whole
+	-- number.
+	priority: number?,
 }
--- A plugin's functions over an element of the app's, by `target`: each
--- takes the prop's value as it is and returns it changed, run again when
--- what it reads changes (it takes `Capability::Override`). A tooltip's text
--- passes through as the element is built.
+-- A handler as a filter sees it: the element's own (`original`, called
+-- with what it should be given) and what the handler was called with.
+export type HandlerFilter = (original: (...any) -> any, ...any) -> any
+-- What a script does to an element's props, by `target`: a function takes
+-- the prop's value as it is and returns it changed, run again when what it
+-- reads changes; a value (or a state, followed) sets it. Any style filters
+-- (`bg = "$accent"`, `p = function(p) return p * 2 end`, or several as
+-- `style = { … }`), as do its classes and its handlers. A tooltip's text
+-- and the classes pass through as the element is built.
 export type HookFilter = {
 	target: HookTarget | HookChain | Selector,
-	text: ((text: string) -> string)?,
-	label: ((label: string?) -> string?)?,
-	hidden: ((hidden: boolean) -> boolean)?,
-	disabled: ((disabled: boolean) -> boolean)?,
-	tooltip: ((tooltip: string) -> string)?,
-	items: ((items: { any }) -> { any })?,
+	text: (string | (text: string) -> string)?,
+	label: (string | (label: string?) -> string?)?,
+	hidden: (boolean | State<boolean> | (hidden: boolean) -> boolean)?,
+	disabled: (boolean | State<boolean> | (disabled: boolean) -> boolean)?,
+	tooltip: (string | (tooltip: string) -> string)?,
+	items: ({ any } | (items: { any }) -> { any })?,
 	-- Its children's ids (a position, from 1, for one without): those it
 	-- returns go first, in that order, the rest after them.
 	order: ((ids: { string | number }) -> { string | number })?,
+	-- Its classes, one string of names ("card selected").
+	class: (string | (classes: string) -> string)?,
+	-- Its styles, each a value or a function of the element's.
+	style: { [string]: any }?,
+	on_click: HandlerFilter?,
+	on_press: HandlerFilter?,
+	on_release: HandlerFilter?,
+	on_aux_click: HandlerFilter?,
+	on_double_click: HandlerFilter?,
+	on_pointer_lock: HandlerFilter?,
+	on_navigate: HandlerFilter?,
+	on_file_drop: HandlerFilter?,
+	on_file_hover: HandlerFilter?,
+	on_hover: HandlerFilter?,
+	on_pointer_move: HandlerFilter?,
+	on_key: HandlerFilter?,
+	on_key_up: HandlerFilter?,
+	on_focus: HandlerFilter?,
+	on_blur: HandlerFilter?,
+	on_wheel: HandlerFilter?,
+	on_pinch: HandlerFilter?,
+	-- A style by its name (`bg`, `p`, `opacity`…), as `style`'s.
+	[string]: any,
+	-- Where the filter goes among other owners' at its target
+	-- (as `ui.contribute`'s `priority`).
+	priority: number?,
 }
 -- How `ui.each` rows slide when the list moves them: `true` (a spring,
 -- bounce .1 over 400 ms), an ease, `{ duration, ease }`, `{ bounce,
--- duration }` or `{ spring = anime.spring {...} }`.
+-- duration }` or `{ spring = anime.spring {...} }`. `animate` may also be
+-- a function returning one, asked at each change (nil: the rows jump).
 export type Motion = boolean | Easing | { duration: number?, ease: Easing?, bounce: number?, spring: AnimeEase? }
 -- `ui.each`'s options; the rest style the box the rows lay out in.
 export type EachOptions = {
@@ -23370,6 +25326,8 @@ export type EachOptions = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -23383,18 +25341,36 @@ export type EachOptions = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -23531,11 +25507,9 @@ export type EachOptions = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -23635,6 +25609,10 @@ export type EachOptions = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -23727,7 +25705,7 @@ export type EachOptions = {
 	-- A row's identity: rows keep their state as the list reorders. The
 	-- item is `any`, as `build`'s is.
 	key: ((item: any) -> string | number)?,
-	animate: Motion?,
+	animate: (Motion | () -> Motion?)?,
 	-- anime.js parameters played on rows that come and go.
 	enter: ElementParams?,
 	exit: ElementParams?,
@@ -23847,6 +25825,8 @@ export type PresenceOptions = {
 	outline: Props_outline,
 	outline_color: Props_outline_color,
 	outline_offset: Props_outline_offset,
+	outline_inner: Props_outline_inner,
+	outline_inner_color: Props_outline_inner_color,
 	outline_style: Props_outline_style,
 	outline_dash: Props_outline_dash,
 	shadow: Props_shadow,
@@ -23860,18 +25840,36 @@ export type PresenceOptions = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
+	isolation: Props_isolation,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
 	fade: Props_fade,
 	fade_x: Props_fade_x,
 	fade_sides: Props_fade_sides,
+	fade_insets: Props_fade_insets,
+	fade_insets_x: Props_fade_insets_x,
 	fade_overflow: Props_fade_overflow,
 	snap: Props_snap,
 	zoom: Props_zoom,
 	zoom_fixed: Props_zoom_fixed,
 	clip_inset: Props_clip_inset,
+	clip_inset_percent: Props_clip_inset_percent,
 	clip_feather: Props_clip_feather,
+	corner_curve: Props_corner_curve,
+	bg_clip: Props_bg_clip,
+	bg_origin: Props_bg_origin,
+	bg_size: Props_bg_size,
+	bg_position: Props_bg_position,
+	bg_repeat: Props_bg_repeat,
+	bg_attachment: Props_bg_attachment,
+	bg_layers: Props_bg_layers,
+	border_image: Props_border_image,
+	border_image_slice: Props_border_image_slice,
+	border_image_width: Props_border_image_width,
+	border_image_repeat: Props_border_image_repeat,
 	layer: Props_layer,
 	object_position: Props_object_position,
 	fit: Props_fit,
@@ -24008,11 +26006,9 @@ export type PresenceOptions = {
 	-- show. "shown" (the default) hits where it shows.
 	hit: Props_hit,
 	window_drag: Props_window_drag,
-	-- A hook plugins target (`ui.contribute { target = "hook:name" }`):
-	-- a stable point the app declares. `false` keeps every plugin off the
-	-- element (a password field, a destructive confirm), as `private` does.
+	-- A hook scripts target (`ui.contribute { target = "hook:name" }`):
+	-- a stable point the app declares.
 	hook: Props_hook,
-	private: Props_private,
 	-- The pointer selects the text in it and everything it holds, as on a
 	-- web page (CSS `user-select: text`): drag, double/triple press, Shift,
 	-- ⌘A / Ctrl+A, ⌘C / Ctrl+C. `false` keeps a part out. Off unless set.
@@ -24112,6 +26108,10 @@ export type PresenceOptions = {
 	-- element it is in (`false` for none); returns `{ text, html, types }`, or nil
 	-- for the selection's own.
 	on_copy: Props_on_copy,
+	-- Asked before a link in its subtree's text opens (a click on an
+	-- `href`, the Open Link menu item), told the URL: false leaves it
+	-- unopened (the app opens it itself, or not at all).
+	on_link_open: Props_on_link_open,
 	-- Files dropped on it from outside the window (Finder, Explorer): the
 	-- innermost node with one takes them.
 	on_file_drop: Props_on_file_drop,
@@ -24316,6 +26316,13 @@ declare ui: {
 	-- Call `fn` once, after `ms` milliseconds (0: before the next frame is drawn); returns a
 	-- function that cancels it.
 	after: (ms: number, fn: () -> ()) -> () -> (),
+	-- How smoothly the app's frames came: `measure` runs `fn` and records
+	-- for `window_ms` (1000) after it, as the web's rAF measures a switch;
+	-- `begin` records until `finish` (a gesture), 30 s at most.
+	frames: {
+		measure: (fn: () -> (), opts: { window_ms: number? }?) -> Promise<FrameSample>,
+		begin: () -> FrameMeasure,
+	},
 	column: (props: ContainerProps?) -> Node,
 	row: (props: ContainerProps?) -> Node,
 	div: (props: ContainerProps?) -> Node,
@@ -24351,6 +26358,8 @@ declare ui: {
 	terminal: (props: TerminalProps) -> Node,
 	-- The host's GPU view (a 3D scene of its own), filling the node.
 	gpu_view: (props: GpuViewProps) -> Node,
+	-- A view the host made in Rust, mounted in this tree under its popups.
+	host_view: (props: HostViewProps) -> Node,
 	-- The session for `id`, started the first time; `ui.term(id)` without
 	-- options only looks it up.
 	term: (id: string, opts: TermOptions?) -> Term,
@@ -24359,7 +26368,7 @@ declare ui: {
 	-- "Ctrl+Shift+Z" elsewhere (`cmd` is Command on macOS, Control
 	-- elsewhere); a lone modifier ("cmd") as itself, "⌘" or "Ctrl".
 	shortcut_text: (keys: string) -> string,
-	-- The id of the command (the app's or a plugin's) holding a shortcut
+	-- The id of the command (any script's) holding a shortcut
 	-- now, `Shift+Cmd+J` or `cmd+shift+j` alike; nil if none.
 	shortcut_owner: (keys: string) -> string?,
 	window: WindowApi,
@@ -24427,31 +26436,28 @@ declare ui: {
 	-- What `build` makes of the value, entering and exiting as it changes;
 	-- nil shows nothing. The value is `any`, as `each`'s item is.
 	presence: (value: string | Readable<unknown> | (() -> unknown), build: (value: any) -> Node, opts: PresenceOptions?) -> Node,
-	-- Controls no plugin reaches or covers (tool approval, sign-in): drawn and
-	-- hit over all a plugin opens, in the room this holds in flow. The app's
-	-- own script alone makes one.
-	decision: (props: Merge<ContainerProps, { key: string, label: string? }>) -> Node,
-	-- A region no plugin reaches, filters or draws over (a Settings page), but
-	-- for its `plugin_page`s. The app's own script alone makes one.
-	sealed: (props: Merge<ContainerProps, { key: string?, label: string? }>) -> Node,
-	-- In a `sealed` region: that plugin's own page, what it gives
-	-- `ui.contribute("plugin_page", …)`, kept to this box.
-	plugin_page: (props: Merge<Props, { plugin: string }>) -> Node,
-	-- Where plugins' contributions to `name` go.
-	-- A plugin extension point. `context` reaches what is contributed to
+	-- `node`, moved with its nodes and state rather than built again when
+	-- a rebuild takes it out and mounts the same `key` elsewhere before the
+	-- next frame (a wrapper coming or going around it, a panel moving to
+	-- another column); a key not mounted again by then goes as any removal
+	-- does. One mount per key at a time.
+	portable: (key: string, node: Node) -> Node,
+	-- Where scripts' contributions to `name` go: an extension point.
+	-- Deprecated: a named element is one already (`ui.column { id =
+	-- "sidebar" }`, which `ui.contribute { target = "#sidebar", append =
+	-- node }` reaches). `context` reaches what is contributed to
 	-- it: a contributed component gets it as `props.slot` (one component,
 	-- an instance per slot: a panel per pane).
 	slot: (name: string, props: SlotProps?) -> Node,
 	contribute: ((name: string, node: Node) -> ()) & ((HookContribution) -> ()),
-	-- A plugin's target by role or name, as written (`'role:button "Save"'`):
+	-- A target by role or name, as written (`'role:button "Save"'`):
 	-- the app's internals, which may change with its next version.
 	selector: (text: string) -> Selector,
-	-- A plugin's filter over an element of the app's (`HookFilter`).
+	-- A script's filter over an element of the root script's (`HookFilter`).
 	filter: (HookFilter) -> (),
-	-- From a plugin: one of the app's `@app/…` modules replaced by the
-	-- plugin's (`with`, one of its own files), which runs as the app's own
-	-- code. Needs `Capability::Override(module)` or `("*")`: a trust grant.
-	-- The replacement reaches the original as `@app-original/…`.
+	-- One of the root script's `@app/…` modules replaced by the script's
+	-- (`with`, one of its own files), which runs in its place. The
+	-- replacement reaches the original as `@app-original/…`.
 	override: (ModuleOverride) -> (),
 	-- The script's (or module's) state for `key`, kept across reloads.
 	state: <T>(key: string, initial: T) -> State<T>,
@@ -24525,6 +26531,16 @@ declare ui: {
 	-- A host function's value, now (`ScriptHost::function`): a read of data the
 	-- host keeps, so large data is never copied into the script whole.
 	call_sync: (name: string, arg: unknown?) -> any,
+	-- A native module the app loaded (`ScriptHost::load_module`), as a table
+	-- of its functions, each called with its own arguments:
+	-- `ui.module("words").count(text)`. `zgx types` gives each module the
+	-- app's `zgx.json` names its own type here. The app's own scripts only.
+	module: (name: string) -> any,
+	-- A native module's line highlighter (`zgx_module::Host::highlighter`;
+	-- unstable), for a textarea's `highlight`: called with no script between,
+	-- its kinds coloured as `colours` says (`{ keyword = "$accent" }`). The
+	-- app's own scripts only.
+	highlighter: (name: string, colours: { [string]: string }?) -> any,
 	-- Call a host action for its result (`ScriptHost::async_action`; a
 	-- plain action settles at once with nil): a promise of what it returns.
 	call: (name: string, arg: unknown?) -> Promise,
@@ -24536,9 +26552,7 @@ declare ui: {
 	-- made it goes, and what it raises uncaught is reported once.
 	async: <A...>(f: (A...) -> ()) -> (A...) -> (),
 	-- Actions the app's script defines, called as a Rust host's are
-	-- (`ui.invoke(name, arg)`, `ui.action(name, arg)`), by the app and by
-	-- the plugins it exposes them to (zgx.json's `expose.actions`). A plugin
-	-- defines none.
+	-- (`ui.invoke(name, arg)`, `ui.action(name, arg)`), by every script.
 	actions: (actions: { [string]: (arg: any) -> () }) -> (),
 	-- Where the app is, as React Router keeps it: named routes with
 	-- `:params`, history, the platform's back and forward input, and deep
@@ -24574,8 +26588,7 @@ declare ui: {
 	-- connector, as `useWebSocket`: messages to `on_message`, `send` queued
 	-- while it is not open and sent in order once it is, opened again after
 	-- a growing wait when it ends. `url` may be a function: a state it
-	-- reads changing opens it again. Closed with its owner; a plugin needs
-	-- the host's grant.
+	-- reads changing opens it again. Closed with its owner.
 	socket: (url: string | () -> string, opts: SocketOptions?) -> Socket,
 	-- A promise settled after `ms`, to await in a task (a retry's wait).
 	sleep: (ms: number) -> Promise<nil>,
@@ -24607,7 +26620,7 @@ declare ui: {
 	-- selection, to put back later; nil if nothing has focus.
 	focus_snapshot: () -> FocusSnapshot?,
 	-- An HTTP request through the host's transport (`ScriptHost::fetcher`):
-	-- a promise of a `Response`. A plugin needs the host's grant.
+	-- a promise of a `Response`.
 	fetch: (url: string, opts: FetchOptions?) -> Promise<Response>,
 	-- The clipboard's text (nil if it holds none), and putting text on it;
 	-- its HTML (a browser's or word processor's copy; nil if it holds
@@ -24616,15 +26629,41 @@ declare ui: {
 	-- image is decoded and encoded off the main thread. `write` takes
 	-- `{ text, html?, types? }` too: HTML and types of the app's own beside
 	-- the text in one change, which `read_type` reads back (a web page's
-	-- copy's types too, in Chrome, Edge and Electron apps).
+	-- copy's types too, in Chrome, Edge and Electron apps). With `image`
+	-- (a PNG's bytes) too, the image goes beside them in the same change,
+	-- and `write` is a promise (Windows' copy decodes it off the main
+	-- thread).
 	clipboard: {
 		read: () -> string?,
-		write: (content: string | { text: string, html: string?, types: { [string]: string }? }) -> boolean,
+		write: ((content: string | { text: string, html: string?, types: { [string]: string }? }) -> boolean)
+			& ((content: { text: string, html: string?, types: { [string]: string }?, image: string }) -> Promise<boolean>),
 		read_type: (mime: string) -> string?,
 		read_html: () -> string?,
 		write_html: (text: string, html: string) -> boolean,
 		read_image: () -> Promise<Bitmap?>,
 		write_image: (image: Bitmap) -> Promise<boolean>,
+	},
+	-- The window's find bar (Command-F, Control-F elsewhere) from an app's
+	-- own menu or toolbar: `current` counts from 1.
+	find_in_page: {
+		open: () -> boolean,
+		close: () -> (),
+		find: (query: string) -> (),
+		use_selection: () -> boolean,
+		next: () -> (),
+		previous: () -> (),
+		status: () -> { open: boolean, query: string, count: number, done: boolean, current: number? },
+		set_enabled: (on: boolean) -> (),
+	},
+	-- The text a person selected in the window's selectable text (a field's
+	-- is `el:selection()`), as its menus copy it.
+	text_selection: {
+		text: () -> string,
+		html: () -> string,
+		has: () -> boolean,
+		clear: () -> (),
+		select_all: (el: Element) -> boolean,
+		look_up: () -> boolean,
 	},
 	-- The files the user picks: a promise of a list of `File` (empty if
 	-- they cancel).
@@ -24657,7 +26696,7 @@ declare ui: {
 	-- parts: await each part before the next.
 	write_file: (file: File | string, data: string | { base64: string }, opts: { append: boolean? }?) -> Promise<nil>,
 	-- A TrueType or OpenType font file (a path from the script's directory,
-	-- a plugin's inside it, or a File the user picked), or a font's bytes in
+	-- or a File the user picked), or a font's bytes in
 	-- base64 (`{ base64 = … }`), added to every window's text: a promise of
 	-- the family names it holds, which `font` then names. Text in those
 	-- families lays out and draws again in it.
@@ -24671,7 +26710,6 @@ declare ui: {
 	-- Files and URLs the system asks the app to open (a file opened with it,
 	-- a link to it, a second launch's), the launch's included: the files
 	-- are the user's choice, as a dialog's are (`ui.read_file` takes them).
-	-- The app's only: a plugin's is an error.
 	on_open: (handler: (e: { files: { File }, urls: { string } }) -> ()) -> (),
 	-- `T` comes from the state's `set`, so a literal fits a state of a
 	-- union (`ui.set(density, "compact")` for `"comfortable" | "compact"`)
@@ -24716,6 +26754,18 @@ declare ui: {
 	-- A toast in the window's corner: it goes after `duration` ms (5000;
 	-- 7000 a warning; an error stays), or at its ×. Returns its id.
 	toast: (opts: ToastOptions) -> number,
+	-- The controls on screen, in document order with popups and modals last
+	-- (a plain group, a text, a scroll view or a table's rows are not
+	-- controls). Nothing is built until you ask. `{}` where the host gave
+	-- no window.
+	controls: (opts: ControlsOptions?) -> { Control },
+	-- Presses and releases the primary button at the middle of the control
+	-- `handle` names, as `zgx inspect click` does. False, doing nothing,
+	-- for a handle whose control is gone, hidden or covered.
+	press: (handle: number) -> boolean,
+	-- The text a control (`ui.controls`' `handle`) shows, a word apart, at most
+	-- `cap` (400) characters; "" once it is gone. A dialog's, for a notice.
+	text_of: (handle: number, cap: number?) -> string,
 	dismiss_toast: (id: number) -> (),
 	-- JSON: `encode(value, { pretty = true })` writes what state could hold
 	-- (lists as arrays, tables as objects, `ui.null` as null); `decode(text)`
@@ -24730,17 +26780,27 @@ declare ui: {
 	json: {
 		encode: (value: any, opts: { pretty: boolean? }?) -> string,
 		decode: (text: string) -> any,
+		-- The JSON `text` read-only (`JsonData`), its parts made as they are
+		-- read: a document handed to `ui.state` or a list whole is never
+		-- made into tables. `load` reads a file, found as `require` finds a
+		-- module ("./feed.json"; `.json` when it has no extension).
+		data: (text: string) -> JsonData,
+		load: (path: string) -> JsonData,
 	},
 	-- `n` formatted, as `Intl.NumberFormat` would: `ui.number(1234.5)` is
 	-- "1,234.50", `{ style = "percent" }` takes a fraction (0.05 is "5%"),
 	-- `{ notation = "compact" }` gives "1.2K", `{ sign = "always" }` "+3".
 	number: (n: number, opts: NumberOptions?) -> string,
 	path: () -> Path,
-	linear: (x1: number, y1: number, x2: number, y2: number, colors: { read [number]: Color }) -> Brush,
+	linear: (x1: number, y1: number, x2: number, y2: number, colors: { read [number]: Color }, opts: GradientOptions?) -> Brush,
 	-- `draw` as a canvas would show it, as a PNG in base64, with no window:
 	-- `width * scale` by `height * scale` pixels, `x`, `y` at its top left.
 	-- (nil with `file`; a `RenderedFile` with `file` and `append`.)
 	render_canvas: (draw: (c: Canvas, w: number, h: number) -> (), opts: RenderCanvasOptions) -> Promise<any>,
+	-- The points `text` takes in `style` (a canvas text's options: size,
+	-- font, weight, italic, tabular, line_height, letter_spacing), wrapped
+	-- at `max_w` if given, as the app lays text out; nothing is mounted.
+	measure_text: (text: string, style: MeasureTextStyle?) -> { w: number, h: number },
 	-- Out from (`cx`, `cy`) to radius `r` (`ry` down, for an ellipse), the
 	-- last colour past it; `transform` ({ a, b, c, d, e, f }) maps it after.
 	radial: (cx: number, cy: number, r: number, colors: { read [number]: Color }, opts: GradientOptions?) -> Brush,
@@ -25636,7 +27696,7 @@ declare audio: {
 	play: (sound: Sound, opts: PlayOptions?) -> Voice,
 	-- For `sound =`: `f` chooses the sound as the control is activated.
 	choose: (f: () -> Sound | SoundWith | false | nil) -> SoundChoice,
-	-- A plugin's `audio.bus()` is its own bus, the only one it reaches.
+	-- A bus by name: "master", "ui", "music", "world" or one added.
 	bus: (name: string?) -> Bus?,
 	-- Under `master` unless `parent` says.
 	add_bus: (name: string, opts: { parent: string? }?) -> Bus,

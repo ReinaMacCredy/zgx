@@ -561,6 +561,107 @@ fn drop_shadows_follow_the_alpha_of_what_casts_them() {
         assert_eq!(p, before, "direct={direct}");
     }
 }
+/// A blurred layer's drop shadow lies where an unblurred one's would, moved
+/// from the layer's box, not from its blurred content's (which reaches past
+/// it): CSS's `blur(4px) drop-shadow(0 60px 0 …)` is as wide as the image's
+/// opaque half, softened by the blur alone.
+#[test]
+fn a_blurred_layers_drop_shadow_lies_under_its_box() {
+    let _gpu_fixture = gpu_fixture();
+    let half = Arc::new(
+        zgx::image::ImageData::new(
+            4,
+            1,
+            vec![
+                255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        )
+        .unwrap(),
+    );
+    for (direct, mut gpu) in renderers() {
+        let mut scene = scene();
+        let image = scene.append(
+            scene.root(),
+            NodeKind::Image(half.clone()),
+            Style {
+                width: Some(80.),
+                height: Some(40.),
+                ..Default::default()
+            },
+        );
+        scene.set_transform(image, Transform { x: 40., y: 20. });
+        scene.set_filter_blur(image, 4.);
+        scene.set_drop_shadow(
+            image,
+            Some(DropShadow {
+                offset: Transform { x: 0., y: 60. },
+                blur: 0.,
+                color: Color(0, 255, 0, 255),
+            }),
+        );
+        let (_, p) = render(&mut gpu, &mut scene);
+        // Its middle green; its left edge (x 40) soft, half there; three
+        // deviations past it, all but nothing. (Moved from the blurred
+        // content's bounds, it reached 12 points further left and up.)
+        assert!(pixel(&p, 60, 100)[1] > 240, "direct={direct}");
+        let edge = pixel(&p, 40, 100)[3];
+        assert!((90..170).contains(&edge), "direct={direct}: edge {edge}");
+        assert!(pixel(&p, 28, 100)[3] < 8, "direct={direct}: past its edge");
+        // Its top (y 80) half there, and above it (past the image's own
+        // blur, all but gone by y 72), nothing.
+        let top = pixel(&p, 60, 80)[3];
+        assert!((90..170).contains(&top), "direct={direct}: top {top}");
+        assert!(pixel(&p, 60, 70)[3] < 8, "direct={direct}: above its top");
+    }
+}
+
+/// A drop shadow lies on whole device pixels from what casts it, its offset
+/// rounded down as Chrome's is: 3 points at 1.25x are 3 pixels, not 3.75
+/// (a column a quarter covered before it), and -3 are -4.
+#[test]
+fn a_drop_shadows_offset_rounds_down_to_device_pixels() {
+    let _gpu_fixture = gpu_fixture();
+    let scale = 1.25;
+    let side = (SIZE as f32 * scale) as u32;
+    for (direct, mut gpu) in renderers() {
+        for (offset, from) in [(3., 53), (-3., 46)] {
+            let mut scene = scene();
+            scene.set_pixel_scale(scale);
+            // A 40-point square 40 points in: pixels 50 to 100 across.
+            let caster = rect(&mut scene, 40., 20., (40., 40.), RED);
+            scene.set_drop_shadow(
+                caster,
+                Some(DropShadow {
+                    offset: Transform { x: offset, y: 60. },
+                    blur: 0.,
+                    color: Color(0, 255, 0, 255),
+                }),
+            );
+            gpu.resize(side, side);
+            gpu.set_scale_factor(scale);
+            scene.flush();
+            gpu.render(&scene, &[Rect::new(0., 0., SIZE as f32, SIZE as f32)])
+                .unwrap();
+            let p = gpu.readback().unwrap();
+            // Rows 100 to 150 are the shadow's, across 50 pixels from `from`.
+            let row: Vec<u8> = (from - 2..from + 53)
+                .map(|x| p[((120 * side + x) * 4 + 1) as usize])
+                .collect();
+            let expected: Vec<u8> = (from - 2..from + 53)
+                .map(|x| match (from..from + 50).contains(&x) {
+                    true => 255,
+                    false => 0,
+                })
+                .collect();
+            // Within 2 of it: Direct3D 11 leaves 1 past an edge on a pixel.
+            let near = row.iter().zip(&expected).all(|(a, e)| a.abs_diff(*e) <= 2);
+            assert!(
+                near,
+                "direct={direct}, offset {offset}: {row:?}, not {expected:?}"
+            );
+        }
+    }
+}
 
 /// A drop-shadowed caster half out of its clip, then, in one frame, its
 /// child resized (its ink worked out again) and the caster moved wholly out
@@ -775,4 +876,102 @@ fn a_layer_drawn_again_for_the_budget_draws_its_blurred_layers_first() {
             "direct={direct}: {centre:?}"
         );
     }
+}
+
+/// A text in a half opaque layer (a disabled field) is drawn on the row it
+/// is outside one, as Chrome's: its place in the layer's points, a
+/// subtraction, was 8.399998 for 8.4, 10.499997 pixels at 1.25x, and
+/// rounded a row above the window's 79.5 until text rows were rounded as a
+/// LayoutUnit is (`device_pixel`).
+#[test]
+fn a_text_on_a_half_pixel_keeps_its_row() {
+    let _gpu = gpu_fixture();
+    const GEIST: &[u8] = include_bytes!("fonts/GeistVariable-subset.ttf");
+    let scale = 1.25;
+    let (w, h) = (300, 125);
+    let first_ink = |top: f32, opacity: f32| -> usize {
+        let mut gpu = GpuRenderer::new(w, h).unwrap();
+        gpu.set_scale_factor(scale);
+        zgx_gpu::text::FontData::new(GEIST.to_vec())
+            .unwrap()
+            .install(&mut gpu.text_system().borrow_mut());
+        let mut scene = Scene::new(240., 100.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Overlay));
+        scene.set_pixel_scale(scale);
+        gpu.install_text(&mut scene);
+        scene.append(
+            scene.root(),
+            NodeKind::Rect(Color(255, 255, 255, 255)),
+            Style {
+                width: Some(240.),
+                height: Some(100.),
+                ..Default::default()
+            },
+        );
+        let field = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Overlay),
+            Style {
+                width: Some(220.),
+                height: Some(38.4),
+                ..Default::default()
+            },
+        );
+        scene.set_transform(field, Transform { x: 8.8, y: top });
+        scene.set_effects(
+            field,
+            Effects {
+                opacity,
+                ..Default::default()
+            },
+        );
+        scene.append(
+            field,
+            NodeKind::Rect(Color(240, 240, 240, 255)),
+            Style {
+                width: Some(220.),
+                height: Some(38.4),
+                ..Default::default()
+            },
+        );
+        let text = scene.append(
+            field,
+            NodeKind::Text {
+                text: "Disabled".into(),
+                font_size: 16.,
+                color: Color(0, 0, 0, 255),
+            },
+            Style {
+                width: Some(200.),
+                ..Default::default()
+            },
+        );
+        scene.set_transform(text, Transform { x: 9.6, y: 8.4 });
+        scene.set_font(
+            text,
+            zgx::text_layout::FontStyle {
+                family: zgx::text_layout::FontFamily::Named("Geist".into()),
+                ..Default::default()
+            },
+        );
+        let d = scene.flush().damage;
+        gpu.render(&scene, &d).unwrap();
+        let pixels = gpu.readback().unwrap();
+        (0..h as usize)
+            .find(|&y| (20..250).any(|x| pixels[(y * w as usize + x) * 4] < 200))
+            .expect("the text's ink")
+    };
+    // The layer on whole pixels a pixel apart, the text 10.5 pixels into
+    // it: some take the subtraction's loss.
+    let rows: Vec<(usize, usize)> = (0..20)
+        .map(|k| {
+            let top = 40. + k as f32 * 0.8;
+            (first_ink(top, 0.5), first_ink(top, 1.))
+        })
+        .collect();
+    let off: Vec<_> = rows
+        .iter()
+        .filter(|(layer, window)| layer != window)
+        .collect();
+    assert!(off.is_empty(), "rows in a layer and out of one: {off:?}");
 }

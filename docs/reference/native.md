@@ -7,6 +7,7 @@ ui.webview(props: WebViewProps) -> Node
 ui.web(opts: WebOptions?) -> Web
 ui.web(id: string, opts: WebOptions?) -> Web
 ui.terminal(props: TerminalProps) -> Node
+ui.host_view(props: HostViewProps) -> Node
 ui.term(id: string, opts: TermOptions?) -> Term
 ui.command(opts: CommandOptions) -> ()
 ```
@@ -17,11 +18,12 @@ ui.command(opts: CommandOptions) -> ()
 | `web` | a page's controller, usable before and after its view mounts. `ui.web(opts)` makes a page for this run; `ui.web(id, opts)` returns the host's page for `id`, made with `opts` the first time, kept across reloads until `web:close()` |
 | `terminal` | shows a session (`term = ui.term(id)`) |
 | `term` | the session for `id`, started the first time with `opts`; later calls return the same session, their handlers replacing the previous run's |
+| `host_view` | a view the host made in Rust, registered by name with `zgx_script::host_view(name, || View)` and shown where `ui.host_view { name = … }` puts it. It mounts in the script's tree, so it lays out and clips like any element (give it `w`, `h`, or let it grow) and sits under the script's popups, dialogs and layers, which a view composed beside the script's can't. `make` runs each time the element mounts; a name nothing registered shows an empty box |
 | `command` | an app command: the host shows it as a menu item (`ScriptHost::commands`) and runs it when chosen, its key working wherever focus is |
 
 ## Web view options
 
-`ui.webview` takes these, `ui.web` the first eight, and any [property](properties.md) and [event](events.md):
+`ui.webview` takes these, `ui.web` the first twelve, and any [property](properties.md) and [event](events.md):
 
 | Option | Type | Default | |
 | --- | --- | --- | --- |
@@ -33,6 +35,10 @@ ui.command(opts: CommandOptions) -> ()
 | `new_windows` | `boolean` | `true` | `window.open` and `target=_blank` reach `on_new_window` (and open nothing) |
 | `accelerated` | `boolean` | `true` | Linux only (macOS and Windows ignore it): `false` paints the page on the CPU and uploads only what each frame changed, far cheaper for a page that animates a little, but draws no `backdrop-filter` and flattens 3D transforms ([what it saves](../native-surfaces.md#what-a-linux-page-frame-costs)) |
 | `isolated` | `boolean` or `{ string }` | `false` | macOS: the app's side of the page in a JavaScript world of its own (a `WKContentWorld`). These scripts, run at document start before the page's own (in the top frame; in every frame, iframes too, for one given as `{ source = …, all_frames = true }`, which finds `window.zgx` there), `run`, `eval` and `window.zgx` see the page's DOM but none of its globals; the page's own scripts find no `window.zgx` (nor `window.webkit.messageHandlers.zgx`), so they can't post to `on_message` nor hook what the app's scripts use. Elsewhere (WebKitGTK, WebView2) the channel stays in the page's world and the scripts don't run: `web.isolated` says which |
+| `engine` | `string` | `"platform"` | `"ladybird"`: the page runs in Ladybird where the desktop host has it (zgx-desktop's `ladybird` feature), a placeholder where not ([Ladybird pages](../ladybird.md)) |
+| `favicons` | `boolean` | `false` | keep each page's icon in `web.favicon` (a bitmap), as a browser's tab shows it; none on macOS, whose WebKit doesn't give it |
+| `scripts` | `{ string \| { source, main_frame_only } }` | none | scripts run in each page before its own: in every frame, or the top one alone with `main_frame_only` |
+| `schemes` | `{ [string]: (request) -> response? }` | none | schemes the app serves: `myapp = function(r) … end` answers each `myapp://…` request at once with `{ status, headers, body }` (`status` 200 unless given), nil failing it as a network error does. `r` is `{ url, main_document_url, method, headers, body }`. Any page in the view can ask (an `<img>`, a `fetch` from a site it shows): a scheme that does more than read checks `main_document_url` |
 | `web` | `Web` | a page for the node | a controller, so the page outlives the node (a tab switched away and back) |
 | `src` | `Reactive<string>` | none | the URL; the page navigates when it changes |
 | `html`, `base_url` | `string`, `string?` | none | a page from markup, loaded once |
@@ -43,10 +49,11 @@ ui.command(opts: CommandOptions) -> ()
 | `on_error` | `(url: string, err: string) -> ()` | none | a navigation failed, or the page's process ended (`url` empty) |
 | `on_new_window` | `(url: string) -> ()` | none | |
 | `on_dialog` | `(d: PageDialog) -> ()` | none | the page's `alert`, `confirm` and `prompt`, for the app to answer in place of the window's own dialog: `d.kind` (`"alert"`, `"confirm"` or `"prompt"`), `d.message`, `d.default_text` (a prompt's) and `d.origin` (the asking frame's, as `on_message`'s); answer once with `d:ok(text?)` (a prompt's text) or `d:cancel()` (a confirm false, a prompt null), now or later: the page's script waits until then. A handler that raises cancels it at once; one collected unanswered is cancelled. Without `on_dialog` the window shows its own. macOS; elsewhere the platform's dialogs show |
-| `on_choose_files` | `(f: FileChooser) -> ()` | none | the page's file inputs (`<input type=file>`), for the app to answer in place of the window's file dialog: `f.multiple`, `f.folder` (a `webkitdirectory` input); answer once with `f:choose(files)` (a file the user picked, from `ui.open_files` or a folder's `file`, a folder the script holds, or a list of them; the first alone where the input takes one) or `f:cancel()`, now or later. Needs the Files grant. A handler that raises cancels it at once; one collected unanswered is cancelled. Without `on_choose_files` the window's file dialog asks the person |
-| `on_download` | `(d: Download) -> ()` | none | a download the page started (a `download` link, an attachment): `d.url`, `d.final_url` (where it ends up after redirects, the response's URL; `d.url` where the host can't tell), `d.name` (as the page or its server suggests it), `d.mime` and `d.size` (its length in bytes as the server said it, nil where it said none), read before it is answered; save it with `d:save_to(file, opts?)` (a file the user picked, from `ui.save_file`) or `d:ask(opts?)` (the save dialog suggesting `d.name`: a promise of the file saved to, or nil), or `d:cancel()`. Internal, subject to change: `d:save_temp(opts?)` saves it with no dialog in the folder the host names for downloads (`ScriptHost::download_dir`; it raises until one is named), under `d.name` made unique, and gives a promise of the file once it is whole, readable like a picked one, or nil if it stopped; the browser's own request and cookies fetch it, on macOS, Windows and Linux alike (zgx-dom has no web view, so no such path). `opts` takes `on_progress(received, total)` and `on_finish(ok, err)`; for `d:save_temp`, `on_progress` returning `false` stops the download, removes its partial file, and it ends as one stopped: `on_finish(false, "cancelled")` and the promise gives nil. All three need the Files grant. Without `on_download`, and for a `d` never answered, nothing is saved: a page never starts a download into the user's folders without the app deciding |
+| `on_choose_files` | `(f: FileChooser) -> ()` | none | the page's file inputs (`<input type=file>`), for the app to answer in place of the window's file dialog: `f.multiple`, `f.folder` (a `webkitdirectory` input); answer once with `f:choose(files)` (a file the user picked, from `ui.open_files` or a folder's `file`, a folder the script holds, or a list of them; the first alone where the input takes one) or `f:cancel()`, now or later. A handler that raises cancels it at once; one collected unanswered is cancelled. Without `on_choose_files` the window's file dialog asks the person |
+| `on_visit` | `(url: string, title: string) -> ()` | none | a page was visited: each finished navigation, with the title it had then, on every engine (what a history records; later titles come to `on_title`) |
+| `on_download` | `(d: Download) -> ()` | none | a download the page started (a `download` link, an attachment): `d.url`, `d.final_url` (where it ends up after redirects, the response's URL; `d.url` where the host can't tell), `d.name` (as the page or its server suggests it), `d.mime` and `d.size` (its length in bytes as the server said it, nil where it said none), read before it is answered; save it with `d:save_to(file, opts?)` (a file the user picked, from `ui.save_file`) or `d:ask(opts?)` (the save dialog suggesting `d.name`: a promise of the file saved to, or nil), or `d:cancel()`. Internal, subject to change: `d:save_temp(opts?)` saves it with no dialog in the folder the host names for downloads (`ScriptHost::download_dir`; it raises until one is named), under `d.name` made unique, and gives a promise of the file once it is whole, readable like a picked one, or nil if it stopped; the browser's own request and cookies fetch it, on macOS, Windows and Linux alike (zgx-dom has no web view, so no such path). `opts` takes `on_progress(received, total)` and `on_finish(ok, err)`; for `d:save_temp`, `on_progress` returning `false` stops the download, removes its partial file, and it ends as one stopped: `on_finish(false, "cancelled")` and the promise gives nil. Without `on_download`, and for a `d` never answered, nothing is saved: a page never starts a download into the user's folders without the app deciding |
 
-A `Web` controller's `url`, `title`, `loading`, `progress`, `can_go_back`, `can_go_forward`, `focused`, `error`, `isolated` (the `isolated` option holds: macOS), `full_screen` (an element of the page is full screen: on macOS in WebKit's window over the screen, on Windows and Linux filling the node, which an app grows to show it so) and `pointer` (`{ x, y }` in points while the pointer is over the page, else nil) are tracked like state: a text or computed reading them follows the page. Its methods: `load(url)`, `html(html, base_url?)`, `back()`, `forward()`, `reload()`, `stop()`, `focus()`, `blur()`, `devtools()`, `exit_full_screen()`, `zoom(z)`, `run(js)`, `scroll_chain({ up, down, left, right })` (the scrolls over the page that go on to the app under it, macOS: a page in a scroll view hands on, as a nested frame in a browser does, what it can't scroll itself, at an edge or with nothing to scroll; nil, none, the default), `eval(js, function(value, err) … end)` (the script's value as Luau data, or nil and the error), `eval_in(frame, js, function(value, err) … end)` (`eval` in the frame `on_message` named, a cross-origin iframe too, in the app's world when `isolated`; nil and why when that frame is gone, its page navigated, or it sent nothing; macOS), `decide_navigation(fn)` (each navigation is asked of `fn({ url, main_frame, kind, source_url })` before it starts, `kind` `"link"`, `"form"`, `"back_forward"`, `"reload"`, `"form_resubmission"` or `"other"`, a script's or a redirect's; `false` refuses it: a stored page whose links open in the browser and whose scripts can't navigate it), `clear_site_data(url)` (a promise of how many records went: everything the page's profile keeps for the url's site, its domain and those under it, for every web on the profile; open pages keep what they hold until they reload; on Windows, storage of the site's other subdomains stays), `snapshot(area?)` (a promise of the page's pixels as a bitmap, straight from its engine, not the window's frame: `"visible"`, the default, what the page shows; `"full_page"` the whole document, which macOS's WebKit can't, rejecting), `snapshot_png(rect?)` (a promise of what shows, or of the part `{ x, y, w, h }` in points from the page's top left, as a PNG in base64, encoded off the main thread; macOS), and `close()`.
+A `Web` controller's `url`, `title`, `loading`, `progress`, `can_go_back`, `can_go_forward`, `focused`, `error`, `isolated` (the `isolated` option holds: macOS), `full_screen` (an element of the page is full screen: on macOS in WebKit's window over the screen, on Windows and Linux filling the node, which an app grows to show it so), `pointer` (`{ x, y }` in points while the pointer is over the page, else nil), `favicon` (the page's icon as a bitmap, with `favicons = true`), `unresponsive` (its process stopped answering; not said on macOS or by Ladybird), `back_list` and `forward_list` (the pages back and forward from this one, nearest first, each `{ url, title }`) and `termination` (why its process last ended: `"crashed"`, `"out_of_memory"`, `"killed"` or `"unknown"`) are tracked like state: a text or computed reading them follows the page. Its methods: `load(url)`, `html(html, base_url?)`, `back()`, `forward()`, `go_to_history(n)` (`n` pages, -1 back), `reload()`, `print()` (the platform's print dialog, as the page's `window.print()`), `find(text, { backwards, case_sensitive }?)` (a browser's find bar: the next match selected and in view, wrapping, asking again stepping on; a promise of `{ found, matches }`, `matches` nil where the platform doesn't count), `clear_find()`, `set_navigation_policy(function(nav) … end)` (decides each navigation before it starts, answering at once, false cancelling it: `nav` is `{ url, main_frame, kind, source_url }`, `kind` one of `"link"`, `"form"`, `"back_forward"`, `"reload"`, `"form_again"`, `"other"`; nil lets every one go), `stop()`, `focus()`, `blur()`, `devtools()`, `exit_full_screen()`, `zoom(z)`, `run(js)`, `scroll_chain({ up, down, left, right })` (the scrolls over the page that go on to the app under it, macOS: a page in a scroll view hands on, as a nested frame in a browser does, what it can't scroll itself, at an edge or with nothing to scroll; nil, none, the default), `eval(js, function(value, err) … end)` (the script's value as Luau data, or nil and the error), `eval_in(frame, js, function(value, err) … end)` (`eval` in the frame `on_message` named, a cross-origin iframe too, in the app's world when `isolated`; nil and why when that frame is gone, its page navigated, or it sent nothing; macOS), `decide_navigation(fn)` (as `set_navigation_policy`, its `kind` for a form sent again `"form_resubmission"`), `clear_site_data(url)` (a promise of how many records went: everything the page's profile keeps for the url's site, its domain and those under it, for every web on the profile; open pages keep what they hold until they reload; on Windows, storage of the site's other subdomains stays), `edit(command)` (`"copy"`, `"cut"`, `"paste"`, `"select_all"`, `"undo"`, `"redo"`: a browser's Edit menu, through the system's clipboard; raises where the engine can't), `reload_ignoring_cache()` (Shift+reload), `snapshot(area?)` (a promise of the page's pixels as a bitmap, straight from its engine: `"visible"`, the default, what the page shows; `"full_page"` the whole document, which macOS's WebKit can't, rejecting), `snapshot_png(rect?)` (a promise of what shows, or of the part `{ x, y, w, h }` in points from the page's top left, as a PNG in base64, encoded off the main thread; macOS), and `close()`.
 
 ## Terminal options
 
@@ -106,7 +113,28 @@ ui.windows(list: State<{ any }>, build: (item: any) -> ItemWindow, opts: { key: 
 | `under_pointer` | `{ number }` | none | where it opens: its top-left this far up and left of the pointer, as `on_drag_outside`'s `{ e.grab_x, e.grab_y }`, so a tab torn off stays under the grab (macOS, Windows, X11) |
 | `min_width`, `min_height`, `max_width`, `max_height` | `number` | none | its smallest and largest size in points, each width with its height; the same for both makes a window of fixed size that window managers (Raycast, Rectangle) can still move, which they refuse for one that isn't resizable |
 | `visible` | `boolean` or `State<boolean>` | shown | false: made hidden, its content laid out and drawn meanwhile, and shown whole the moment it turns true (on Wayland, where a window appears as it first draws, its first frame is drawn as it shows: whole, with no blank frame, a frame's time later; on X11 its theme's background shows for the few milliseconds from its mapping to its first frame) |
+| `glass` | `boolean` or `{ material, plain }` | none | the desktop blurred behind it: `true` is the HUD material; `material` one of `hud`, `liquid`, `under_window_background`, `under_page_background`, `window_background`, `content_background`, `titlebar`, `header_view`, `sidebar`, `menu`, `popover`, `sheet`, `tool_tip`, `full_screen_ui`, `selection` (macOS's `NSVisualEffectMaterial`; elsewhere the nearest the platform has), `plain` the blur alone, with no tint or saturation of the platform's |
+| `decorations` | `boolean` | `true` | the platform's own frame and title bar |
+| `resizable` | `boolean` | `true` | whether the person can resize it |
+| `transparent` | `boolean` | `false` | see-through where nothing is drawn |
+| `shadow` | `boolean` | `true` | the platform's shadow around it |
+| `covers_display` | `boolean` | `false` | over the whole display, the menu bar and dock included |
+| `level` | `"normal"`, `"always_on_top"` | `"normal"` | where it sits among windows: `always_on_top` over every app's ordinary windows (macOS's floating level, Windows' topmost, where X11's window manager honours it) |
+| `macos`, `windows`, `linux` | a table of the keys above | none | that platform's own: each key it has replaces the window's on that platform, whole (a table such as `glass` isn't merged into); the keys it doesn't have stay the window's. A block holds window keys only, not `id`, `open` or another block, and every block is checked on every platform |
 | `[1]` | `Node` | required | its content |
+
+```lua
+-- Glass everywhere, the platform's own frame on macOS alone.
+ui.window {
+	id = "panel",
+	open = ui.state("panel", true),
+	glass = { material = "under_window_background", plain = true },
+	decorations = false,
+	macos = { decorations = true },
+	ui.text("Panel"),
+}
+return ui.text("main")
+```
 
 ```lua
 local settings = ui.state("settings", false)
@@ -294,8 +322,6 @@ Each platform shows them its own way, and needs the app to say who it is:
 | Windows | A toast, for the app's AppUserModelID: its `application_id` (`Application::application_id`, `zgx.json`'s `application_id`). Without one, `"unsupported"`. The first notification sets it as the process's AppUserModelID and registers it for the user, as an unpackaged app's toasts need: the key `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\<application_id>` with a `DisplayName` value, the executable's name, which the toast shows as its sender. Nothing else is written, and nothing needs administrator rights. | An overlay on the taskbar button (`ITaskbarList3::SetOverlayIcon`): a red disc with the count (`9+` past 99), a plain disc for text, described to screen readers as "3 unread" (or the text). |
 | Linux | The desktop's notification server (`org.freedesktop.Notifications` on the session bus); none running gets `"unsupported"`. | The count docks read from a launcher entry (Dash to Dock, KDE's task manager, Plank), matched to the app's desktop file (`Application::desktop_id`, else `application_id`). |
 
-A plugin can do neither: they are the app's.
-
 ```lua
 local unread = ui.state("unread", 0)
 local function arrived(from: string, text: string)
@@ -321,6 +347,22 @@ return ui.button {
 	end,
 }
 ```
+
+## Controls on screen
+
+```luau
+ui.controls(opts: { limit: number? }?) -> { Control }
+ui.press(handle: number) -> boolean
+ui.text_of(handle: number, cap: number?) -> string
+```
+
+`ui.controls()` lists what a person could use in the window that has the keys (the active one) as the accessibility tree has it: in document order, with popups, menus and modals last, each as `{ role, name, x, y, w, h, disabled, selected, checked, expanded, pressed, haspopup, focused, handle }`. `role` is ARIA's name for it (`"button"`, `"link"`, `"menuitem"`, `"tab"`, `"dialog"`…), `name` its accessible name or else its text, and the box is the part of it that shows, in the window's points. A plain group, a text, a scroll view or a table's rows and cells are left out, and so is what is hidden or has no box. `selected`, `checked`, `expanded` and `pressed` are nil where a control can't be (`checked` is a checkbox's, a radio's, a switch's or a checked or radio menu item's; `pressed` a toggle button's), and `haspopup` says what it opens (`"menu"`, `"dialog"`), else nil. A menu or a list box with a scroll view adds `scroll_offset` and `scroll_range` (points) and `at_start` and `at_end`, whether it rests at that end, with no further to go. `limit` stops the list there. Nothing is built until it is called, and it costs nothing in a frame that doesn't.
+
+`ui.press(handle)` presses and releases the primary button at the middle of the control `handle` names, through the window's input as `zgx inspect click` does. It is a script's press, not a person's: it neither grants activation nor uses a person's, so nothing it presses may lock the pointer (`el:lock_pointer()`), even just after a person pressed or typed. It returns false, doing nothing, for a handle whose control is gone, hidden or covered there by something else. While a handler is handling input (a click's `on_click`) it returns false, doing nothing: press from a command, a timer or a task.
+
+`ui.text_of(handle, cap)` is the text the control shows, its texts a word apart, at most `cap` characters (400 if not given), leaving out what is hidden from assistive technology or does not show: a dialog's, say, to send as a notice. `""` once the control is gone.
+
+A Rust host gives the window with `ScriptHost::window_controls(&ui)` (`zgx-run` does); without one they do nothing (`{}`, false and `""`).
 
 ## Example
 

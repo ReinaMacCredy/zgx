@@ -7,7 +7,7 @@ ui.image(props: ImageProps) -> Node
 ui.svg(props: SvgProps) -> Node
 ui.canvas(props: CanvasProps) -> Node
 ui.path() -> Path
-ui.linear(x1: number, y1: number, x2: number, y2: number, colors: { read [number]: Color }) -> Brush
+ui.linear(x1: number, y1: number, x2: number, y2: number, colors: { read [number]: Color }, opts: GradientOptions?) -> Brush
 ui.render_canvas(draw: (c: Canvas, w: number, h: number) -> (), opts: RenderCanvasOptions) -> Promise<string>
 ui.radial(cx: number, cy: number, r: number, colors: { read [number]: Color }, opts: GradientOptions?) -> Brush
 ui.conic(cx: number, cy: number, colors: { read [number]: Color }, opts: GradientOptions?) -> Brush
@@ -27,7 +27,7 @@ A PNG, JPEG or GIF (with zgx-gpu's `gif` feature, on by default), decoded once p
 | `on_load` | `function(size: { w, h })` | none | its picture's size in pixels, once known: a file's from its header, before it draws (nothing decoded); a remote one's once it has arrived. Once per `src` |
 | `on_error` | `function(why: string)` | none | why its picture can't be shown: a file gone (a sent picture deleted, a kept copy pruned) or not a picture, a remote one that failed (`"… didn't load: HTTP 503"`). Without it, a warning (`ScriptHost::warnings`), with the script line naming the file |
 
-A remote picture that fails (a dropped connection, a 5xx) is asked for again by itself while a node shows it: 5 seconds after, then doubling each time it fails in a row, up to 5 minutes. Its `fallback` shows meanwhile, and the picture replaces it once it comes. A plugin's request is its own, to the app's `fetch_policy` too: its failures and backoff hold up no one else showing the URL, and what comes is shared. An image whose remote `src` changes (a tile a program redraws, under a new URL each version) shows the picture it had until the new one arrives, never nothing between; with a `fallback`, the fallback shows meanwhile, as it did first.
+A remote picture that fails (a dropped connection, a 5xx) is asked for again by itself while a node shows it: 5 seconds after, then doubling each time it fails in a row, up to 5 minutes. Its `fallback` shows meanwhile, and the picture replaces it once it comes. An image whose remote `src` changes (a tile a program redraws, under a new URL each version) shows the picture it had until the new one arrives, never nothing between; with a `fallback`, the fallback shows meanwhile, as it did first.
 | `fit` | `"fill" \| "contain" \| "cover" \| "none" \| "scale_down"` | `"fill"` | how the pixels fill the box (CSS `object-fit`) |
 | `image_rendering` | `"auto" \| "pixelated"` | `"auto"` | how its pixels are sampled drawn larger or smaller (CSS's `image-rendering`): `"pixelated"`, each point the nearest pixel, its edges hard: pixel art, a magnified screenshot, a QR code. Inherited, as CSS's is: said on a box, the pictures in it take it |
 | `slice` | `{ top, right, bottom, left }` | none | the image drawn in nine pieces (a nine-patch, CSS's `border-image` with `fill`): insets into its pixels cut corners, edges and a middle, drawn as many points in from the box's edges; corners keep their size, edges stretch along their side, the middle both ways: a button's or a bubble's frame at any size. Edges wider than the box shrink together |
@@ -42,13 +42,13 @@ With `characters`, its `shader_params` reveal it: `{ { front, band, ragged }, { 
 
 ## svg
 
-An SVG, from a file or from markup, drawn as vectors at every scale; `tint` recolors it. In a box of other proportions than its own it is drawn whole and centred, keeping them (SVG's default `preserveAspectRatio`), so a wide mark in a square box is not squeezed.
+An SVG, from a file or from markup, drawn as vectors at every scale; `tint` recolors it. Its box is its viewport, as an `<img>`'s is in a page: its `viewBox` fits the box by its `preserveAspectRatio`, by default whole and centred, keeping its proportions, so a wide mark in a square box is not squeezed (`none` stretches it, `slice` fills and crops, `xMinYMin` and the rest align it). One with a size but no `viewBox` is stretched to the box.
 
 | Option | Type | Default | |
 | --- | --- | --- | --- |
 | `src` | `Reactive<string>` | `src` or `code` | a path; a state or function swaps it, and may return `"code:" .. markup` |
 | `code` | `string` | | SVG markup |
-| `tint` | `Reactive<Color>` | none | every painted pixel in this color, keeping its alpha (a state or function re-tints); `"currentColor"` takes the text color the node inherits, as CSS's does, so an icon follows its button's `color` and `hover` color |
+| `tint` | `Reactive<Color>` | none | every painted pixel in this color, keeping its alpha (a state or function re-tints); `"currentColor"` takes the text color the node inherits, as CSS's does, so an icon follows its button's `color` and `hover` color; an SVG that names `currentColor` paints it there and keeps its other colors (a two-tone icon), any other is painted in it whole |
 | `label` | `string` | `""` | its accessible name |
 | `w`, `h` | `Length` | the SVG's size | |
 
@@ -84,7 +84,7 @@ Text on a canvas is shaped and drawn as any text is: sharp at any zoom, in the t
 
 `paint` is a [color](properties.md) or a brush from `ui.linear(x1, y1, x2, y2, { colors })`, its colors spread evenly from (`x1`, `y1`) to (`x2`, `y2`). A color may name a theme token (`"$accent"`, `"$surface.raised"`), resolved in the canvas's theme while `draw` runs: the drawing follows it as it follows state, so a theme change draws it again. `ui.linear` called inside `draw` takes tokens too.
 
-`ui.radial(cx, cy, r, { colors }, opts?)` spreads its colors out from (`cx`, `cy`) to `r` away, the last one past it; `ui.conic(cx, cy, { colors }, opts?)` spreads them clockwise round (`cx`, `cy`), a full turn from `angle`. `opts`: `ry` (a radial one's radius down, for an ellipse; `r`), `angle` (where a conic one starts, degrees clockwise from +x as `arc`'s; 0), `transform` (`{ a, b, c, d, e, f }`, as SVG's `matrix`: x' = a x + c y + e, y' = b x + d y + f), which maps the gradient once placed, so a drawing that turns or mirrors its shapes by a matrix turns their gradients by the same one:
+`ui.radial(cx, cy, r, { colors }, opts?)` spreads its colors out from (`cx`, `cy`) to `r` away, the last one past it; `ui.conic(cx, cy, { colors }, opts?)` spreads them clockwise round (`cx`, `cy`), a full turn from `angle`. `opts`: `ry` (a radial one's radius down, for an ellipse; `r`), `angle` (where a conic one starts, degrees clockwise from +x as `arc`'s; 0), `transform` (`{ a, b, c, d, e, f }`, as SVG's `matrix`: x' = a x + c y + e, y' = b x + d y + f), which maps the gradient once placed, so a drawing that turns or mirrors its shapes by a matrix turns their gradients by the same one. `offsets` (`ui.linear(x1, y1, x2, y2, { colors }, { offsets = { 0, 0.8, 1 } })` takes it too) places each color where it lies along the gradient, 0 to 1 in order, in place of evenly:
 
 ```lua
 return ui.canvas {
@@ -98,7 +98,7 @@ return ui.canvas {
 }
 ```
 
-A path is built by chaining: `ui.path():move(x, y):line(x, y):quad(cx, cy, x, y):cubic(c1x, c1y, c2x, c2y, x, y):arc(cx, cy, r, start, sweep):close()`. `arc` angles are degrees, clockwise from +x. Once drawn, a path is fixed: it can be drawn again (make it once, outside `draw`), not extended. `:rect(x, y, w, h, r?)` and `:ellipse(x, y, w, h)` add a rounded rectangle or an ellipse as a closed subpath.
+A path is built by chaining: `ui.path():move(x, y):line(x, y):quad(cx, cy, x, y):cubic(c1x, c1y, c2x, c2y, x, y):arc(cx, cy, r, start, sweep):close()`. `arc` angles are degrees, clockwise from +x. Once drawn, a path is fixed: it can be drawn again (make it once, outside `draw`), not extended. `:rect(x, y, w, h, r?)` and `:ellipse(x, y, w, h)` add a rounded rectangle or an ellipse as a closed subpath. `:append(other)` adds another path's segments (fixing `other`, as drawing it would), and `:transform({ a, b, c, d, e, f })` maps every point, those added before too, by SVG's `matrix` (x' = a x + c y + e, y' = b x + d y + f) as the path is built, after any transform already given.
 
 A canvas whose drawing is only solid fills and strokes of rectangles (rounded or not), circles and lines along an axis (`c:rect`, `c:circle`, `c:line`, or a path that is just one `:rect` or `:ellipse`), and solid strokes of straight lines running one way across (`:move` then `:line`s whose x never turns back, as a sparkline's or a chart's, any joins and caps), is drawn by the GPU as those shapes: nothing is rasterized or uploaded, so redrawing it as a view pans or zooms, or as a sparkline's data ticks, costs its shapes alone. Anything else in it (curves, other ellipses, lines that turn back or crowd more than 32 points into a few widths, gradients, patterns, dashes, clips, images, shadows), or the canvas faded as a whole (`opacity` below 1, an edge fade), rasterizes it as before.
 
@@ -132,7 +132,7 @@ return ui.overlay {
 
 ### A drawing as a PNG: `ui.render_canvas`
 
-`ui.render_canvas(draw, { width, height, scale?, x?, y?, background? })` draws `draw(c, width, height)` as a canvas would, with the same `c`, and gives a promise of the picture as a PNG in base64: what an MCP image's `data` takes, or an export. It needs no canvas or window, so it works when no window shows (a plugin's window paused while the app is hidden, answering a tool). `c:measure_text` measures as on screen, in the system's fonts and the app's own (bundled with `Application::font`, or replaced since: `Platform::fonts`), and theme tokens resolve in the app's theme.
+`ui.render_canvas(draw, { width, height, scale?, x?, y?, background? })` draws `draw(c, width, height)` as a canvas would, with the same `c`, and gives a promise of the picture as a PNG in base64: what an MCP image's `data` takes, or an export. It needs no canvas or window, so it works when no window shows (a window paused while the app is hidden, answering a tool). `c:measure_text` measures as on screen, in the system's fonts and the app's own (bundled with `Application::font`, or replaced since: `Platform::fonts`), and theme tokens resolve in the app's theme.
 
 - **Size.** The picture is `width * scale` by `height * scale` pixels (`scale` is 1 if not given), up to 32 MiB of pixels. `x`, `y` (0) is the point of the drawing at its top left, so one frame of a board can be pictured alone.
 - **Background.** `background` is a color, transparent if not given.
@@ -163,7 +163,7 @@ Any node can show its content through a bitmap's alpha, have its box filled by a
 
 | | |
 | --- | --- |
-| `ui.bitmap(w, h, fn)` | `w` by `h` pixels (1 to 4096 a side), white, each with the alpha `fn(x, y)` returns (0 to 1). A `Bitmap` can also be a full-colour image (`ui.clipboard.read_image`'s); a mask reads only its alpha |
+| `ui.bitmap(w, h, fn)` | `w` by `h` pixels (1 to 4096 a side), white, each with the alpha `fn(x, y)` returns (0 to 1). A `Bitmap` can also be a full-colour image (`ui.clipboard.read_image`'s); a mask reads only its alpha. `b.w` and `b.h` are its size, `b:pixels()` its straight RGBA as a `buffer` (four bytes a pixel, row by row) |
 | `ui.decode_image(base64)` | a promise of the `Bitmap` in a PNG, JPEG or GIF's bytes, given in base64 (one a server or the host handed over: a picture kept in a database, a picture fetched as bytes), up to 64 MiB, decoded off the main thread as `ui.image` decodes a file (a PNG or JPEG keeps its bytes and decodes its pixels when shown, at the size shown). Show it with `ui.image { src = bitmap }`; keep it (in state, or a table) rather than decoding it again. Text that isn't base64, or bytes that aren't a picture, reject the promise (`kind` `"io"`) |
 | `mask = bitmap` or `mask = { bitmap, w = …, h = …, x = …, y = …, sweep = … }` | the content shows through the bitmap's alpha, drawn `w` by `h` (the bitmap's size) from (`x`, `y`), unsmoothed; `maskX` and `maskY` animate its place, and `sweep = { x, y, duration, frame_rate }` moves it by (`x`, `y`) every `duration` ms, over and over, on the engine's own clock (a text shimmer: no script, style pass or layout per step, only the masked node composites again; 4 steps a second while it doesn't show) |
 | `ui.shader(wgsl, { fps })` | a fill: the source defines `fn fill(input: FillInput) -> vec4<f32>` (straight alpha), reading `input.p` (points from the box's top left), `input.size`, `input.time` (seconds), `input.scale` (pixels per point) and `input.params` (four `vec4`s); `fps` caps how often time repaints it |

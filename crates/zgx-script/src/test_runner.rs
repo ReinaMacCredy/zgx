@@ -384,7 +384,7 @@ fn load(
         "mount",
         lua.create_function(move |_, path: Option<String>| {
             let path = dir.join(path.as_deref().unwrap_or("app.luau"));
-            // Its packages, what it exposes to plugins and its plugins, as
+            // Its packages and its scripts, as
             // `zgx run` gives them.
             let host = crate::app_config::read(&dir)
                 .map_err(|error| mlua::Error::runtime(format!("mount: {error}")))?;
@@ -1105,10 +1105,11 @@ mod tests {
         assert_eq!(
             hosts[0].0.limits,
             Limits {
-                memory: 16 << 20,
-                load: Duration::from_millis(250),
-                call: Duration::from_millis(40),
-                ..Limits::default()
+                memory: Some(16 << 20),
+                load: Some(Duration::from_millis(250)),
+                call: Some(Duration::from_millis(40)),
+                voices: None,
+                count_state: false,
             }
         );
         let _ = std::fs::remove_dir_all(&dir);

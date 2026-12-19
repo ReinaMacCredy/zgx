@@ -1,0 +1,78 @@
+# What the Zeron fork adds to zgx and upstream doesn't have.
+# One line per item: its Odin proc, or an exception with its reason
+# (crates/zgx-c/tests/odin_parity.rs).
+CommandOptions.hidden                                 luau-only: the Zeron fork's own, for its Luau app
+Download.size                                         luau-only: the Zeron fork's own, for its Luau app
+Element.caret_rect                                    luau-only: the Zeron fork's own, for its Luau app
+Element.covered                                       luau-only: the Zeron fork's own, for its Luau app
+Element.overlaid                                      luau-only: the Zeron fork's own, for its Luau app
+FileChooser.cancel                                    luau-only: the Zeron fork's own, for its Luau app
+FileChooser.choose                                    luau-only: the Zeron fork's own, for its Luau app
+FileChooser.folder                                    luau-only: the Zeron fork's own, for its Luau app
+FileChooser.multiple                                  luau-only: the Zeron fork's own, for its Luau app
+InputProps.chips                                      luau-only: the Zeron fork's own, for its Luau app
+NodeProps.drag_preview_in_window                      luau-only: the Zeron fork's own, for its Luau app
+NodeProps.on_drag_move                                luau-only: the Zeron fork's own, for its Luau app
+NodeProps.on_swipe                                    luau-only: the Zeron fork's own, for its Luau app
+PageDialog.cancel                                     luau-only: the Zeron fork's own, for its Luau app
+PageDialog.default_text                               luau-only: the Zeron fork's own, for its Luau app
+PageDialog.kind                                       luau-only: the Zeron fork's own, for its Luau app
+PageDialog.message                                    luau-only: the Zeron fork's own, for its Luau app
+PageDialog.ok                                         luau-only: the Zeron fork's own, for its Luau app
+PageDialog.origin                                     luau-only: the Zeron fork's own, for its Luau app
+PopoverProps.keep_focus                               luau-only: the Zeron fork's own, for its Luau app
+Router.last_move                                      luau-only: the Zeron fork's own, for its Luau app
+Router.set_history                                    luau-only: the Zeron fork's own, for its Luau app
+SpanProps.icon_end                                    luau-only: the Zeron fork's own, for its Luau app
+SpanProps.tooltip                                     luau-only: the Zeron fork's own, for its Luau app
+SpanProps.tooltip_delay                               luau-only: the Zeron fork's own, for its Luau app
+SpanProps.tooltip_interactive                         luau-only: the Zeron fork's own, for its Luau app
+SpanProps.tooltip_placement                           luau-only: the Zeron fork's own, for its Luau app
+Term.bracketed_paste                                  luau-only: the Zeron fork's own, for its Luau app
+Term.selection                                        luau-only: the Zeron fork's own, for its Luau app
+Web.decide_navigation                                 luau-only: the Zeron fork's own, for its Luau app
+Web.eval_in                                           luau-only: the Zeron fork's own, for its Luau app
+Web.isolated                                          luau-only: the Zeron fork's own, for its Luau app
+Web.scroll_chain                                      luau-only: the Zeron fork's own, for its Luau app
+Web.snapshot_png                                      luau-only: the Zeron fork's own, for its Luau app
+WebOptions.isolated                                   luau-only: the Zeron fork's own, for its Luau app
+WebViewProps.on_choose_files                          luau-only: the Zeron fork's own, for its Luau app
+WebViewProps.on_dialog                                luau-only: the Zeron fork's own, for its Luau app
+WindowApi.smooth_scrolling                            luau-only: the Zeron fork's own, for its Luau app
+rust:NodeHandle::covered                              not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:NodeHandle::overlaid                             not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:View::chips                                      not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:View::drag_preview_in_window                     not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:View::keep_focus                                 not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:View::on_swipe                                   not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::compose::TextSpan::icon_end                 not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::compose::TextSpan::tooltip                  not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::input::SwipeStep                            not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::terminal::Terminal::bracketed_paste         not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::DialogKind                        not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::DialogRequest                     not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::DialogResponder                   not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::DownloadRequest::with_final_url   not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::DownloadRequest::with_size        not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::DownloadResponder::save_to_until  not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::FileChooserRequest                not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::FileChooserResponder              not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::ScrollChain                       not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::clear_dialog_handler     not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::clear_download_handler   not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::clear_file_chooser       not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::dialog                   not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::evaluate_js_in_frame     not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::isolated                 not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::scroll_chain             not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::set_dialog_handler       not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::set_file_chooser         not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::set_scroll_chain         not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::widgets::EditorChip                         not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::widgets::EditorChipIcon                     not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::widgets::EditorHandle::set_chips            not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::widgets::Ui::covered                        not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::widgets::Ui::on_text_selected               not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::widgets::Ui::set_wheel_glides               not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::widgets::Ui::wheel_glides                   not-for-apps: the Zeron fork's own, for its Luau app and its host
+ui.gpu_view                                           luau-only: the Zeron fork's own, for its Luau app

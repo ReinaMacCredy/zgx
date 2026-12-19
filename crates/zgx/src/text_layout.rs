@@ -46,9 +46,48 @@ impl LineHeight {
         }
     }
 
+    /// Normal, its font's ascent, descent and line gap each rounded at
+    /// `scale` device pixels a point, as Chrome rounds them at a device
+    /// scale: a 12 px line of Geist is 15.5 points at 2x (31 device
+    /// pixels), not 16. What a scene with a pixel scale gives text of
+    /// normal line height (`Scene::set_pixel_scale`); `NORMAL` at 1, or
+    /// at a scale that isn't a positive finite number.
+    #[doc(hidden)]
+    pub fn normal_at(scale: f32) -> Self {
+        // A negative number's bits, which `px` never keeps.
+        if scale.is_finite() && scale > 0. && scale != 1. {
+            Self((-scale).to_bits())
+        } else {
+            Self::NORMAL
+        }
+    }
+
+    /// Whether lines are the font's normal pitch: `NORMAL`, or normal at a
+    /// device scale (`normal_at`).
+    #[doc(hidden)]
+    pub fn is_normal(self) -> bool {
+        self.0 as i32 <= 0
+    }
+
+    /// The device scale a normal line's metrics round at (`normal_at`), if
+    /// one other than 1.
+    #[doc(hidden)]
+    pub fn normal_scale(self) -> Option<f32> {
+        (self.0 as i32 <= 0 && self != Self::NORMAL).then(|| -f32::from_bits(self.0))
+    }
+
+    /// A normal line's scale (`normal_at`) as the top 21 bits of its own,
+    /// the bottom 11 clear: 0 for `NORMAL`. A cache key's part (every
+    /// scale a host sets, 1.25 or 1.75 too, is exact in them).
+    #[doc(hidden)]
+    #[inline]
+    pub fn scale_bits(self) -> u32 {
+        self.0 & !0x7ff
+    }
+
     /// The line height in logical pixels, or `None` for normal.
     pub fn pixels(self) -> Option<f32> {
-        (self != Self::NORMAL).then(|| f32::from_bits(self.0))
+        (self.0 as i32 > 0).then(|| f32::from_bits(self.0))
     }
 
     /// The line pitch for text `font_size` large.
@@ -137,6 +176,8 @@ pub fn has_rtl(text: &str) -> bool {
 }
 /// Physical paragraph alignment within an allocated text width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+// `Justify` is hidden until it is published, not to close the enum.
+#[allow(clippy::manual_non_exhaustive)]
 pub enum TextAlign {
     /// At the start of the line: the left left to right, the right right to
     /// left.
@@ -144,6 +185,13 @@ pub enum TextAlign {
     Start,
     /// At the left.
     Left,
+    /// Both edges (CSS's `justify`): each line but a paragraph's last
+    /// widened at its spaces to fill the width, the last at the start.
+    // Beside the alignments that place a line at its start, so a match
+    // tells the three from the rest with one comparison (`text_ink` ran
+    // two instructions more per text with it last).
+    #[doc(hidden)]
+    Justify,
     /// Centred.
     Center,
     /// At the right.
@@ -206,6 +254,20 @@ impl FontFeatures {
     /// The settings, sorted by tag.
     pub fn settings(&self) -> &[([u8; 4], u32)] {
         self.0.as_deref().unwrap_or(&[])
+    }
+    /// These features with `tag` set to `value`, in place of any it had.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn with_feature(&self, tag: [u8; 4], value: u32) -> Self {
+        // Sorted and each tag once, as `settled` keeps them; made here, so
+        // the paths that make features don't change for this one.
+        let mut settings = self.settings().to_vec();
+        match settings.binary_search_by_key(&tag, |(t, _)| *t) {
+            Ok(at) => settings[at].1 = value,
+            Err(at) => settings.insert(at, (tag, value)),
+        }
+        Self(Some(settings.into()))
     }
     /// zgx's own tag for hyphenation (`_hyp`: no font's feature can have it,
     /// registered tags being lowercase letters and digits and font vendors'
@@ -480,9 +542,48 @@ pub struct FontStyle {
     pub masked: bool,
     /// Underlined (CSS `text-decoration: underline`): inherited.
     pub underline: Option<TextUnderline>,
+    /// The device pixels a point the text is shown at, which the scene
+    /// gives each text from its pixel scale (`Scene::set_pixel_scale`):
+    /// the platform's fallback is asked for a face at the text's size on
+    /// the device, as Chrome, laying out in device pixels, asks Core Text.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub device_scale: DeviceScale,
+}
+/// The device pixels a point text is shown at (`FontStyle::device_scale`),
+/// in 64ths; 0 at 1x (and where none is known), so a scale of 1 is the
+/// default's.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DeviceScale(u16);
+#[cfg(target_os = "macos")]
+impl DeviceScale {
+    /// 1x.
+    pub const ONE: Self = Self(0);
+    /// `scale` device pixels a point; 1x for one that isn't a positive
+    /// finite number.
+    pub fn of(scale: f32) -> Self {
+        if !scale.is_finite() || scale <= 0. {
+            return Self::ONE;
+        }
+        match (scale * 64.).round().clamp(1., f32::from(u16::MAX)) as u16 {
+            64 => Self::ONE,
+            sixty_fourths => Self(sixty_fourths),
+        }
+    }
+    /// Its device pixels a point.
+    pub fn get(self) -> f32 {
+        match self.0 {
+            0 => 1.,
+            sixty_fourths => f32::from(sixty_fourths) / 64.,
+        }
+    }
 }
 /// An underline under text, `offset` logical pixels below the baseline
-/// (CSS `text-underline-offset`; unset, a tenth of the font size).
+/// (CSS `text-underline-offset`; unset, as CSS's `auto`: a device pixel, or
+/// half the line's thickness where that is more). It is as thick as CSS's
+/// `auto`, a tenth of the font size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TextUnderline(Option<u32>);
 impl TextUnderline {
@@ -513,6 +614,8 @@ impl Default for FontStyle {
             },
             masked: false,
             underline: None,
+            #[cfg(target_os = "macos")]
+            device_scale: DeviceScale::ONE,
         }
     }
 }
@@ -639,7 +742,7 @@ impl TextLayout for Inset {
     fn line_carets(&self, text: &str) -> Option<Vec<LineCarets>> {
         let mut lines = self.inner.line_carets(text)?;
         for line in &mut lines {
-            for x in &mut line.carets {
+            for x in line.carets.iter_mut().chain(&mut line.ends) {
                 *x += self.dx;
             }
         }
@@ -678,6 +781,12 @@ pub struct LineCarets {
     pub height: f32,
     /// The caret's x before each grapheme in `range`, then at its end.
     pub carets: Vec<f32>,
+    /// Each grapheme's trailing edge (its right, right to left its left),
+    /// which is the next caret but where the direction changes after it:
+    /// there the next caret is in the other run. Empty where the shaper
+    /// doesn't say (each grapheme then ends at the next caret).
+    #[doc(hidden)]
+    pub ends: Vec<f32>,
 }
 /// Shaped text's geometry: its size, carets, hit testing and selection
 /// rectangles, in the layout's own logical coordinates.
@@ -817,7 +926,7 @@ impl FallbackTextLayout {
             }
             let run = &rich.runs()[run_index];
             let line = run.font.line_height.resolve(run.font_size);
-            let newline = grapheme.contains(['\r', '\n']);
+            let newline = breaks_line(grapheme);
             let advance = run.estimated_advance(grapheme, index);
             if newline || width.is_some_and(|w| x > 0. && x + advance > w.max(0.)) {
                 if newline {
@@ -878,7 +987,7 @@ impl FallbackTextLayout {
             let run = &rich.runs()[run_index];
             let line = run.font.line_height.resolve(run.font_size);
             let grapheme = &text[range.clone()];
-            let newline = grapheme.contains(['\r', '\n']);
+            let newline = breaks_line(grapheme);
             let advance = run.estimated_advance(grapheme, index);
             let mut blank = false;
             let wrap = match (wraps, words.as_mut()) {
@@ -1156,17 +1265,17 @@ impl FallbackTextLayout {
         font: &FontStyle,
     ) -> Self {
         let spacing = font.letter_spacing.pixels();
-        let normal = font.line_height == LineHeight::NORMAL;
+        let normal = font.line_height.is_normal();
         // Each paragraph's newline, line height, and graphemes with their
         // spaced advances, unwrapped.
         type Paragraph = (Range<usize>, f32, Vec<(Range<usize>, f32)>);
         let mut paragraphs: Vec<Paragraph> = Vec::new();
         let mut start = 0;
         for line in text
-            .split_inclusive('\n')
-            .chain((text.is_empty() || text.ends_with('\n')).then_some(""))
+            .split_inclusive(['\n', '\u{1e}'])
+            .chain((text.is_empty() || text.ends_with(['\n', '\u{1e}'])).then_some(""))
         {
-            let body = line.trim_end_matches(['\n', '\r']);
+            let body = line.trim_end_matches(['\n', '\r', '\u{1e}']);
             let base = shaper.shape(body, size, None);
             let height = if normal {
                 base.caret(0).height
@@ -1291,7 +1400,7 @@ impl FallbackTextLayout {
             return;
         };
         let factor = match alignment {
-            TextAlign::Start | TextAlign::Left => return,
+            TextAlign::Start | TextAlign::Left | TextAlign::Justify => return,
             TextAlign::Center => 0.5,
             TextAlign::Right | TextAlign::End => 1.,
         };
@@ -1412,15 +1521,12 @@ impl FallbackTextLayout {
         };
         if text.is_ascii() {
             for range in AsciiClusters::new(text.as_bytes()) {
-                let newline = matches!(text.as_bytes()[range.start], b'\n' | b'\r');
+                let newline = ends_line(text.as_bytes()[range.start]);
                 each(range, newline);
             }
         } else {
             for (index, grapheme) in text.grapheme_indices(true) {
-                each(
-                    index..index + grapheme.len(),
-                    grapheme.contains(['\n', '\r']),
-                );
+                each(index..index + grapheme.len(), breaks_line(grapheme));
             }
         }
         width = width.max(x);
@@ -1448,7 +1554,7 @@ impl FallbackTextLayout {
         let (mut word_end, mut word_ink, mut ink_x) = (0_usize, 0_f32, 0_f32);
         for range in grapheme_ranges(text) {
             let first = bytes[range.start];
-            if matches!(first, b'\n' | b'\r') {
+            if ends_line(first) {
                 cell(range, Rect::new(x, y, 0., height));
                 width = width.max(x);
                 x = 0.;
@@ -1899,6 +2005,53 @@ mod tests {
         assert_eq!(layout.caret(5).y, 28.);
         assert_eq!(layout.hit_test(10., -10.), 2);
     }
+    /// An editor's own line break (U+001E), which the shaper ends a line at
+    /// (cosmic-text's `LineEnding::Rs`), ends one headless as a line feed
+    /// does: plain and rich text, unwrapped and wrapped by word or grapheme.
+    #[test]
+    fn an_editors_own_line_break_ends_a_line_as_a_line_feed_does() {
+        use crate::rich_text::{RichText, TextRun};
+        let rich = |text: &str| {
+            let run = TextRun {
+                range: 0..text.len(),
+                font_size: 10.,
+                ..Default::default()
+            };
+            RichText::new(text, vec![run]).unwrap()
+        };
+        for text in [
+            "ab\u{1e}cd",
+            "ab\u{1e}",
+            "\u{1e}\u{1e}",
+            "let x = 1;\u{1e}let y = 2;\u{1e}console.log(x);",
+            "one two\u{1e}three four five\u{1e}",
+        ] {
+            let lf = text.replace('\u{1e}', "\n");
+            for width in [None, Some(1000.), Some(60.), Some(25.), Some(4.)] {
+                let (a, b) = (
+                    FallbackTextLayout::new(text, 10., width),
+                    FallbackTextLayout::new(&lf, 10., width),
+                );
+                assert_eq!(a.cells, b.cells, "{text:?} at {width:?}");
+                assert_eq!((a.end, a.size), (b.end, b.size), "{text:?} at {width:?}");
+                let (a, b) = (
+                    FallbackTextLayout::with_rich(&rich(text), width),
+                    FallbackTextLayout::with_rich(&rich(&lf), width),
+                );
+                assert_eq!(a.cells, b.cells, "rich {text:?} at {width:?}");
+                assert_eq!(
+                    (a.end, a.size),
+                    (b.end, b.size),
+                    "rich {text:?} at {width:?}"
+                );
+                assert_eq!(
+                    crate::rich_text::fallback_measure(&rich(text), width),
+                    crate::rich_text::fallback_measure(&rich(&lf), width),
+                    "rich {text:?} measured at {width:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2094,6 +2247,11 @@ struct Words<'a, B> {
     text: &'a str,
     /// The break opportunities of a text segmented; none for a plain one.
     breaks: Option<B>,
+    /// It holds an editor's own line break (U+001E), a break of its own
+    /// (`separated_at`); and the break opportunity a word ended before it
+    /// took, for the next word.
+    separated: bool,
+    pending: Option<usize>,
 }
 impl<'a> Words<'a, ()> {
     fn new(text: &'a str) -> Words<'a, impl Iterator<Item = usize> + 'a> {
@@ -2104,6 +2262,9 @@ impl<'a> Words<'a, ()> {
         Words {
             text,
             breaks: (!plain).then(|| break_opportunities(text)),
+            // A plain text has none (its bytes are listed above).
+            separated: !plain && text.as_bytes().contains(&0x1e),
+            pending: None,
         }
     }
 }
@@ -2113,6 +2274,7 @@ impl<B: Iterator<Item = usize>> Words<'_, B> {
     fn at(&mut self, start: usize) -> (usize, usize) {
         let text = self.text;
         match &mut self.breaks {
+            Some(_) if self.separated => self.separated_at(start),
             Some(breaks) => {
                 let end = breaks.find(|end| *end > start).unwrap_or(text.len());
                 let ink = text[start..end].trim_end_matches(char::is_whitespace).len();
@@ -2128,6 +2290,36 @@ impl<B: Iterator<Item = usize>> Words<'_, B> {
                 (ink, end)
             }
         }
+    }
+    /// `at` for a text holding an editor's own line breaks (U+001E): a word
+    /// also ends after one, which is no ink, as the shaper ends a line there
+    /// (cosmic-text's `LineEnding::Rs`). Out of line: other text's words are
+    /// found as they were.
+    #[cold]
+    #[inline(never)]
+    fn separated_at(&mut self, start: usize) -> (usize, usize) {
+        let text = self.text;
+        let Some(breaks) = self.breaks.as_mut() else {
+            return (start, start);
+        };
+        let opportunity = match self.pending.take() {
+            Some(end) if end > start => end,
+            _ => breaks.find(|end| *end > start).unwrap_or(text.len()),
+        };
+        let end = match text[start..opportunity].find('\u{1e}') {
+            Some(at) => {
+                if start + at + 1 < opportunity {
+                    self.pending = Some(opportunity);
+                }
+                start + at + 1
+            }
+            None => opportunity,
+        };
+        let mut word = text[start..end].trim_end_matches(char::is_whitespace);
+        while let Some(rest) = word.strip_suffix('\u{1e}') {
+            word = rest.trim_end_matches(char::is_whitespace);
+        }
+        (start + word.len(), end)
     }
     /// How many graphemes `range` of the text holds: a plain text's bytes.
     fn graphemes(&self, range: Range<usize>) -> usize {
@@ -2185,8 +2377,53 @@ fn plain_break_at(bytes: &[u8], at: usize) -> bool {
         },
     }
 }
+/// Whether a grapheme starting with `byte` ends a line: a line feed, a
+/// carriage return or an editor's own break (U+001E). Text is mostly not
+/// control characters: one compare decides for the rest, the three only
+/// for those, out of line.
+#[inline(always)]
+fn ends_line(byte: u8) -> bool {
+    byte < 0x20 && control_ends_line(byte)
+}
+#[cold]
+#[inline(never)]
+fn control_ends_line(byte: u8) -> bool {
+    matches!(byte, b'\n' | b'\r' | 0x1e)
+}
+/// Whether `grapheme` ends a line: a line feed, a carriage return (with
+/// its line feed) or an editor's own break (U+001E). Each is a grapheme of
+/// its own, so its first byte says.
+#[inline]
+pub(crate) fn breaks_line(grapheme: &str) -> bool {
+    grapheme
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| ends_line(*byte))
+}
 /// Where `text`'s lines may break (UAX #14), as byte offsets: after each
 /// opportunity, and its end.
 pub fn break_opportunities(text: &str) -> impl Iterator<Item = usize> + '_ {
     unicode_linebreak::linebreaks(text).map(|(end, _)| end)
+}
+/// A text's width as Blink lays it out: its shaped width up to the next
+/// 64th of a pixel (`LayoutUnit::FromFloatCeil`, as `ShapeResult::
+/// SnappedWidth` gives it), so the boxes after it (a row of chips) start
+/// where Chrome's do and their text lands in the same quarter of a pixel.
+/// Unwrapped text's alone, `room` none: a wrapping text's size holds over
+/// widths worked out from its lines' exact widths. What text measures
+/// (zgx-text) rounds so; a size a text's maker states (a terminal's run
+/// on its grid, `Scene::state_text_size`) is the grid's, kept as it is.
+/// (Not `f32::ceil`: a call into libm on x86-64's baseline.)
+#[doc(hidden)]
+#[inline]
+pub fn layout_width(width: f32, room: Option<f32>) -> f32 {
+    let units = width * 64.;
+    // Below 2^24 64ths, which NaN and infinities are not: else as it is.
+    if room.is_none() && units.abs() < 16_777_216. {
+        // SAFETY: finite and within i32's range, as checked: one
+        // conversion, where `as` saturates in six instructions more.
+        let whole = unsafe { units.to_int_unchecked::<i32>() } as f32;
+        return (whole + (units > whole) as i32 as f32) * (1. / 64.);
+    }
+    width
 }

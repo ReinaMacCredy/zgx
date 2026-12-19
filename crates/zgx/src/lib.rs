@@ -34,6 +34,8 @@ pub mod timer;
 
 pub mod env;
 pub mod frame;
+#[doc(hidden)]
+pub mod frame_hold;
 pub mod idle;
 pub mod profile;
 pub mod spare;
@@ -44,6 +46,7 @@ pub mod trace;
 pub mod caret_blink;
 pub mod clock;
 pub(crate) mod drag_scroll;
+pub(crate) mod editor_atom_clipboard;
 pub(crate) mod editor_atom_pointer;
 pub(crate) mod editor_atom_style;
 pub(crate) mod editor_autocorrect;
@@ -55,7 +58,9 @@ pub(crate) mod editor_spell;
 pub(crate) mod elastic;
 pub mod find;
 mod find_text;
+pub(crate) mod mark_turn;
 pub(crate) mod paging;
+pub(crate) mod portable;
 pub mod rich_text;
 mod scroll_keys;
 pub(crate) mod scroll_reveal;
@@ -68,6 +73,10 @@ pub mod affine;
 pub mod background;
 
 pub mod compose;
+#[doc(hidden)]
+pub mod text_str;
+#[doc(hidden)]
+pub use text_str::TextStr;
 mod compose_checkbox;
 mod compose_menu;
 mod compose_menu_scroll;
@@ -97,6 +106,8 @@ pub mod actions;
 
 mod action_context;
 
+#[doc(hidden)]
+pub mod callback_site;
 pub mod canvas;
 
 pub mod animation;
@@ -108,6 +119,8 @@ pub mod size_calc;
 pub mod image_cache;
 pub mod memory;
 
+mod css_clip;
+mod css_filter;
 pub mod decoration;
 pub mod glass;
 pub mod shader_drive;

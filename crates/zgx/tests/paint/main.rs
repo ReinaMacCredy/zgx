@@ -24,6 +24,8 @@ mod damage_grid_limits;
 mod decorations;
 #[path = "../gpu_views.rs"]
 mod gpu_views;
+#[path = "../group_opacity.rs"]
+mod group_opacity;
 #[path = "../hidden_blur_damage.rs"]
 mod hidden_blur_damage;
 #[path = "../image_cache.rs"]
@@ -38,5 +40,7 @@ mod reactive_outline_width;
 mod repaints;
 #[path = "../rounded_clip.rs"]
 mod rounded_clip;
+#[path = "../scroll_jump_damage.rs"]
+mod scroll_jump_damage;
 #[path = "../svg.rs"]
 mod svg;

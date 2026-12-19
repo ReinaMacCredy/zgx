@@ -18,7 +18,11 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-pub use crate::editor_lines::{Highlighter, LineColors, LineSpans, SpanHighlighter, SpanStyle};
+pub use crate::editor_lines::{
+    GroupFrame, Highlighter, KeptLineMarks, LineColors, LineInset, LineInsets, LineMark, LineMarks,
+    LineSpans, MarkImage, MarkLook, SpanHighlighter, SpanStyle, SpanText,
+};
+use crate::editor_lines::{MarksGiver, MarksOf};
 
 /// What had keyboard focus, and a text field's selection there, when it
 /// was taken (`Ui::focus_snapshot`), to put back (`Ui::restore_focus`).
@@ -39,8 +43,9 @@ struct Owned {
     bindings: Vec<InputBinding>,
     resources: Vec<Box<dyn Any>>,
 }
-/// An editor's box size, style, shaper revision and content insets.
-type EditorGeometry = (Rect, Style, u64, Insets);
+/// An editor's box size, style, shaper revision and content insets, and the
+/// pixel scale its lines were measured at.
+type EditorGeometry = (Rect, Style, u64, Insets, f32);
 /// What an editor is bound to: a string, or a [`TextValue`] (which holds a
 /// long document once, shared with the editor, and which an edit updates
 /// without copying it). Either converts from its signal.
@@ -286,11 +291,41 @@ struct NaturalMetrics {
     key: RefCell<Option<NaturalMetricsKey>>,
     revision: Cell<u64>,
     published: Signal<u64>,
+    /// A query took the key before the refresh that would have: that refresh
+    /// tells of the change.
+    early: Cell<bool>,
     queued: Cell<bool>,
     spans: Cell<u64>,
+    /// Its line caches, made the first time it is measured: most editors
+    /// never are, and a line cache's maps are made and dropped with it.
+    caches: std::cell::OnceCell<NaturalCaches>,
+    sample: Cell<Option<EditorTextMetrics>>,
+}
+/// `NaturalMetrics`' line caches: one for its lines wrapped at the width
+/// asked, one for them unwrapped (a query doesn't evict the other's).
+struct NaturalCaches {
     wrapped: Rc<crate::editor_lines::LineCache>,
     unwrapped: Rc<crate::editor_lines::LineCache>,
-    sample: Cell<Option<EditorTextMetrics>>,
+}
+impl NaturalCaches {
+    /// Two line caches styling lines as `lines` (the editor's own) does:
+    /// with its highlighter and its lines' room, given before these were
+    /// made.
+    #[cold]
+    #[inline(never)]
+    fn new(lines: Option<&crate::editor_lines::LineCache>) -> Self {
+        let caches = Self {
+            wrapped: Rc::default(),
+            unwrapped: Rc::default(),
+        };
+        if let Some(lines) = lines {
+            for cache in [&caches.wrapped, &caches.unwrapped] {
+                cache.set_highlighter(lines.highlighter());
+                cache.set_insets(lines.insets());
+            }
+        }
+        caches
+    }
 }
 impl NaturalMetrics {
     fn new(runtime: &Runtime) -> Self {
@@ -299,10 +334,10 @@ impl NaturalMetrics {
             key: RefCell::new(None),
             revision: Cell::new(0),
             published: runtime.signal(0),
+            early: Cell::new(false),
             queued: Cell::new(false),
             spans: Cell::new(0),
-            wrapped: Rc::default(),
-            unwrapped: Rc::default(),
+            caches: std::cell::OnceCell::new(),
             sample: Cell::new(None),
         }
     }
@@ -353,8 +388,10 @@ impl NaturalMetrics {
 impl Drop for NaturalMetrics {
     fn drop(&mut self) {
         // Each line cache and its last layout hold each other.
-        self.wrapped.forget_last();
-        self.unwrapped.forget_last();
+        if let Some(caches) = self.caches.get() {
+            caches.wrapped.forget_last();
+            caches.unwrapped.forget_last();
+        }
     }
 }
 /// A mounted text editor (a `text_input` or `text_area`): its editing
@@ -375,7 +412,7 @@ pub struct EditorHandle {
     line_numbers: Rc<Cell<bool>>,
     preferred_x: Rc<Cell<Option<f32>>>,
     text: NodeId,
-    scene: Rc<RefCell<Scene>>,
+    pub(crate) scene: Rc<RefCell<Scene>>,
     /// What the last refresh laid the text out for: the box's size, its
     /// style, the shaper revision and its content insets (which a border
     /// in its kind changes too).
@@ -383,6 +420,41 @@ pub struct EditorHandle {
     position: Rc<Cell<TextPosition>>,
     hint: Rc<EditorHint>,
     natural: Rc<NaturalMetrics>,
+}
+/// A text area's scrollbar (`View::scrollbar`): what `compose_scrollbar`
+/// reads and writes, set as the editor draws.
+struct EditorScrollbar {
+    /// How far down the text is scrolled: the bar's drag writes it.
+    offset: Signal<f32>,
+    /// The editor's whole box, the bar's track as tall, at its edge.
+    size: Signal<(f32, f32)>,
+    /// What scrolls in that box: the text's height and the box's room
+    /// around its viewport.
+    extent: Signal<f32>,
+    /// The bar's corner, moved from the editor's content corner to its box's.
+    holder: NodeId,
+    origin: Cell<(f32, f32)>,
+    /// What the last draw gave it: the editor's box size, its content's
+    /// corner in it, and its viewport's height and its text's.
+    drawn: Cell<ScrollDrawn>,
+}
+/// What an editor's last draw scrolled, as its scrollbar reads it.
+#[derive(Clone, Copy, Default)]
+struct ScrollDrawn {
+    node: (f32, f32),
+    origin: (f32, f32),
+    view: f32,
+    content: f32,
+}
+/// An editor's selection as its view styles it (CSS's `::selection` on a
+/// field: `View::selection_color`, `selection_text_color`,
+/// `selection_radius`): its highlight, its glyphs' colour (transparent:
+/// their own) and its corners, each `None` for the theme's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SelectionLook {
+    pub(crate) background: Option<Color>,
+    pub(crate) text: Option<Color>,
+    pub(crate) radius: Option<f32>,
 }
 /// What an editor shows while it is empty, whether focus selects all, and
 /// the value it is bound to (here, once, for its handle and handlers).
@@ -393,6 +465,9 @@ struct EditorHint {
     /// The caret's colour and width, if not the text's and the app's
     /// (`EditorHandle::set_caret_style`).
     caret: Cell<(Option<Color>, Option<f32>)>,
+    /// The selection's look where its view sets one, each part in place of
+    /// the theme's (`EditorHandle::set_selection_look`).
+    selection: Cell<SelectionLook>,
     select_on_focus: Cell<bool>,
     /// A text area: once its text holds a line break, it is laid out a line
     /// at a time at any length (`editor_lines`), so an edit shapes the line
@@ -411,9 +486,17 @@ struct EditorHint {
     secure: Cell<bool>,
     /// What kind of text it takes (`View::input_mode`).
     input_mode: Cell<crate::text_edit::InputMode>,
+    /// Whether its spelling is checked (`View::spellcheck`, as last read)
+    /// and whether it is corrected (`View::autocorrect`): an input method is
+    /// told it may check and correct it too (`EditorHandle::spelling_checked`).
+    spellchecked: Cell<bool>,
+    corrected: Cell<bool>,
     /// Misspelled words (`View::spellcheck`), as byte ranges: marked with a
     /// dotted line. Usually none.
     misspelled: RefCell<Vec<std::ops::Range<usize>>>,
+    /// Checks the text again from scratch (`EditorHandle::recheck_spelling`): set
+    /// while it is spellchecked.
+    respell: RefCell<Option<Rc<dyn Fn()>>>,
     /// The clause an input method is converting (its composition's cursor
     /// range), in the composition layer's points, and that layer: where its
     /// candidates show.
@@ -427,6 +510,9 @@ struct EditorHint {
     /// (`Ui::restore_focus`). Drawn focused otherwise, the caret is
     /// scrolled into view.
     hold: Cell<bool>,
+    /// Mounting, its draws wait for its options (`EditorHandle::finish_mount`):
+    /// 0 drawn as asked, 1 held, 2 held with a draw owed.
+    mount_held: Cell<u8>,
     /// Another editor was just refreshed for its new size, in the same step
     /// of a frame (`refresh_if_resized`): the next draw takes its size from
     /// the layout that one made, not laying out what that one's draw dirtied.
@@ -571,7 +657,8 @@ fn underline_canvas(
 }
 /// An editor's decorations (`shaped`, each shape's marks ending at one of
 /// `ends`) as marks on a node of their own, last in their layer, over the
-/// current line; made when the first shows.
+/// current line; made when the first shows. Each shape rounded by its own
+/// of `radii` (a text area's atoms and chips), else all by `radius`.
 #[cold]
 #[inline(never)]
 fn show_decorations(
@@ -579,7 +666,7 @@ fn show_decorations(
     code: &CodeHint,
     (width, height): (f32, f32),
     (shaped, ends): (Vec<crate::scene::TextMark>, Vec<usize>),
-    radius: f32,
+    (radius, radii): (f32, Vec<f32>),
 ) {
     let Some(layer) = code.decoration_layer.get() else {
         return;
@@ -607,10 +694,18 @@ fn show_decorations(
     let mut style = fixed(width, height);
     style.padding = 1.;
     s.set_style(id, style);
-    s.set_text_mark_shapes(id, shaped, ends, radius);
+    if radii.is_empty() {
+        s.set_text_mark_shapes(id, shaped, ends, radius);
+    } else {
+        s.set_text_mark_shapes_rounded(id, shaped, ends, radii);
+    }
 }
-pub use crate::editor_atom_pointer::{AtomHover, AtomPress};
 #[doc(hidden)]
+pub use crate::editor_atom_clipboard::{
+    ATOMS_TYPE, AtomCodec, PlacedAtoms, copied as copied_atoms, forget_copied_atoms,
+    pasted as pasted_atoms,
+};
+pub use crate::editor_atom_pointer::{AtomHover, AtomPress};
 pub use crate::editor_atom_style::{AtomIcon, AtomStyle, AtomSvg, AtomUnderline};
 /// What is told of an editor's atoms: what happened to them, then all of
 /// them as they are.
@@ -682,6 +777,15 @@ struct CodeHint {
     lines: RefCell<Option<Rc<crate::editor_lines::LineCache>>>,
     line_layer: Cell<Option<NodeId>>,
     line_nodes: RefCell<Vec<(usize, NodeId)>>,
+    /// Shapes beside the lines in view (`EditorHandle::set_line_marks`):
+    /// layers under and over the lines' (`LineMark::over_text`), and their
+    /// nodes. Made when the first mark shows.
+    marks_drawn: RefCell<Option<Box<MarksDrawn>>>,
+    /// Its scroll groups' layers (`LineInset::scroll_group`) and their
+    /// scrollbar (`View::group_scrollbar`), made as the first shows.
+    groups_drawn: RefCell<Option<Box<GroupsDrawn>>>,
+    /// Its scrollbar (`View::scrollbar`), if it has one.
+    scrollbar: RefCell<Option<Box<EditorScrollbar>>>,
     /// The lines last given assistive technology (`Semantics::set_text_lines`).
     told_lines: RefCell<Vec<(usize, NodeId)>>,
     /// Marks behind the selection (the current line, decorations), made
@@ -735,6 +839,11 @@ struct CodeAtoms {
     atom_spans_preedit: Cell<bool>,
     /// Its atoms' icons, shown: each node (Svg or Panel well wrapping Svg) and what it shows.
     atom_icons: RefCell<Vec<ShownAtomIcon>>,
+    /// How its atoms go on the clipboard beyond the app and come back
+    /// (`EditorHandle::set_atom_codec`).
+    codec: RefCell<Option<crate::editor_atom_clipboard::Codec>>,
+    /// The atoms' and text's revisions its semantics' atoms are of.
+    semantic_units: Cell<Option<(u64, u64)>>,
 }
 struct ShownAtomIcon {
     node: NodeId,
@@ -781,17 +890,22 @@ impl EditorHint {
             scrolled,
             placeholder: RefCell::default(),
             caret: Cell::default(),
+            selection: Cell::default(),
             select_on_focus: Cell::default(),
             lines,
             contain: Cell::default(),
             no_drop_caret: Cell::default(),
             secure: Cell::default(),
             input_mode: Cell::default(),
+            spellchecked: Cell::default(),
+            corrected: Cell::default(),
             misspelled: RefCell::default(),
+            respell: RefCell::default(),
             clause: Cell::default(),
             composition_layer: Cell::default(),
             reveal: Cell::default(),
             hold: Cell::default(),
+            mount_held: Cell::default(),
             laid_out: Cell::default(),
             reveal_at: Cell::default(),
             point: std::cell::OnceCell::new(),
@@ -799,6 +913,77 @@ impl EditorHint {
             themed: Cell::default(),
             theme_watch: Cell::default(),
         }
+    }
+    /// Tell its scroll groups' scrollbar what the last draw showed (after
+    /// the draw, as `publish_scroll`): nothing while no group shown moved.
+    #[cold]
+    #[inline(never)]
+    fn publish_group_bar(&self, code: &CodeHint) {
+        let lines = code.lines.borrow().clone();
+        if let Some(lines) = lines {
+            lines.tell_settled();
+        }
+        let (offset, size, extent, shown) = {
+            let drawn = code.groups_drawn.borrow();
+            let Some(bar) = drawn.as_ref().and_then(|drawn| drawn.bar.as_ref()) else {
+                return;
+            };
+            (
+                bar.offset.clone(),
+                bar.size.clone(),
+                bar.extent.clone(),
+                bar.shown.get(),
+            )
+        };
+        match shown {
+            Some((_, frame, content, at)) => {
+                size.set(frame);
+                extent.set(content);
+                offset.set(at);
+            }
+            // Nothing to scroll: no bar.
+            None => {
+                extent.set(0.);
+            }
+        }
+    }
+    /// Tell its scrollbar what the last draw scrolled (after the draw:
+    /// nothing is borrowed, and what follows the signals may draw).
+    fn publish_scroll(&self, scene: &RefCell<Scene>) {
+        let Some(code) = self.code() else {
+            return;
+        };
+        if code.groups_drawn.borrow().is_some() {
+            self.publish_group_bar(code);
+        }
+        let (offset, size, extent, drawn) = {
+            let bar = code.scrollbar.borrow();
+            let Some(bar) = bar.as_ref() else {
+                return;
+            };
+            let drawn = bar.drawn.get();
+            if bar.origin.replace(drawn.origin) != drawn.origin {
+                let mut scene = scene.borrow_mut();
+                if scene.contains(bar.holder) {
+                    scene.set_transform(
+                        bar.holder,
+                        Transform {
+                            x: -drawn.origin.0,
+                            y: -drawn.origin.1,
+                        },
+                    );
+                }
+            }
+            (
+                bar.offset.clone(),
+                bar.size.clone(),
+                bar.extent.clone(),
+                drawn,
+            )
+        };
+        size.set(drawn.node);
+        extent.set((drawn.content - drawn.view).max(0.) + drawn.node.1);
+        offset.set(self.scrolled.offset.borrow().1);
     }
     /// Redraw `root` when a theme colour it has shown in changes: one
     /// effect, made again only when it shows in another, and stopped when
@@ -942,9 +1127,26 @@ fn hit_out_of_atoms(
         affinity: TextAffinity::After,
     }
 }
-/// `plain` decorations with `e`'s atoms' washes among them, by start (the
-/// text area's `wash` for those with none of their own), plus each atom's
-/// vertical chip padding (`padding[2]`) if set.
+/// Where a selection made by the pointer from `anchor` ends: `hit` (out of
+/// atoms, `hit_out_of_atoms`) while it is the anchor (a press, a pointer that
+/// stays by the edge it pressed at), else the place under the pointer
+/// itself (`raw`), so a selection into an atom takes it whole
+/// (`TextEditor::set_selection`).
+fn pointer_focus(anchor: usize, raw: TextPosition, hit: TextPosition) -> usize {
+    if hit.byte_offset == anchor {
+        hit.byte_offset
+    } else {
+        raw.byte_offset
+    }
+}
+/// A mark behind a text area's text: its range, colour, padding down (a
+/// chip's: its height hugs the text) and corners (none: the theme's).
+type Washed = (std::ops::Range<usize>, Color, Option<f32>, Option<f32>);
+/// `plain` decorations (a search's matches) with `e`'s atoms' washes and
+/// its chip spans (`chips`, as `LineCache::chips_between` gives them) among
+/// them, by start: an atom's wash its own or the text area's `wash`, each
+/// with its own padding down (an atom's `padding[2]`, a chip's) and corners
+/// (an atom's own, else the text area's atom style's; a chip's).
 /// An atom's byte range in committed text mapped into display text while an
 /// IME preedit replaces `selection` with `preedit_len` bytes; `None` if the
 /// composition overlaps the atom.
@@ -973,29 +1175,40 @@ fn washed_atoms(
     wash: Option<Color>,
     base_style: Option<&crate::editor_atom_style::AtomStyle>,
     plain: &[(std::ops::Range<usize>, Color)],
-) -> Vec<(std::ops::Range<usize>, Color, Option<f32>)> {
+    chips: Vec<(std::ops::Range<usize>, Color, f32, f32)>,
+) -> Vec<Washed> {
     let selection = e.selection().range();
     let preedit_len = e.preedit().map(|preedit| preedit.text.len());
-    let mut marked: Vec<(std::ops::Range<usize>, Color, Option<f32>)> = e
+    let mut marked: Vec<Washed> = e
         .atoms()
         .iter()
         .filter_map(|atom| {
             let color = atom.wash.or(wash)?;
             let range = display_atom_range(&atom.range, &selection, preedit_len)?;
-            let py = atom
-                .style
-                .as_deref()
+            let own = atom.style.as_deref();
+            let py = own
                 .and_then(|own| own.padding)
                 .or_else(|| base_style.and_then(|b| b.padding))
                 .map(|p| p[2].max(0.));
-            Some((range, color, py))
+            let radius = own
+                .and_then(|own| own.radius)
+                .or_else(|| base_style.and_then(|b| b.radius));
+            Some((range, color, py, radius))
         })
         .collect();
+    marked.extend(
+        chips
+            .into_iter()
+            .map(|(range, color, py, radius)| (range, color, Some(py), Some(radius))),
+    );
     if marked.is_empty() {
-        return plain.iter().map(|(r, c)| (r.clone(), *c, None)).collect();
+        return plain
+            .iter()
+            .map(|(r, c)| (r.clone(), *c, None, None))
+            .collect();
     }
-    marked.extend(plain.iter().map(|(r, c)| (r.clone(), *c, None)));
-    marked.sort_by_key(|(range, _, _)| range.start);
+    marked.extend(plain.iter().map(|(r, c)| (r.clone(), *c, None, None)));
+    marked.sort_by_key(|(range, ..)| range.start);
     marked
 }
 /// After a text area's draw: what happened to its atoms told to its
@@ -1272,6 +1485,13 @@ impl EditorHandle {
     }
     /// Exact natural metrics at a finite, positive content width. A reactive
     /// reader follows content, IME and typography changes after layout settles.
+    /// Asked in an edit's own turn (the value's effect, `on_change`), it
+    /// measures the edited text. A value the app sets is measured once the
+    /// editor takes it: an effect on the value that runs before then measures
+    /// the text before, and again with the new one after layout.
+    /// Asked from inside the editor's own callbacks (a highlighter,
+    /// `line_insets`, caret edges), it may be the last measured, or `None` at
+    /// a width not measured yet.
     /// Passwords and unmounted editors return `None`.
     ///
     /// The first query per revision/width visits every hard line, shaping via
@@ -1283,24 +1503,29 @@ impl EditorHandle {
         if !width.is_finite() || width <= 0. || self.hint.secure.get() {
             return None;
         }
-        // The first query starts tracking: its key is taken here, and from
-        // now on every refresh keeps it current.
-        if !self.natural.wanted.replace(true) || self.natural.key.borrow().is_none() {
-            let key = {
-                let e = self.editor.borrow();
-                let scene = self.scene.borrow();
-                self.natural.key_of(
-                    &e,
-                    &scene,
-                    self.node,
-                    &self.typography.borrow(),
-                    self.hint.secure.get(),
-                )
+        // The first query starts tracking, and every refresh then keeps its
+        // key current. Asked before the refresh of an edit (an effect on the
+        // text that runs first), the key is taken here: what it measures is
+        // the editor's text as it is now, and the refresh still tells those
+        // who read it before.
+        let key = {
+            // Asked by a callback that runs inside a key or a press (a line
+            // asked for its room, laid out for the caret): what was kept.
+            let Ok(e) = self.editor.try_borrow() else {
+                return self.kept_metrics(width);
             };
-            self.natural.take_key(key?);
-        }
-        if !self.scene.borrow().contains(self.node) {
-            return None;
+            let scene = self.scene.borrow();
+            self.natural.key_of(
+                &e,
+                &scene,
+                self.node,
+                &self.typography.borrow(),
+                self.hint.secure.get(),
+            )
+        };
+        let tracked = self.natural.wanted.replace(true);
+        if self.natural.take_key(key?) && tracked {
+            self.natural.early.set(true);
         }
         let revision = self.natural.revision.get();
         if let Some(sample) = self.natural.sample.get()
@@ -1312,13 +1537,21 @@ impl EditorHandle {
         // The layouts are made with the scene and model borrowed, and their
         // lines shaped with neither: a script highlighter runs as a line is,
         // and may edit or measure this editor.
+        let caches = (self.natural.caches).get_or_init(|| {
+            NaturalCaches::new(
+                self.hint
+                    .code()
+                    .and_then(|c| c.lines.borrow().clone())
+                    .as_deref(),
+            )
+        });
         let (unwrapped, wrapped) = {
             let scene = self.scene.borrow();
             let e = self.editor.borrow();
             let mut source = e
                 .long_text()
                 .cloned()
-                .unwrap_or_else(|| self.natural.wrapped.text_of(&e.text()));
+                .unwrap_or_else(|| caches.wrapped.text_of(&e.text()));
             if let Some(preedit) = e.preedit() {
                 source.replace_range(e.selection().range(), &preedit.text);
             }
@@ -1328,7 +1561,7 @@ impl EditorHandle {
             // Separate width caches keep a query from evicting viewport shaping.
             // Both use the editor's rich/plain shapers and span highlighter.
             let unwrapped = long_layout(
-                &self.natural.unwrapped,
+                &caches.unwrapped,
                 &scene,
                 || source.clone(),
                 Some(revision),
@@ -1337,7 +1570,7 @@ impl EditorHandle {
                 &font,
             );
             let wrapped = long_layout(
-                &self.natural.wrapped,
+                &caches.wrapped,
                 &scene,
                 || source,
                 Some(revision),
@@ -1349,12 +1582,12 @@ impl EditorHandle {
         };
         let mut unwrapped_width = 0f32;
         for i in 0..unwrapped.line_count() {
-            self.natural.unwrapped.spans(&unwrapped, i);
+            caches.unwrapped.spans(&unwrapped, i);
             unwrapped_width = unwrapped_width.max(unwrapped.line(i).size().0);
         }
         let mut wrapped_height = 0.;
         for i in 0..wrapped.line_count() {
-            self.natural.wrapped.spans(&wrapped, i);
+            caches.wrapped.spans(&wrapped, i);
             wrapped.line(i);
             wrapped_height += wrapped.height(i);
         }
@@ -1367,6 +1600,15 @@ impl EditorHandle {
         };
         self.natural.sample.set(Some(sample));
         Some(sample)
+    }
+    /// The metrics kept at `width`, while its model is borrowed.
+    #[cold]
+    fn kept_metrics(&self, width: f32) -> Option<EditorTextMetrics> {
+        if !self.scene.borrow().contains(self.node) {
+            return None;
+        }
+        let revision = self.natural.revision.get();
+        (self.natural.sample.get()).filter(|kept| kept.revision == revision && kept.width == width)
     }
     /// The value it is bound to; edits set it.
     pub fn value(&self) -> &EditorValue {
@@ -1434,6 +1676,16 @@ impl EditorHandle {
                 Rect::default()
             }
         })
+    }
+    /// Where the editor shows, in the window's points: its box after any
+    /// transform, unclipped (Windows' `GetScreenExt`, the view an input
+    /// method's text is in). `None` once it is gone from the scene.
+    #[doc(hidden)]
+    pub fn view_area(&self) -> Option<Rect> {
+        let scene = self.scene.borrow();
+        scene
+            .contains(self.node)
+            .then(|| scene.transformed_bounds(self.node))
     }
     /// Where bytes `range` of the text it shows (its committed text with
     /// any composition in place of the selection) are, in the window's
@@ -1536,6 +1788,33 @@ impl EditorHandle {
             })
             .cloned()
     }
+    /// Checks the spelling of the whole text again, forgetting what was
+    /// checked before: after the system's checker learns or ignores a word
+    /// (`Platform::learn_spelling`, `ignore_spelling`) the underline under it
+    /// goes, as it does from zgx's own context menu. Nothing happens while the
+    /// editor isn't spellchecked (`View::spellcheck`).
+    pub fn recheck_spelling(&self) {
+        let recheck = self.hint.respell.borrow().clone();
+        if let Some(recheck) = recheck {
+            recheck();
+        }
+    }
+    /// Whether its spelling is checked or corrected as it is typed
+    /// (`View::spellcheck`, `View::autocorrect`): what a Wayland input method
+    /// is told (text-input-v3's spellcheck hint, as Chrome's text fields say).
+    #[doc(hidden)]
+    pub fn spelling_checked(&self) -> bool {
+        self.hint.spellchecked.get() || self.hint.corrected.get()
+    }
+    pub(crate) fn set_spellchecked(&self, on: bool) {
+        self.hint.spellchecked.set(on);
+    }
+    pub(crate) fn set_corrected(&self, on: bool) {
+        self.hint.corrected.set(on);
+    }
+    pub(crate) fn set_spell_recheck(&self, recheck: Rc<dyn Fn()>) {
+        *self.hint.respell.borrow_mut() = Some(recheck);
+    }
     pub(crate) fn misspellings(&self) -> Vec<std::ops::Range<usize>> {
         self.hint.misspelled.borrow().clone()
     }
@@ -1562,7 +1841,11 @@ impl EditorHandle {
     /// that character's place, so carets and selections work), and copying
     /// or cutting it gives nothing.
     pub fn set_secure(&self, secure: bool) {
-        self.hint.secure.set(secure);
+        // Shown again and told again: masked or not, and to assistive
+        // technology as a password field or not.
+        if self.hint.secure.replace(secure) != secure {
+            self.refresh();
+        }
     }
     /// What kind of text it takes, as HTML's `inputmode` says it: a hint
     /// to the platform's input (Windows' touch keyboard and input scope, a
@@ -1607,6 +1890,142 @@ impl EditorHandle {
     #[doc(hidden)]
     pub fn scroll_offset(&self) -> (f32, f32) {
         *self.hint.scrolled.offset.borrow()
+    }
+    /// Its viewport's height and its text's, as last drawn, for an editor
+    /// with a scrollbar (`View::scrollbar`; none: zero): it scrolls by as
+    /// much as the text is the taller.
+    #[doc(hidden)]
+    pub fn scroll_extent(&self) -> (f32, f32) {
+        self.hint
+            .code()
+            .and_then(|code| code.scrollbar.borrow().as_ref().map(|bar| bar.drawn.get()))
+            .map_or((0., 0.), |drawn| (drawn.view, drawn.content))
+    }
+    /// Scroll its text `y` points down (clamped to what it has), its caret
+    /// and selection left as they are.
+    #[doc(hidden)]
+    pub fn set_scroll_offset(&self, y: f32) {
+        if !self.multiline || !y.is_finite() {
+            return;
+        }
+        let y = y.clamp(0., self.hint.scrolled.limit.get().1.max(0.));
+        if self.hint.scrolled.offset.borrow().1 == y {
+            return;
+        }
+        self.hint.scrolled.offset.borrow_mut().1 = y;
+        self.hint.hold.set(true);
+        self.refresh();
+    }
+    /// Show a scrollbar at its right edge (`View::scrollbar` on a text
+    /// area): the one scroll views show, over its box (it takes no room from
+    /// the text), following and moving its scroll.
+    pub(crate) fn mount_scrollbar(&self, ui: &mut Ui) {
+        if !self.multiline
+            || self
+                .hint
+                .code()
+                .is_some_and(|code| code.scrollbar.borrow().is_some())
+        {
+            return;
+        }
+        let mut style = fixed(0., 0.);
+        style.absolute = true;
+        let holder = ui.container(self.node, Layout::Overlay, style);
+        if let Some(style) = ui.take_scrollbar_style(self.node) {
+            ui.keep_scrollbar_style(holder, style);
+        }
+        let (offset, size, extent) = (
+            ui.signal(0_f32),
+            ui.signal((0_f32, 0_f32)),
+            ui.signal(0_f32),
+        );
+        *self.hint.code_made().scrollbar.borrow_mut() = Some(Box::new(EditorScrollbar {
+            offset: offset.clone(),
+            size: size.clone(),
+            extent: extent.clone(),
+            holder,
+            origin: Cell::new((0., 0.)),
+            drawn: Cell::default(),
+        }));
+        crate::compose_scrollbar::mount(ui, holder, offset.clone(), size, extent, false);
+        // The bar's drag, its track's press and its keys write the offset:
+        // the text follows.
+        let (editor, runtime) = (self.clone(), ui.runtime.clone());
+        ui.bind(self.node, move || {
+            let wanted = offset.get();
+            runtime.untracked(|| {
+                editor.set_scroll_offset(wanted);
+                // Past what it has: the bar shows where the text stopped.
+                let at = editor.scroll_offset().1;
+                if at != wanted {
+                    offset.set(at);
+                }
+            });
+        });
+        self.refresh();
+    }
+    /// Show its scroll groups' scrollbar (`View::group_scrollbar`): the one
+    /// scroll views show, across the bottom of the group that moved last (a
+    /// code block's), over its lines; its drag scrolls the group.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn mount_group_scrollbar(&self, ui: &mut Ui) {
+        let mounted = (self.hint.code()).is_some_and(|code| {
+            (code.groups_drawn.borrow().as_ref()).is_some_and(|d| d.bar.is_some())
+        });
+        if !self.multiline || mounted {
+            return;
+        }
+        let Some(viewport) = self.scene.borrow().parent(self.text) else {
+            return;
+        };
+        let mut style = fixed(0., 0.);
+        style.absolute = true;
+        let holder = ui.container(viewport, Layout::Overlay, style);
+        let (offset, size, extent) = (
+            ui.signal(0_f32),
+            ui.signal((0_f32, 0_f32)),
+            ui.signal(0_f32),
+        );
+        let bar = GroupBar {
+            offset: offset.clone(),
+            size: size.clone(),
+            extent: extent.clone(),
+            holder,
+            shown: Cell::new(None),
+        };
+        self.hint
+            .code_made()
+            .groups_drawn
+            .borrow_mut()
+            .get_or_insert_default()
+            .bar = Some(Box::new(bar));
+        crate::compose_scrollbar::mount(ui, holder, offset.clone(), size, extent, true);
+        // The bar's drag, its track's press and its keys write the offset:
+        // the group shown follows.
+        let (editor, runtime) = (self.clone(), ui.runtime.clone());
+        ui.bind(self.node, move || {
+            let wanted = offset.get();
+            runtime.untracked(|| {
+                let group = (editor.hint.code())
+                    .and_then(|code| {
+                        code.groups_drawn
+                            .borrow()
+                            .as_ref()?
+                            .bar
+                            .as_ref()?
+                            .shown
+                            .get()
+                    })
+                    .map(|(group, ..)| group);
+                if let Some(group) = group
+                    && editor.group_scroll(group) != wanted
+                {
+                    editor.set_group_scroll(group, wanted);
+                }
+            });
+        });
+        self.refresh();
     }
     /// Keep a wheel gesture that starts over it at its edges, as CSS's
     /// `overscroll-behavior: contain`: the scroll views around it don't
@@ -1673,10 +2092,158 @@ impl EditorHandle {
         if !self.multiline {
             return;
         }
-        self.hint.line_cache().set_highlighter(highlighter.clone());
-        self.natural.wrapped.set_highlighter(highlighter.clone());
-        self.natural.unwrapped.set_highlighter(highlighter);
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.set_highlighter(highlighter.clone());
+            caches.unwrapped.set_highlighter(highlighter.clone());
+        }
+        // (Caches made later take it from this one: `NaturalCaches::new`.)
+        self.hint.line_cache().set_highlighter(highlighter);
         self.natural.invalidate_spans();
+        self.refresh();
+    }
+    /// Room around each line of a multiline editor (a note's list item's
+    /// indent, a heading's space above), by line index: each line wraps in
+    /// what its indent leaves, and its carets, hits, selection and the lines
+    /// below follow. `None`: none. Only an editor given some keeps them.
+    #[doc(hidden)]
+    pub fn set_line_insets(&self, insets: Option<LineInsets>) {
+        if !self.multiline {
+            return;
+        }
+        if insets.is_none() {
+            self.release_groups();
+        }
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.set_insets(insets.clone());
+            caches.unwrapped.set_insets(insets.clone());
+        }
+        self.hint.line_cache().set_insets(insets);
+        self.natural.invalidate_spans();
+        self.refresh();
+    }
+    /// Its lines have no insets now, so none is in a scroll group: their
+    /// groups' layers go, with the line nodes in them, and its group
+    /// scrollbar shows none (the draw of an area without insets looks for
+    /// no group).
+    #[cold]
+    #[inline(never)]
+    fn release_groups(&self) {
+        let Some(code) = self.hint.code() else {
+            return;
+        };
+        let mut drawn = code.groups_drawn.borrow_mut();
+        let Some(drawn) = drawn.as_mut() else {
+            return;
+        };
+        let mut s = self.scene.borrow_mut();
+        for (_, (clip, _)) in drawn.layers.drain(..) {
+            if s.contains(clip) {
+                s.remove(clip);
+            }
+        }
+        (code.line_nodes.borrow_mut()).retain(|(_, node)| s.contains(*node));
+        drawn.moved.clear();
+        if let Some(bar) = &drawn.bar {
+            bar.shown.set(None);
+        }
+    }
+    /// Shapes drawn beside each line of a text area laid out by its lines
+    /// (`LineMark`: a list item's number, a quote's rule, a code block's
+    /// wash), given each line's index, text and highlighter state: they
+    /// scroll with their lines. `None`: none.
+    #[doc(hidden)]
+    pub fn set_line_marks(&self, marks: Option<LineMarks>) {
+        if !self.multiline {
+            return;
+        }
+        self.hint
+            .line_cache()
+            .set_marks(marks.map(MarksGiver::Each));
+        self.refresh();
+    }
+    /// `set_line_marks`, however its marks are given.
+    pub(crate) fn set_marks_giver(&self, marks: Option<MarksGiver>) {
+        if !self.multiline {
+            return;
+        }
+        self.hint.line_cache().set_marks(marks);
+        self.refresh();
+    }
+    /// Scroll the lines of scroll group `group` (`LineInset::scroll_group`)
+    /// sideways to `x`, clamped to 0 through how far its lines reach past
+    /// its frame (`group_extent`). Nothing is laid out again: its lines move
+    /// as they are. Its listener hears of a move (`on_group_scroll`).
+    #[doc(hidden)]
+    pub fn set_group_scroll(&self, group: u32, x: f32) {
+        if !self.multiline {
+            return;
+        }
+        let lines = self.hint.line_cache();
+        let limit = lines
+            .last_layout()
+            .and_then(|layout| layout.group(group))
+            .map_or(f32::INFINITY, |frame| frame.limit());
+        let x = if x.is_finite() {
+            x.clamp(0., limit)
+        } else {
+            0.
+        };
+        if lines.set_group_scroll(group, x) {
+            self.hint.hold.set(true);
+            self.refresh();
+        }
+    }
+    /// How far scroll group `group` is scrolled sideways (`set_group_scroll`).
+    #[doc(hidden)]
+    pub fn group_scroll(&self, group: u32) -> f32 {
+        match self
+            .hint
+            .code()
+            .and_then(|code| code.lines.borrow().clone())
+        {
+            Some(lines) => lines.group_scroll(group),
+            None => 0.,
+        }
+    }
+    /// Scroll group `group`'s width shown and its lines' width, from its
+    /// frame's left (for a scrollbar the app draws), once laid out; none
+    /// before, or with no line in it.
+    #[doc(hidden)]
+    pub fn group_extent(&self, group: u32) -> Option<(f32, f32)> {
+        let lines = self.hint.code()?.lines.borrow().clone()?;
+        let frame = lines.last_layout()?.group(group)?;
+        Some((frame.view, frame.content))
+    }
+    /// Be told each time a scroll group moves (`set_group_scroll`, a
+    /// sideways wheel over it, a caret revealed in it): its id and offset.
+    #[doc(hidden)]
+    pub fn on_group_scroll(&self, listener: impl Fn(u32, f32) + 'static) {
+        if !self.multiline {
+            return;
+        }
+        self.hint
+            .line_cache()
+            .on_group_scroll(Some(Rc::new(listener)));
+    }
+    /// Set scroll group `group`'s frame (`GroupFrame`): where it starts, how
+    /// wide it shows and how far its lines reach, each part `None` as its
+    /// lines say. It applies at once, laying nothing out again, and an
+    /// offset past its new limit is brought back to it (its listener hears).
+    #[doc(hidden)]
+    pub fn set_group_frame(&self, group: u32, frame: GroupFrame) {
+        if !self.multiline {
+            return;
+        }
+        let lines = self.hint.line_cache();
+        lines.set_group_frame(group, frame);
+        if let Some(limit) = lines
+            .last_layout()
+            .and_then(|layout| layout.group(group))
+            .map(|frame| frame.limit())
+            && lines.group_scroll(group) > limit
+        {
+            lines.set_group_scroll(group, limit);
+        }
         self.refresh();
     }
     /// The caret's colour (`None`: the text's, as by default) and width in
@@ -1687,11 +2254,33 @@ impl EditorHandle {
             self.refresh();
         }
     }
+    /// The selection's look, as its view styles it (`SelectionLook`).
+    pub(crate) fn set_selection_look(&self, look: SelectionLook) {
+        if self.hint.selection.replace(look) != look {
+            self.refresh();
+        }
+    }
+    /// The theme changed: ask the highlighter for its colours anew, the
+    /// lines otherwise as they were (`rehighlight` asks for what they leave
+    /// the next too).
+    pub(crate) fn recolor(&self) {
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.recolor();
+            caches.unwrapped.recolor();
+        }
+        self.natural.invalidate_spans();
+        if let Some(lines) = self.hint.code().and_then(|c| c.lines.borrow().clone()) {
+            lines.recolor();
+        }
+        self.refresh();
+    }
     /// Ask the highlighter for the lines anew (what it gives changed: a
     /// theme's colours).
     pub fn rehighlight(&self) {
-        self.natural.wrapped.rehighlight();
-        self.natural.unwrapped.rehighlight();
+        if let Some(caches) = self.natural.caches.get() {
+            caches.wrapped.rehighlight();
+            caches.unwrapped.rehighlight();
+        }
         self.natural.invalidate_spans();
         if let Some(lines) = self.hint.code().and_then(|c| c.lines.borrow().clone()) {
             lines.rehighlight();
@@ -1767,6 +2356,16 @@ impl EditorHandle {
         self.hint.value.write(&self.editor);
         self.refresh();
         Some(id)
+    }
+    /// What assistive technology reads for atom `id` instead of its text
+    /// (`Atom::name`). Whether it has that atom.
+    #[doc(hidden)]
+    pub fn set_atom_name(&self, id: u64, name: Option<std::sync::Arc<str>>) -> bool {
+        let found = self.editor.borrow_mut().set_atom_name(id, name);
+        if found {
+            self.refresh();
+        }
+        found
     }
     /// Set its atoms (a draft's): see `TextEditor::set_atoms`.
     pub fn set_atoms(&self, atoms: Vec<crate::text_edit::Atom>) {
@@ -1862,6 +2461,58 @@ impl EditorHandle {
         code.atoms_told.set(self.editor.borrow().atoms_revision());
         self.refresh();
     }
+    /// How its atoms go on the clipboard beyond the app, and come back from
+    /// it (`AtomCodec`): a script's names, data and looks. Within the app a
+    /// copy's atoms come back as they were without one.
+    #[doc(hidden)]
+    pub fn set_atom_codec(&self, codec: AtomCodec) {
+        *self.hint.code_made().atoms_made().codec.borrow_mut() = Some(Rc::new(codec));
+    }
+    /// Whether a paste makes atoms in it (`ATOMS_TYPE`): a text area that
+    /// has atoms, or listens to them, or shows them. A plain one takes the
+    /// text alone, and its host need not read the type.
+    #[doc(hidden)]
+    pub fn takes_atoms(&self) -> bool {
+        self.hint.code().and_then(CodeHint::atoms).is_some() || self.editor.borrow().has_atoms()
+    }
+    /// Its atom codec, if it has one.
+    fn atom_codec(&self) -> Option<crate::editor_atom_clipboard::Codec> {
+        let atoms = self.hint.code()?.atoms()?;
+        atoms.codec.borrow().clone()
+    }
+    /// What goes on the clipboard beside its selection's text (`text`, from
+    /// byte `start`) for its atoms: `ATOMS_TYPE`'s JSON, or none.
+    fn copied_atoms(&self, text: &str, start: usize) -> Option<String> {
+        let e = self.editor.borrow();
+        if !e.has_atoms() {
+            return None;
+        }
+        let codec = self.atom_codec();
+        crate::editor_atom_clipboard::copied(text, start, e.atoms(), codec.as_deref())
+    }
+    /// `paste`, with the atoms the clipboard's `ATOMS_TYPE` (`atoms`) holds
+    /// made over the pasted text where it is that text: one undo step.
+    #[doc(hidden)]
+    pub fn paste_with_atoms(&self, text: &str, atoms: Option<&str>) {
+        let Some(json) = atoms.filter(|_| {
+            self.takes_atoms() && self.hint.gap().is_none_or(|gap| gap.at.get().is_none())
+        }) else {
+            return self.paste(text);
+        };
+        if self.is_read_only() {
+            return;
+        }
+        let text = normalize_text(text, self.multiline);
+        let codec = self.atom_codec();
+        let made = {
+            let e = self.editor.borrow();
+            crate::editor_atom_clipboard::pasted(&text, json, e.atoms(), codec.as_deref())
+        };
+        self.preferred_x.set(None);
+        self.editor.borrow_mut().insert_pasted_atoms(&text, made);
+        self.hint.value.write(&self.editor);
+        self.refresh();
+    }
     /// Call `told` with the first line in view, from 1, whenever it changes
     /// (an outline following the text), after the editor is drawn.
     pub fn on_top_line(&self, told: impl FnMut(usize) + 'static) {
@@ -1896,14 +2547,21 @@ impl EditorHandle {
     pub fn set_typography(&self, color: Color, size: f32, font: FontStyle) {
         self.set_text_style(color, size, font, self.wrap.get());
     }
-    pub(crate) fn set_text_style(&self, color: Color, size: f32, mut font: FontStyle, wrap: bool) {
+    /// Whether it changed anything (false: the style it had).
+    pub(crate) fn set_text_style(
+        &self,
+        color: Color,
+        size: f32,
+        mut font: FontStyle,
+        wrap: bool,
+    ) -> bool {
         let wrap = wrap && self.multiline;
         let wrap_changed = self.wrap.replace(wrap) != wrap;
         font.weight = font.weight.clamp(1, 1000);
         let next = (color, size.max(1.), font);
         let previous = self.typography.borrow().clone();
         if previous == next && !wrap_changed {
-            return;
+            return false;
         }
         let metrics_changed = wrap_changed || previous.1 != next.1 || previous.2 != next.2;
         *self.typography.borrow_mut() = next;
@@ -1922,7 +2580,7 @@ impl EditorHandle {
         } else {
             let mut scene = self.scene.borrow_mut();
             if !scene.contains(self.text) {
-                return;
+                return true;
             }
             if let NodeKind::Text {
                 text, font_size, ..
@@ -1939,6 +2597,7 @@ impl EditorHandle {
             }
             scene.set_kind(self.caret, NodeKind::Rect(color));
         }
+        true
     }
     /// Refresh it if its size changed; whether it did. `laid_out`: another
     /// was refreshed in this step of the frame, which laid out all but what
@@ -1955,14 +2614,16 @@ impl EditorHandle {
         let style = scene.style(self.node);
         let shaper = scene.text_shaper_revision();
         let insets = scene.content_insets(self.node);
+        let scale = scene.pixel_scale();
         let changed = self.geometry.borrow().as_ref().is_none_or(
-            |(prev_rect, prev_style, prev_shaper, prev_insets)| {
+            |(prev_rect, prev_style, prev_shaper, prev_insets, prev_scale)| {
                 resized(
                     (prev_rect.width, prev_rect.height),
                     (bounds.width, bounds.height),
                 ) || *prev_style != style
                     || *prev_shaper != shaper
                     || *prev_insets != insets
+                    || *prev_scale != scale
             },
         );
         drop(scene);
@@ -1977,6 +2638,13 @@ impl EditorHandle {
     /// Lay out and repaint the editor from its model again.
     pub fn refresh(&self) {
         (self.refresh)();
+    }
+    /// A mount set its options: the draw they held (`text_input_styled`)
+    /// happens now, once, unless the mount draws it later.
+    pub(crate) fn finish_mount(&self) {
+        if self.hint.mount_held.replace(0) == 2 && !input_draw_pending(self.node, &self.scene) {
+            self.refresh();
+        }
     }
     /// The selected text, for the clipboard; empty in a password field.
     pub fn copy(&self) -> String {
@@ -2139,6 +2807,32 @@ impl EditorHandle {
     pub fn redo(&self) -> bool {
         self.step(TextEditor::redo)
     }
+    /// Run `edit` as its key would, a move extending the selection with
+    /// `extend` (a read-only field moves, never changes): whether the
+    /// selection or the text changed.
+    #[doc(hidden)]
+    pub fn edit(&self, edit: crate::text_edit::EditAction, extend: bool) -> bool {
+        if edit.changes_text() && self.is_read_only() {
+            return false;
+        }
+        if let Some(gap) = self.hint.gap() {
+            gap.go(None);
+        }
+        if !self.editor.borrow_mut().apply(edit, extend) {
+            return false;
+        }
+        self.position.set(TextPosition {
+            byte_offset: self.editor.borrow().selection().focus,
+            affinity: TextAffinity::After,
+        });
+        self.preferred_x.set(None);
+        if edit.changes_text() {
+            self.hint.value.write(&self.editor);
+        }
+        self.hint.reveal.set(true);
+        self.refresh();
+        true
+    }
     fn step(&self, step: fn(&mut TextEditor) -> bool) -> bool {
         if self.is_read_only() || !step(&mut self.editor.borrow_mut()) {
             return false;
@@ -2260,6 +2954,65 @@ pub(crate) fn write_clipboard(
 ) -> bool {
     content.write(&*platform.0)
 }
+/// A text area's text, atoms and undo, as scripts edit it on every target
+/// (`NodeHandle::text_edits`): the desktop's `EditorHandle`, or a DOM text
+/// area with atoms over its own model. (Pin line.)
+#[doc(hidden)]
+pub trait TextEdits {
+    /// Its committed text.
+    fn text(&self) -> String;
+    /// Its atoms, by start.
+    fn atoms(&self) -> Vec<crate::text_edit::Atom>;
+    /// `EditorHandle::insert_atom`: `label` an atom over the selection or
+    /// `range` (bytes), one undo step; its id, or none.
+    fn insert_atom(
+        &self,
+        label: &str,
+        range: Option<std::ops::Range<usize>>,
+        wash: Option<Color>,
+        payload: Option<std::sync::Arc<dyn crate::text_edit::AtomPayload>>,
+    ) -> Option<u64>;
+    /// What a reader reads for atom `id` (`Atom::name`); whether it has it.
+    fn set_atom_name(&self, id: u64, name: Option<std::sync::Arc<str>>) -> bool;
+    /// Undo its last step; whether there was one.
+    fn undo(&self) -> bool;
+    /// Redo the last step undone; whether there was one.
+    fn redo(&self) -> bool;
+    fn can_undo(&self) -> bool;
+    fn can_redo(&self) -> bool;
+}
+impl TextEdits for EditorHandle {
+    fn text(&self) -> String {
+        self.editor.borrow().text().into_owned()
+    }
+    fn atoms(&self) -> Vec<crate::text_edit::Atom> {
+        EditorHandle::atoms(self)
+    }
+    fn insert_atom(
+        &self,
+        label: &str,
+        range: Option<std::ops::Range<usize>>,
+        wash: Option<Color>,
+        payload: Option<std::sync::Arc<dyn crate::text_edit::AtomPayload>>,
+    ) -> Option<u64> {
+        EditorHandle::insert_atom(self, label, range, wash, payload)
+    }
+    fn set_atom_name(&self, id: u64, name: Option<std::sync::Arc<str>>) -> bool {
+        EditorHandle::set_atom_name(self, id, name)
+    }
+    fn undo(&self) -> bool {
+        EditorHandle::undo(self)
+    }
+    fn redo(&self) -> bool {
+        EditorHandle::redo(self)
+    }
+    fn can_undo(&self) -> bool {
+        self.editor.borrow().can_undo()
+    }
+    fn can_redo(&self) -> bool {
+        self.editor.borrow().can_redo()
+    }
+}
 /// The layout and notification passes a frame takes to settle.
 const LAYOUT_PASSES: usize = 64;
 /// How much of a point a size or a position may differ by and be the same
@@ -2293,6 +3046,15 @@ impl Drop for FramePreparationGuard<'_> {
     fn drop(&mut self) {
         self.0.set(false);
     }
+}
+
+/// A menu's own scroller (`compose_menu_scroll`), kept with its viewport
+/// (`Ui::retain`) for `Ui::scroll_report`: its offset, and its viewport's
+/// and content's sizes.
+pub(crate) struct MenuScroll {
+    pub offset: Signal<f32>,
+    pub size: Signal<(f32, f32)>,
+    pub extent: Signal<(f32, f32)>,
 }
 
 /// An open popup: where its window is, in window coordinates, and what it is.
@@ -2353,9 +3115,58 @@ fn memchr_count(byte: u8, bytes: &[u8]) -> usize {
     bytes.iter().filter(|&&b| b == byte).count()
 }
 
+/// A focused field's caret bar at (`cx`, `cy`) in its text, `width` wide:
+/// centred on its place, as Blink's (`caret_left -= caret_width / 2`), no
+/// further back than the line's start, on a whole device pixel of the
+/// line's box (`ClampAndRound`): the text's own, plus how far an aligned
+/// line lies into the field (its lead, a negative `scroll`), as Blink's
+/// line offset is in the caret's rect before it rounds (a right-to-left
+/// field's caret a device pixel from the text's start at 2x and 1.25x
+/// otherwise). A gap's bar as it is placed; within the field's `inner`
+/// width (Blink's clamp: a right-aligned line's start keeps its bar inside),
+/// moved by its `scroll` unless it wraps; then on whole device pixels where it
+/// lies, as Blink's caret rect is (placed by its translation, which paint
+/// adds unsnapped). Out of line: one field a window has focused, so every
+/// other's draw runs none of it.
+#[cold]
+#[inline(never)]
+fn place_caret(
+    scene: &Scene,
+    caret: NodeId,
+    (cx, cy): (f32, f32),
+    width: f32,
+    gap: bool,
+    (inner, wraps): (f32, bool),
+    scroll: (f32, f32),
+) -> Transform {
+    let lead = match wraps {
+        true => 0.,
+        false => (-scroll.0).max(0.),
+    };
+    let left = match gap {
+        true => cx,
+        // Rounded, then no further back than the line's start.
+        false => {
+            crate::scene::device_pixel(cx - width / 2. + lead, scene.pixel_scale()).max(0.) - lead
+        }
+    };
+    let at = Transform {
+        x: match wraps {
+            true => left,
+            false => left - scroll.0,
+        }
+        .min((inner - width).max(0.)),
+        y: cy - scroll.1,
+    };
+    scene.translation_on_pixels(caret, at)
+}
+
 /// An editor's text style as its text shows: `Start` is its right when the
 /// editor runs right to left. Its inner nodes lay out left to right (they
 /// are placed from this layout), so the scene doesn't resolve it for them.
+/// A normal line is the scene's at its pixel scale (`LineHeight::normal_at`),
+/// as its text node's is: the caret and the line's centre in a field are
+/// placed from this layout.
 fn editor_font<'a>(
     scene: &Scene,
     node: NodeId,
@@ -2363,16 +3174,33 @@ fn editor_font<'a>(
 ) -> std::borrow::Cow<'a, FontStyle> {
     use crate::text_layout::TextAlign;
     let rtl = || scene.contains(node) && scene.direction(node) == crate::scene::Direction::Rtl;
+    let scale = scene.pixel_scale();
     let align = match font.align {
         TextAlign::Start if rtl() => TextAlign::Right,
         TextAlign::End if rtl() => TextAlign::Left,
         TextAlign::End => TextAlign::Right,
-        _ => return std::borrow::Cow::Borrowed(font),
+        // A normal line at 1x (or no scale) is the font's own.
+        _ if !(font.line_height.is_normal() && scale > 0. && scale != 1.) => {
+            return std::borrow::Cow::Borrowed(font);
+        }
+        align => align,
     };
-    std::borrow::Cow::Owned(FontStyle {
+    std::borrow::Cow::Owned(editor_font_as(font, align, scale))
+}
+/// `font` aligned to `align`, a normal line at `scale` (`editor_font`): out
+/// of line, as most editors' fonts are their own.
+#[cold]
+#[inline(never)]
+fn editor_font_as(font: &FontStyle, align: crate::text_layout::TextAlign, scale: f32) -> FontStyle {
+    FontStyle {
         align,
+        line_height: if font.line_height.is_normal() {
+            crate::text_layout::LineHeight::normal_at(scale)
+        } else {
+            font.line_height
+        },
         ..font.clone()
-    })
+    }
 }
 
 /// A long text's layout by its lines, the editor's last if the text is the
@@ -2805,6 +3633,12 @@ pub(crate) struct UiStorage {
     /// The host's way to picture what the window last showed (`Ui::on_snapshot`).
     snapshotter: RefCell<Option<Snapshotter>>,
     popup_snapshotter: RefCell<Option<PopupSnapshotter>>,
+    /// Until when the host shows no new frame (`Ui::hold_frames`).
+    pub(crate) frames_held: Cell<Option<Instant>>,
+    /// The first hold since the host drew a frame (`Ui::held_frame_drawn`).
+    pub(crate) held_since: Cell<Option<Instant>>,
+    /// Whether the host has drawn one: none is held before.
+    pub(crate) frame_drawn: Cell<bool>,
     /// The window's zoom (`zoom`), 1 at 100%.
     pub(crate) zoom: Cell<f64>,
     /// The app turned zoom off (`set_zoomable`).
@@ -2839,6 +3673,8 @@ pub(crate) struct UiStorage {
     /// What spare time is for (`crate::spare`).
     spare: crate::spare::SpareWork,
     editors: RefCell<crate::scene::NodeMap<EditorHandle>>,
+    /// Subtrees moved rather than built again (`compose::portable`).
+    pub(crate) portables: crate::portable::Portables,
     /// What takes a person's paste, for the few editors asked to (`View::on_paste`).
     paste_hooks: RefCell<crate::scene::NodeMap<PasteHook>>,
     /// What decides what a copy or cut puts on the clipboard, for the few
@@ -3246,6 +4082,9 @@ impl Ui {
             popup_soon_sent: Cell::new(false),
             snapshotter: RefCell::new(None),
             popup_snapshotter: RefCell::new(None),
+            frames_held: Cell::new(None),
+            held_since: Cell::new(None),
+            frame_drawn: Cell::new(false),
             zoom: Cell::new(1.),
             zoom_off: Cell::new(false),
             zoom_host: RefCell::new(Vec::new()),
@@ -3264,6 +4103,7 @@ impl Ui {
             removed: Cell::new(false),
             spare: Default::default(),
             editors: RefCell::default(),
+            portables: Default::default(),
             paste_hooks: RefCell::default(),
             copy_hooks: RefCell::default(),
             editor_layout: RefCell::new(None),
@@ -3461,12 +4301,17 @@ impl Ui {
     /// Append a line of text under `parent`, in the theme's text colour and
     /// size, which assistive technology reads as a label.
     pub fn label(&mut self, parent: NodeId, text: impl Into<String>, style: Style) -> NodeId {
-        let text = text.into();
+        self.label_text(parent, text.into().into(), style)
+    }
+    /// [`Ui::label`] of text as a node holds it.
+    #[doc(hidden)]
+    pub fn label_text(&mut self, parent: NodeId, text: crate::TextStr, style: Style) -> NodeId {
         let theme = self.theme_scope();
         let n = self.scene.borrow_mut().append(
             parent,
             NodeKind::Text {
-                text: text.as_str().into(),
+                // One text for both: its scene entry and its name.
+                text: text.clone(),
                 color: theme.color_untracked(tok::TEXT_PRIMARY),
                 font_size: theme.number_untracked(tok::FONT_SIZE_MD),
             },
@@ -3474,7 +4319,7 @@ impl Ui {
         );
         self.semantics
             .borrow_mut()
-            .set(n, SemanticNode::new(Role::Label, text));
+            .set(n, SemanticNode::of_text(Role::Label, text));
         self.storage.owned.borrow_mut().entry(n).or_default();
         n
     }
@@ -3485,8 +4330,9 @@ impl Ui {
         let a = self.semantics.clone();
         self.bind(n, move || {
             value.with(|v| {
-                scene.borrow_mut().set_text(n, v.as_str());
-                a.borrow_mut().set_label(n, v);
+                let text = crate::TextStr::from(v.as_str());
+                scene.borrow_mut().set_text_str(n, text.clone());
+                a.borrow_mut().set_label_text(n, text);
             });
         });
         n
@@ -4185,6 +5031,32 @@ impl Ui {
             .or_default()
             .push(Rc::new(RefCell::new(f)));
     }
+    /// `(offset, range)` of the first scroll view in `root`'s subtree (itself
+    /// included), depth first, if any.
+    #[doc(hidden)]
+    pub fn scroll_within(&self, scene: &Scene, root: NodeId) -> Option<(f32, f32)> {
+        // The root itself may be inside one (its content), which the report
+        // finds from there.
+        if let Some((offset, range, _)) = self.scroll_report(root) {
+            return Some((offset, range));
+        }
+        let mut stack = vec![(root, 0_usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if let Some((offset, range, _)) = self.scroll_report(node) {
+                return Some((offset, range));
+            }
+            if depth < 4 {
+                stack.extend(
+                    scene
+                        .children(node)
+                        .iter()
+                        .rev()
+                        .map(|child| (*child, depth + 1)),
+                );
+            }
+        }
+        None
+    }
     fn popup_infos(&self) -> Vec<PopupInfo> {
         let scene = self.scene.borrow();
         let kinds = self.storage.popup_kinds.borrow();
@@ -4394,7 +5266,8 @@ impl Ui {
         self.storage.pixel_scale.clone()
     }
     /// Whether input is being dispatched, so a scroll now is the user's.
-    pub(crate) fn is_dispatching(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_dispatching(&self) -> bool {
         self.storage.dispatching.get()
     }
     /// Hold the style of the element opening now (`None`: it has none).
@@ -4517,7 +5390,26 @@ impl Ui {
     /// or content inside). An offset past its range and a stretch left
     /// behind look alike on screen; these tell them apart.
     pub fn scroll_report(&self, id: NodeId) -> Option<(f32, f32, f32)> {
-        crate::elastic::report(self, id)
+        if let Some(report) = crate::elastic::report(self, id) {
+            return Some(report);
+        }
+        let scene = self.scene.borrow();
+        let owned = self.storage.owned.borrow();
+        // A menu's, from its viewport, its content, or just inside.
+        std::iter::once(id)
+            .chain(scene.ancestors(id).take(3))
+            .find_map(|node| {
+                let resources = &owned.get(&node)?.resources;
+                resources
+                    .iter()
+                    .find_map(|r| r.downcast_ref::<MenuScroll>())
+            })
+            .map(|menu| {
+                let range = (menu.extent.with_untracked(|e| e.1)
+                    - menu.size.with_untracked(|s| s.1))
+                .max(0.);
+                (menu.offset.with_untracked(|o| *o), range, 0.)
+            })
     }
     /// Take a trackpad's swipe between pages as navigation, as Safari does:
     /// a gesture that starts across where nothing under it scrolls that way
@@ -4550,12 +5442,37 @@ impl Ui {
             .chain(scene.ancestors(hit))
             .find_map(|node| lines.get(&node).copied())
     }
+    /// The size (width, height, logical points) of the innermost scroll view
+    /// at (`x`, `y`): what GTK's wheel step is worked out from (a notch scrolls
+    /// pow(page, 2/3), the page its view's size that way). `None` over no
+    /// scroll view. Walked once a notch, from what is under the pointer: a
+    /// scroll view keeps nothing for it.
+    #[doc(hidden)]
+    #[cold]
+    pub fn wheel_page_at(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let scene = self.scene.borrow();
+        let hit = scene.hit_test(x, y)?;
+        let content = std::iter::once(hit)
+            .chain(scene.ancestors(hit))
+            .find(|node| scene.is_scroll_content(*node))?;
+        let viewport = scene.world_bounds(scene.parent(content)?);
+        Some((viewport.width, viewport.height))
+    }
     /// A touch pan's phase, for scroll views that page: they follow a pan as a
     /// trackpad's gesture, not as a wheel's notches. Nothing else hears of it, so
     /// a pan of any other view is what it would be without this.
     #[doc(hidden)]
     pub fn paging_gesture(&self, phase: crate::input::ScrollGesture) {
         crate::paging::gesture(self, phase);
+    }
+    /// When the platform says the scroll being dispatched happened (its
+    /// event's own time, on this thread's clock), until set again; `None`:
+    /// when it arrives. Paged views measure how fast the fingers lifted by
+    /// it, as `UIScrollView` does by its touches' times: an app busy drawing
+    /// takes a swipe's events together, so when they arrive says little.
+    #[doc(hidden)]
+    pub fn set_scroll_time(&self, at: Option<Instant>) {
+        crate::paging::set_scroll_time(at);
     }
     pub(crate) fn paging_state(&self) -> &RefCell<crate::paging::State> {
         &self.storage.paging
@@ -4585,6 +5502,12 @@ impl Ui {
     /// ever (`Ui::dismiss_popups`). The host's to tell, as focus changes.
     pub fn set_app_active(&self, active: bool) {
         self.scene.borrow_mut().set_popups_held(!active);
+    }
+    /// Whether the window is the active one now, its keys going to it
+    /// (`Ui::set_window_active`).
+    #[doc(hidden)]
+    pub fn window_is_active(&self) -> bool {
+        !self.storage.selection.borrow().inactive
     }
     /// Whether the window is the active one, its keys going to it
     /// (`Ui::set_window_active`), as it changes.
@@ -4888,6 +5811,15 @@ impl Ui {
             .borrow_mut()
             .retain(|(_, other)| *other != overlay);
     }
+    /// Whether `node` keeps a `T` (`NodeHandle::retain`).
+    #[doc(hidden)]
+    pub fn retains<T: Any>(&self, node: NodeId) -> bool {
+        self.storage
+            .owned
+            .borrow()
+            .get(&node)
+            .is_some_and(|owned| owned.resources.iter().any(|r| r.is::<T>()))
+    }
     /// Each portal's owner and overlay, in the order they mounted: a
     /// modal's, popover's or menu's panel shows in an overlay under the
     /// document root (or an outer portal's), outside the subtree of the
@@ -4977,15 +5909,17 @@ impl Ui {
             let scene = self.scene.borrow();
             let observed = self.storage.observed_visibility.borrow();
             let margins = self.storage.visibility_margins.borrow();
-            let mut pass = crate::scene::ShownPass::default();
             fresh
                 .into_iter()
                 .filter_map(|node| {
                     let observed = observed.get(&node).filter(|_| scene.contains(node))?;
-                    let margin = margins.get(&node).copied();
-                    let mut kept = observed.kept.get();
-                    let now = scene.shows_within_kept(node, margin, &mut kept, &mut pass);
-                    observed.kept.set(kept);
+                    // The full walk, as `shows_within_kept` would take it:
+                    // what it keeps (and its one call, inlined in the
+                    // frame's gather) stays the frame's.
+                    let now = match margins.get(&node) {
+                        Some(margin) => scene.shows_within(node, *margin),
+                        None => scene.visible_bounds(node).is_some(),
+                    };
                     let signal = &observed.signal;
                     signal
                         .with_untracked(|told| *told != now)
@@ -5043,6 +5977,14 @@ impl Ui {
     /// no text where the clipboard holds something else (an image), and
     /// nothing borrowed that the hook may use: it may read the clipboard.
     pub fn paste_into(&self, editor: &EditorHandle, text: Option<&str>) {
+        self.paste_into_with(editor, text, None);
+    }
+    /// `paste_into`, with what the clipboard holds of `ATOMS_TYPE` (`atoms`):
+    /// a copy's atoms made again over the pasted text, where the editor
+    /// takes atoms (`EditorHandle::takes_atoms`; hosts read the type only
+    /// for one that does).
+    #[doc(hidden)]
+    pub fn paste_into_with(&self, editor: &EditorHandle, text: Option<&str>, atoms: Option<&str>) {
         if editor.is_read_only() {
             return;
         }
@@ -5051,7 +5993,7 @@ impl Ui {
             return;
         }
         if let Some(text) = text {
-            editor.paste(text);
+            editor.paste_with_atoms(text, atoms);
         }
     }
     #[cold]
@@ -5069,7 +6011,8 @@ impl Ui {
         }
     }
     /// The person copied (or, with `cut`, cut) out of `editor` (a key, the
-    /// Edit menu, its context menu, `EditorHandle::copy_to_clipboard`): its
+    /// Edit menu, its context menu, `EditorHandle::copy_to_clipboard`,
+    /// `clipboard_shortcut`): its
     /// `View::on_copy` says what goes on the clipboard, else its selection's
     /// text, and `write` puts it there (text, HTML and types beside it). A
     /// password field gives nothing and asks no hook; nor does an empty
@@ -5101,9 +6044,16 @@ impl Ui {
             range,
             text: &text,
         };
-        let content = hook
-            .and_then(|hook| hook(&request))
-            .unwrap_or_else(|| ClipboardContent::new(text, None));
+        let start = request.range.start;
+        let content = hook.and_then(|hook| hook(&request)).unwrap_or_else(|| {
+            // Its atoms beside the text, where it has some in the selection.
+            let atoms = editor.copied_atoms(&text, start);
+            let mut content = ClipboardContent::new(text, None);
+            if let Some(atoms) = atoms {
+                content.types.push((ATOMS_TYPE.to_owned(), atoms));
+            }
+            content
+        });
         if !write(content) {
             return false;
         }
@@ -5164,7 +6114,11 @@ impl Ui {
         match command {
             EditCommand::Paste => {
                 let text = platform.clipboard_text();
-                self.paste_into(&editor, text.as_deref());
+                let atoms = editor
+                    .takes_atoms()
+                    .then(|| platform.clipboard_typed(ATOMS_TYPE))
+                    .flatten();
+                self.paste_into_with(&editor, text.as_deref(), atoms.as_deref());
             }
             EditCommand::Copy | EditCommand::Cut => {
                 self.copy_from(&editor, command == EditCommand::Cut, write);
@@ -5252,6 +6206,10 @@ impl Ui {
     fn prepare_for<const AHEAD: bool>(&self) -> Result<(), LayoutFeedbackError> {
         if self.storage.preparing_frame.get() {
             return Ok(());
+        }
+        // Portables taken out and not mounted again since go now.
+        if self.storage.portables.any_parked.get() {
+            self.remove_parked();
         }
         // Drain any folded-row drag-end notifications deferred during a caught
         // panic unwind before settling geometry for the next frame or event.
@@ -5473,9 +6431,9 @@ impl Ui {
             found
         };
         let semantics = self.semantics.borrow();
-        let (role, label) = semantics
-            .get(focused)
-            .map_or((None, String::new()), |s| (Some(s.role), s.label.clone()));
+        let (role, label) = semantics.get(focused).map_or((None, String::new()), |s| {
+            (Some(s.role), s.label.as_str().to_owned())
+        });
         Some(FocusTrail {
             role,
             label,
@@ -6534,6 +7492,7 @@ impl Ui {
             crate::scroll_reveal::next_step(self),
             crate::caret_blink::next(self),
             crate::find::next_step(self),
+            self.scene.borrow().snaps_settle_at(),
         ]
         .into_iter()
         .flatten()
@@ -6566,9 +7525,11 @@ impl Ui {
             return Ok(false);
         }
         let keys = self.input.advance_key_sequence(&self.scene, now);
-        if keys {
+        let settled = self.scene.borrow_mut().settle_snaps(now);
+        if keys || settled {
             self.try_prepare_frame()?;
         }
+        let keys = keys || settled;
         // A selection drag held past a scroll viewport's edge.
         let keys = if self.advance_selection_scroll(now) {
             self.try_prepare_frame()?;
@@ -6736,6 +7697,162 @@ impl Ui {
             }
         }
     }
+    /// Park the portables in `node`'s subtree, each taken out of the tree
+    /// with its own subtree, for its key's next mount: whether `node` was
+    /// one (nothing left to remove).
+    #[cold]
+    #[inline(never)]
+    fn park_portables(&self, node: NodeId) -> bool {
+        if let Some(from) = self.storage.portables.moved_away(node)
+            && self.scene.borrow().contains(from)
+        {
+            return true;
+        }
+        let ids = {
+            let scene = self.scene.borrow();
+            let mut ids = vec![node];
+            let mut i = 0;
+            while i < ids.len() {
+                ids.extend_from_slice(scene.children(ids[i]));
+                i += 1;
+            }
+            ids
+        };
+        let roots = self.storage.portables.roots_in(&ids);
+        // Outermost first (`ids` is breadth first): one inside another goes
+        // with it.
+        let mut parked: Vec<NodeId> = Vec::new();
+        for root in roots {
+            let inside = {
+                let scene = self.scene.borrow();
+                let mut at = scene.parent(root);
+                let mut inside = false;
+                while let Some(p) = at {
+                    if parked.contains(&p) {
+                        inside = true;
+                        break;
+                    }
+                    if p == node {
+                        break;
+                    }
+                    at = scene.parent(p);
+                }
+                inside
+            };
+            if inside {
+                continue;
+            }
+            self.scene.borrow_mut().detach(root);
+            self.storage.portables.park(root);
+            parked.push(root);
+        }
+        parked.first() == Some(&node)
+    }
+    /// Remove the portables still parked: their key was not mounted again,
+    /// nor any inside them (they go too, at once).
+    #[cold]
+    #[inline(never)]
+    fn remove_parked(&self) {
+        for parked in self.storage.portables.take_parked() {
+            self.remove_parked_one(parked);
+        }
+    }
+    /// Remove the parked portable `parked`, and every portable inside it.
+    fn remove_parked_one(&self, parked: NodeId) {
+        if !self.scene.borrow().contains(parked) {
+            return;
+        }
+        let inside = {
+            let scene = self.scene.borrow();
+            let mut ids = vec![parked];
+            let mut i = 0;
+            while i < ids.len() {
+                ids.extend_from_slice(scene.children(ids[i]));
+                i += 1;
+            }
+            ids
+        };
+        self.storage.portables.forget_in(&inside);
+        let root = self.scene.borrow().root();
+        self.scene.borrow_mut().attach(parked, root);
+        let _held = self.runtime.hold_effects();
+        self.remove_as(parked, usize::MAX);
+    }
+    /// Mount `key`'s portable under `parent`: the one parked or mounted
+    /// elsewhere, moved here (its state kept), if there is one.
+    pub(crate) fn take_portable(&self, key: &str, parent: NodeId) -> Option<NodeId> {
+        if self.storage.portables.live.get() == 0 {
+            return None;
+        }
+        let from = {
+            let scene = self.scene.borrow();
+            let root = self
+                .storage
+                .portables
+                .state
+                .borrow()
+                .keys
+                .get(key)
+                .copied()?;
+            match scene.contains(root) {
+                true => scene.parent(root),
+                false => None,
+            }
+        };
+        // Out of a parked one (`parked_top`), that one goes now: what is
+        // left of it would show a hole if mounted again, and its regions,
+        // live until it goes, would find a child gone.
+        let broken = match from {
+            Some(from) if self.storage.portables.any_parked.get() => self
+                .parked_top(from)
+                .filter(|&top| self.parked_top(parent) != Some(top)),
+            _ => None,
+        };
+        let root = self.storage.portables.take(key, from)?;
+        let mut scene = self.scene.borrow_mut();
+        if !scene.contains(root) {
+            return None;
+        }
+        if from.is_some() {
+            scene.detach(root);
+        }
+        scene.attach(root, parent);
+        drop(scene);
+        if let Some(top) = broken {
+            self.remove_parked_one(top);
+        }
+        Some(root)
+    }
+    /// The parked portable `node` is in (or is), if it is in one.
+    #[cold]
+    #[inline(never)]
+    fn parked_top(&self, node: NodeId) -> Option<NodeId> {
+        let scene = self.scene.borrow();
+        let mut top = node;
+        while let Some(parent) = scene.parent(top) {
+            top = parent;
+        }
+        let parked =
+            top != scene.root() && self.storage.portables.state.borrow().parked.contains(&top);
+        parked.then_some(top)
+    }
+    /// `root`, mounted as no portable, as `key`'s if the key names none.
+    pub(crate) fn adopt_portable(&self, key: &std::rc::Rc<str>, root: NodeId) {
+        let named = self
+            .storage
+            .portables
+            .state
+            .borrow()
+            .keys
+            .contains_key(&**key);
+        if !named && self.scene.borrow().contains(root) {
+            self.storage.portables.mounted(key.clone(), root);
+        }
+    }
+    /// `root`, just mounted as `key`'s portable.
+    pub(crate) fn mounted_portable(&self, key: std::rc::Rc<str>, root: NodeId) {
+        self.storage.portables.mounted(key, root);
+    }
     /// Free what `ids`, nodes a large removal took out of the scene, held.
     fn free_removed(&self, ids: &[NodeId]) {
         let owned: Vec<_> = {
@@ -6862,8 +7979,13 @@ impl Ui {
         self.remove_as(node, index);
     }
     #[inline(never)]
-    fn remove_as(&mut self, node: NodeId, index: usize) {
+    fn remove_as(&self, node: NodeId, index: usize) {
         if !self.scene.borrow().contains(node) {
+            return;
+        }
+        // Portables in it are kept, out of the tree, for their key's next
+        // mount (`compose::portable`): only while any is.
+        if self.storage.portables.live.get() != 0 && self.park_portables(node) {
             return;
         }
         let mut ids = vec![node];
@@ -6930,7 +8052,7 @@ impl Ui {
     /// accessibility tree and input at once, and its nodes are freed over
     /// the next frames. Its effects stop now and its components' resources
     /// (tasks, timers, cleanups) drop now, as a small subtree's do.
-    fn remove_large(&mut self, node: NodeId) {
+    fn remove_large(&self, node: NodeId) {
         let (cached_layout, refocus) = self.before_removal(node);
         // No id names its nodes from here: the scene no longer has them.
         let ids = self.scene.borrow_mut().kill(node);
@@ -7146,25 +8268,6 @@ impl Ui {
         let scroll = Rc::new(RefCell::new((0f32, 0f32)));
         // Carries the selection's highlight, made when one first shows.
         let selection_node: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
-        // A selection showing when the theme (or the system's accent)
-        // changes takes the new look, as one drawn after it would.
-        {
-            let (node, scene, theme) = (selection_node.clone(), self.scene.clone(), theme.clone());
-            self.bind_marked(root, true, move || {
-                let color = theme.color(tok::SELECTION);
-                let mut s = scene.borrow_mut();
-                if let Some(id) = node.get()
-                    && let Some(shown) = s.text_highlight(id).cloned()
-                {
-                    let look = crate::scene::TextHighlight {
-                        color,
-                        radius: theme.number_untracked(tok::SELECTION_RADIUS).max(0.),
-                        ..shown
-                    };
-                    s.set_text_highlight(id, Some(look));
-                }
-            });
-        }
         self.semantics.borrow_mut().set(
             root,
             SemanticNode::new(
@@ -7185,6 +8288,7 @@ impl Ui {
         let focus = focused.clone();
         let draw_caret_width = self.storage.caret_width.clone();
         let draw_blink = self.storage.caret_blink.clone();
+        let draw_window = Rc::downgrade(&self.storage);
         let scroll_for_draw = scroll.clone();
         let scroll_limit = Rc::new(Cell::new((0f32, 0f32)));
         let draw_scroll_limit = scroll_limit.clone();
@@ -7218,15 +8322,46 @@ impl Ui {
                 limit: scroll_limit.clone(),
             },
         ));
+        // A view's editor draws once its mount has set its options.
+        if styled {
+            hint.mount_held.set(1);
+        }
         let wheel_hint = hint.clone();
         hint.composition_layer.set(Some(preedit_layer));
         let draw_hint = hint.clone();
+        // A selection showing when the theme (or the system's accent)
+        // changes takes the new look, as one drawn after it would; what its
+        // view sets stays.
+        {
+            let (node, scene, theme) = (selection_node.clone(), self.scene.clone(), theme.clone());
+            let hint = hint.clone();
+            self.bind_marked(root, true, move || {
+                let color = theme.color(tok::SELECTION);
+                let own = hint.selection.get();
+                let mut s = scene.borrow_mut();
+                if let Some(id) = node.get()
+                    && let Some(shown) = s.text_highlight(id).cloned()
+                {
+                    let look = crate::scene::TextHighlight {
+                        color: own.background.unwrap_or(color),
+                        radius: own
+                            .radius
+                            .unwrap_or_else(|| theme.number_untracked(tok::SELECTION_RADIUS))
+                            .max(0.),
+                        ..shown
+                    };
+                    s.set_text_highlight(id, Some(look));
+                }
+            });
+        }
         let reveal_caret = hint.clone();
         // Its text's line count and its semantic value, by the revision of
         // the text they are for.
         let draw_line_count: Cell<Option<(u64, usize)>> = Cell::new(None);
         let sized_by_content = Cell::new(false);
-        let draw_semantic_revision: Cell<Option<u64>> = Cell::new(None);
+        // The text's revision told to assistive technology, and whether
+        // as a password's.
+        let draw_semantic_revision: Cell<Option<(u64, bool)>> = Cell::new(None);
         let watched_theme = theme.clone();
         let refresh: Rc<dyn Fn()> = Rc::new(move || {
             let e = edit.borrow();
@@ -7283,6 +8418,7 @@ impl Ui {
                 root_style.clone(),
                 s.text_shaper_revision(),
                 s.content_insets(root),
+                s.pixel_scale(),
             ));
             let padding = if styled {
                 s.content_insets(root)
@@ -7431,7 +8567,7 @@ impl Ui {
             // Selection and policy changes retain the same immutable paint text.
             let paint_text = match s.kind(text) {
                 NodeKind::Text { text, .. } if text.as_ref() == shown_text => text.clone(),
-                _ => std::sync::Arc::from(shown_text),
+                _ => crate::TextStr::from(shown_text),
             };
             s.set_kind(
                 text,
@@ -7484,7 +8620,7 @@ impl Ui {
             // At a gap (`EditorHandle::set_gaps`): a short bar along it;
             // else a hair inside or outside a span's edge (`set_caret_edges`).
             let gap_at = draw_hint.gap().and_then(|gap| gap.at.get());
-            let place_caret = |caret_rect: Rect| match gap_at {
+            let caret_at = |caret_rect: Rect| match gap_at {
                 Some(n) => (
                     0.,
                     gap_boundary_y(&*layout, &e.text(), n) - crate::editor_gap::BAR_HEIGHT / 2.,
@@ -7513,9 +8649,19 @@ impl Ui {
             };
             let entered = *scroll;
             let mut passes = 0;
-            let (caret_rect, tw, th, limit) = loop {
+            let (caret_rect, caret_clipped, tw, th, limit) = loop {
                 *scroll = entered;
-                let caret_rect = layout.caret_position(caret_position);
+                let mut caret_rect = layout.caret_position(caret_position);
+                // In a scroll group (`LineInset::scroll_group`): the group
+                // moves to show a caret moved into what its frame cuts, and
+                // one scrolled out of it is hidden. Out of line: one without
+                // groups asks one flag.
+                let mut caret_clipped = false;
+                if let Some(lines) = long_lines.as_ref().filter(|lines| lines.grouped()) {
+                    let reveal = *focus.borrow() && reveal;
+                    (caret_rect, caret_clipped) =
+                        caret_in_group(lines, caret_position, caret_rect, reveal);
+                }
                 let revealed = match place {
                     Some(at) => layout.caret_position(TextPosition {
                         byte_offset: at,
@@ -7526,7 +8672,7 @@ impl Ui {
                 let (rx, ry, rh) = match place {
                     Some(_) => (revealed.x, revealed.y, revealed.height),
                     None => {
-                        let (cx, cy) = place_caret(caret_rect);
+                        let (cx, cy) = caret_at(caret_rect);
                         (cx, cy, caret_rect.height)
                     }
                 };
@@ -7564,8 +8710,10 @@ impl Ui {
                 // Unwrapped text aligned right (right to left, by default) or
                 // centred lies that far into the field while it is narrower:
                 // as a scroll before its start, so the caret, selection and
-                // pointer, all placed from the layout, follow it.
-                let lead = (inner_width - 1. - tw).max(0.) * factor;
+                // pointer, all placed from the layout, follow it. Its end
+                // meets the padding, as Blink's line (no caret's room kept
+                // there: an input's text aligns as a div's does).
+                let lead = (inner_width - tw).max(0.) * factor;
                 scroll.0 = if lead > 0. {
                     -lead
                 } else {
@@ -7580,7 +8728,7 @@ impl Ui {
                 passes += 1;
                 // Wrapped lines are estimated until shaped: place again once those shown are.
                 let Some(lines) = long_lines.as_ref().filter(|_| passes < 4) else {
-                    break (caret_rect, tw, th, limit);
+                    break (caret_rect, caret_clipped, tw, th, limit);
                 };
                 let row = caret_rect.height;
                 lines.lines_between(scroll.1 - row, scroll.1 + inner_height + row);
@@ -7593,11 +8741,21 @@ impl Ui {
                         }) == revealed
                     })
                 {
-                    break (caret_rect, tw, th, limit);
+                    break (caret_rect, caret_clipped, tw, th, limit);
                 }
             };
             draw_scroll_limit.set(limit);
-            let (cx, cy) = place_caret(caret_rect);
+            if let Some(code) = draw_hint.code()
+                && let Some(bar) = code.scrollbar.borrow().as_ref()
+            {
+                bar.drawn.set(ScrollDrawn {
+                    node: (bounds.width, bounds.height),
+                    origin: (padding.left, padding.top),
+                    view: inner_height,
+                    content: th,
+                });
+            }
+            let (cx, cy) = caret_at(caret_rect);
             let line_height = caret_rect.height;
             if let Some(code) = draw_hint.code()
                 && code.top_line_listened.get()
@@ -7621,7 +8779,7 @@ impl Ui {
             // aligns in as the layout does; its placeholder, the field's.
             let aligned_placeholder = factor > 0. && shown.is_some();
             let unwrapped = if aligned_placeholder {
-                (inner_width - 1.).max(1.)
+                inner_width.max(1.)
             } else if factor > 0. {
                 tw + 0.01
             } else {
@@ -7707,85 +8865,101 @@ impl Ui {
                     {
                         s.damage_shown(layer);
                     }
-                    for i in shown_lines.clone() {
-                        if pool.iter().any(|(line, _)| *line == i) {
-                            continue;
-                        }
-                        let id = free.pop().unwrap_or_else(|| {
-                            s.append(
-                                layer,
-                                NodeKind::Text {
-                                    text: std::sync::Arc::from(""),
-                                    color,
-                                    font_size: size,
-                                },
-                                Style::default(),
-                            )
-                        });
-                        pool.push((i, id));
-                    }
-                    for (i, id) in pool.iter() {
-                        let line = lines.line_text(*i);
-                        let cache = draw_hint.line_cache();
-                        let colored = cache.spans(lines, *i).and_then(|spans| {
-                            // Looks are read only where it has any.
-                            let style = |looks: &[crate::editor_lines::SpanLook]| {
-                                crate::editor_lines::styled_line(
-                                    &line, &spans, color, size, &font, looks,
-                                )
-                            };
-                            if cache.has_rare() {
-                                style(&cache.looks())
-                            } else {
-                                style(&[])
-                            }
-                        });
-                        match colored {
-                            Some(rich) => {
-                                if !matches!(s.kind(*id), NodeKind::RichText { text } if **text == rich)
-                                {
-                                    s.set_kind(*id, NodeKind::RichText { text: rich.into() });
-                                }
-                            }
-                            None => {
-                                let unchanged = matches!(
-                                    s.kind(*id),
-                                    NodeKind::Text { text, color: c, font_size }
-                                        if **text == *line && *c == color && *font_size == size
-                                );
-                                if !unchanged {
-                                    s.set_kind(
-                                        *id,
-                                        NodeKind::Text {
-                                            text: line.to_arc(),
-                                            color,
-                                            font_size: size,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        s.set_font(*id, font.clone());
-                        let shaped = lines.line(*i).size();
-                        let width = wrap_width.unwrap_or(shaped.0 + 2.);
-                        let mut style = fixed(width, lines.height(*i));
-                        style.text_wrap = draw_wrap.get();
-                        s.set_style(*id, style);
-                        // The size its line was shaped to here: showing it,
-                        // or moving it, shapes it no more. A node just made is
-                        // asked for its ink in the empty box it had (where it
-                        // painted nothing; a line's box is never empty).
-                        s.know_text_size(*id, wrap_width, shaped);
-                        if s.bounds(*id).width == 0. {
-                            s.know_text_size(*id, Some(0.), shaped);
-                        }
-                        s.set_transform(
-                            *id,
-                            Transform {
-                                x: 0.,
-                                y: lines.top(*i),
-                            },
+                    // Lines with room of their own (`set_line_insets`), out
+                    // of line: a text area without places its lines as ever.
+                    if lines.has_insets() {
+                        place_lines_in_room(
+                            &mut s,
+                            lines,
+                            (&mut *pool, &mut free),
+                            layer,
+                            (shown_lines.clone(), *scroll),
+                            code,
+                            &draw_hint.line_cache(),
+                            (color, size, &font),
+                            (wrap_width, draw_wrap.get()),
                         );
+                    } else {
+                        for i in shown_lines.clone() {
+                            if pool.iter().any(|(line, _)| *line == i) {
+                                continue;
+                            }
+                            let id = free.pop().unwrap_or_else(|| {
+                                s.append(
+                                    layer,
+                                    NodeKind::Text {
+                                        text: crate::TextStr::empty(),
+                                        color,
+                                        font_size: size,
+                                    },
+                                    Style::default(),
+                                )
+                            });
+                            pool.push((i, id));
+                        }
+                        for (i, id) in pool.iter() {
+                            let line = lines.line_text(*i);
+                            let cache = draw_hint.line_cache();
+                            let colored = cache.spans(lines, *i).and_then(|spans| {
+                                // Looks are read only where it has any.
+                                let style = |looks: &[crate::editor_lines::SpanLook]| {
+                                    crate::editor_lines::styled_line(
+                                        &line, &spans, color, size, &font, looks,
+                                    )
+                                };
+                                if cache.has_rare() {
+                                    style(&cache.looks())
+                                } else {
+                                    style(&[])
+                                }
+                            });
+                            match colored {
+                                Some(rich) => {
+                                    if !matches!(s.kind(*id), NodeKind::RichText { text } if **text == rich)
+                                    {
+                                        s.set_kind(*id, NodeKind::RichText { text: rich.into() });
+                                    }
+                                }
+                                None => {
+                                    let unchanged = matches!(
+                                        s.kind(*id),
+                                        NodeKind::Text { text, color: c, font_size }
+                                            if **text == *line && *c == color && *font_size == size
+                                    );
+                                    if !unchanged {
+                                        s.set_kind(
+                                            *id,
+                                            NodeKind::Text {
+                                                text: line.to_arc().into(),
+                                                color,
+                                                font_size: size,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            s.set_font(*id, font.clone());
+                            let shaped = lines.line(*i).size();
+                            let width = wrap_width.unwrap_or(shaped.0 + 2.);
+                            let mut style = fixed(width, lines.height(*i));
+                            style.text_wrap = draw_wrap.get();
+                            s.set_style(*id, style);
+                            // The size its line was shaped to here: showing it,
+                            // or moving it, shapes it no more. A node just made is
+                            // asked for its ink in the empty box it had (where it
+                            // painted nothing; a line's box is never empty).
+                            s.know_text_size(*id, wrap_width, shaped);
+                            if s.bounds(*id).width == 0. {
+                                s.know_text_size(*id, Some(0.), shaped);
+                            }
+                            s.set_transform(
+                                *id,
+                                Transform {
+                                    x: 0.,
+                                    y: lines.top(*i),
+                                },
+                            );
+                        }
                     }
                     s.set_transform(
                         layer,
@@ -7794,15 +8968,41 @@ impl Ui {
                             y: -scroll.1,
                         },
                     );
+                    // Marks beside the lines (`set_line_marks`), out of line:
+                    // a text area without draws as ever.
+                    if lines.has_marks() || code.marks_drawn.borrow().is_some() {
+                        place_line_marks(
+                            &mut s,
+                            lines,
+                            code,
+                            (viewport, layer, selection_layer),
+                            shown_lines.clone(),
+                            &font,
+                            (inner_width, *scroll),
+                            (&theme, &draw_storage, root),
+                        );
+                    }
                 }
                 for id in free {
                     s.remove(id);
                 }
                 drop(pool);
             }
-            s.set_transform(
-                caret,
-                Transform {
+            // Only a focused field shows a caret (`caret_shown`), and focus
+            // draws again: its bar is placed as Blink's (`place_caret`), every
+            // other field's where it was.
+            let focused = *focus.borrow();
+            let placed = match focused {
+                true => place_caret(
+                    &s,
+                    caret,
+                    (cx, cy),
+                    caret_width,
+                    gap_at.is_some(),
+                    (inner_width, draw_wrap.get()),
+                    *scroll,
+                ),
+                false => Transform {
                     x: if draw_wrap.get() {
                         cx.min((inner_width - caret_width).max(0.))
                     } else {
@@ -7810,10 +9010,20 @@ impl Ui {
                     },
                     y: cy - scroll.1,
                 },
-            );
+            };
+            s.set_transform(caret, placed);
             let mut effects = s.effects(caret);
-            // Read-only text shows a selection but no caret.
-            let caret_shown = *focus.borrow()
+            // Read-only text shows a selection but no caret, and a selection
+            // shows no caret beside it, as AppKit's (`shouldDrawInsertionPoint`),
+            // GTK's and Chrome's don't: Windows' edit controls keep theirs.
+            // Untracked: a window's activity changing shows or hides the
+            // caret itself (`caret_blink::window_active_changed`), no draw.
+            let caret_shown = focused
+                && (cfg!(windows) || selection.range().is_empty())
+                && !caret_clipped
+                && draw_window
+                    .upgrade()
+                    .is_none_or(|storage| !storage.selection.borrow().inactive)
                 && !draw_read_only.get()
                 && e.preedit().is_none_or(|preedit| preedit.cursor.is_some());
             // Shown, it paints unless the host draws it (`Ui::native_caret`).
@@ -7836,11 +9046,9 @@ impl Ui {
             // focus), as AppKit's do: the selection is kept, and shows again when the
             // focus comes back. Read-only text gives its up on blur.
             let away = draw_window_blurred.get();
-            let held = away == AWAY_MENU
-                && !*focus.borrow()
-                && context_menu_holds(&draw_storage, root, true);
-            let shows_selection =
-                *focus.borrow() || away == AWAY_WINDOW || draw_read_only.get() || held;
+            let held =
+                away == AWAY_MENU && !focused && context_menu_holds(&draw_storage, root, true);
+            let shows_selection = focused || away == AWAY_WINDOW || draw_read_only.get() || held;
             // With a line more each way, so the lines in view know what they
             // meet: a selection running on past the edge is not rounded off.
             let rects: Vec<_> =
@@ -7854,6 +9062,8 @@ impl Ui {
                         .into_iter()
                         .filter_map(|r| {
                             let y = r.y - scroll.1;
+                            // (Its edges land on device pixels as it is drawn:
+                            // `TextHighlight::device_rects`.)
                             (y + r.height > -line_height && y < inner_height + line_height)
                                 .then_some((r.x - scroll.0, y, r.width, r.height))
                         })
@@ -7871,22 +9081,40 @@ impl Ui {
                 // Each range one shape, as a selection is.
                 let mut shaped: Vec<crate::scene::TextMark> = Vec::new();
                 let mut ends = Vec::new();
+                // Each shape's corners (none: the theme's mark radius), for
+                // a text area with atoms or chips; empty for the rest.
+                let mut radii: Vec<Option<f32>> = Vec::new();
                 {
                     let plain = code.decorations.borrow();
                     let shown_from = match &long_lines {
                         Some(lines) => lines.line_range(lines.line_at(scroll.1)).start,
                         None => 0,
                     };
-                    if e.has_atoms() {
-                        let base_style = code.atoms().and_then(|atoms| atoms.atom_style.borrow().clone());
+                    // A highlighter's chip spans in view: marks, as atoms' washes.
+                    let chips = match &long_lines {
+                        Some(lines) if draw_hint.highlighted() => {
+                            draw_hint.line_cache().chips_between(
+                                lines,
+                                scroll.1 - line_height,
+                                scroll.1 + inner_height + line_height,
+                            )
+                        }
+                        _ => Vec::new(),
+                    };
+                    if e.has_atoms() || !chips.is_empty() {
+                        let base_style = code
+                            .atoms()
+                            .and_then(|atoms| atoms.atom_style.borrow().clone());
                         let decorations = washed_atoms(
                             &e,
                             code.atoms().and_then(|atoms| atoms.atom_wash.get()),
                             base_style.as_deref(),
                             &plain,
+                            chips,
                         );
-                        let first = decorations.partition_point(|(range, _, _)| range.end < shown_from);
-                        for (range, mark, py) in &decorations[first..] {
+                        let first =
+                            decorations.partition_point(|(range, ..)| range.end < shown_from);
+                        for (range, mark, py, radius) in &decorations[first..] {
                             let rects = layout.selection_within(
                                 range.clone(),
                                 scroll.1,
@@ -7913,6 +9141,7 @@ impl Ui {
                                 }
                             }));
                             ends.push(shaped.len());
+                            radii.push(*radius);
                         }
                     } else {
                         let first = plain.partition_point(|(range, _)| range.end < shown_from);
@@ -7997,11 +9226,14 @@ impl Ui {
                     })
                 {
                     let atoms = code.atoms_made();
-                    let mut wanted: Vec<(
+                    // Each picture or atom icon to show: where, what, and
+                    // its well (colour, corner radius, padding) if it has one.
+                    type Wanted = (
                         Rect,
                         std::sync::Arc<crate::svg::SvgData>,
                         Option<(Color, f32, f32)>,
-                    )> = Vec::new();
+                    );
+                    let mut wanted: Vec<Wanted> = Vec::new();
                     if pictured && let Some(lines) = &long_lines {
                         let shown = draw_hint.line_cache().pictures_between(
                             lines,
@@ -8081,8 +9313,8 @@ impl Ui {
                         s.remove(shown.pop().unwrap().node);
                     }
                     for (k, (rect, svg, well)) in wanted.into_iter().enumerate() {
-                        let needs_mount = k == shown.len()
-                            || shown[k].well.is_some() != well.is_some();
+                        let needs_mount =
+                            k == shown.len() || shown[k].well.is_some() != well.is_some();
                         if needs_mount {
                             let node = if let Some((bg, radius, pad)) = well {
                                 let quad = crate::scene::QuadStyle {
@@ -8172,26 +9404,14 @@ impl Ui {
                 // The decorations, over the current line: a node of their own.
                 if !shaped.is_empty() || code.decoration_text.get().is_some() {
                     let size = (inner_width, inner_height);
-                    let atom_radius = if e.has_atoms() {
-                        code.atoms()
-                            .and_then(|atoms| {
-                                atoms
-                                    .atom_style
-                                    .borrow()
-                                    .as_deref()
-                                    .and_then(|s| s.radius)
-                            })
-                            .or_else(|| {
-                                e.atoms()
-                                    .iter()
-                                    .find_map(|a| a.style.as_deref().and_then(|s| s.radius))
-                            })
-                    } else {
-                        None
-                    };
-                    let radius = atom_radius
-                        .map_or_else(|| theme.number_untracked(tok::MARK_RADIUS), |r| r.max(0.));
-                    show_decorations(&mut s, code, size, (shaped, ends), radius);
+                    // Each shape its own corners: a chip's or an atom's, else
+                    // the theme's (a search's matches).
+                    let mark_radius = theme.number_untracked(tok::MARK_RADIUS);
+                    let radii = radii
+                        .iter()
+                        .map(|radius| radius.map_or(mark_radius, |r| r.max(0.)))
+                        .collect();
+                    show_decorations(&mut s, code, size, (shaped, ends), (mark_radius, radii));
                 }
                 // Chips behind the text: a fill a row, an icon at each start.
                 let mut drawn: Vec<(Rect, NodeKind)> = Vec::new();
@@ -8346,19 +9566,26 @@ impl Ui {
                 let mut style = fixed(inner_width, inner_height);
                 style.padding = 1.;
                 s.set_style(id, style);
+                // Its view's look, else the theme's.
+                let own = draw_hint.selection.get();
                 let highlight = crate::scene::TextHighlight {
                     // In the back while a menu has the focus.
-                    color: theme.color_untracked(if held {
-                        tok::SELECTION_INACTIVE
-                    } else {
-                        tok::SELECTION
+                    color: own.background.unwrap_or_else(|| {
+                        theme.color_untracked(if held {
+                            tok::SELECTION_INACTIVE
+                        } else {
+                            tok::SELECTION
+                        })
                     }),
                     rects: rects
                         .into_iter()
                         .map(|(x, y, w, h)| Rect::new(x, y, w, h))
                         .collect(),
-                    text_color: None,
-                    radius: theme.number_untracked(tok::SELECTION_RADIUS).max(0.),
+                    text_color: own.text,
+                    radius: own
+                        .radius
+                        .unwrap_or_else(|| theme.number_untracked(tok::SELECTION_RADIUS))
+                        .max(0.),
                 };
                 s.set_text_highlight(id, Some(highlight));
             }
@@ -8414,7 +9641,7 @@ impl Ui {
                 numbers.push(s.append(
                     gutter,
                     NodeKind::Text {
-                        text: std::sync::Arc::from(""),
+                        text: crate::TextStr::empty(),
                         color,
                         font_size: size,
                     },
@@ -8450,7 +9677,7 @@ impl Ui {
                     s.set_kind(
                         *id,
                         NodeKind::Text {
-                            text: std::sync::Arc::from(label),
+                            text: crate::TextStr::from(label),
                             color,
                             font_size: size,
                         },
@@ -8601,29 +9828,45 @@ impl Ui {
                 }));
             }
             let mut semantics = sem.borrow_mut();
-            // The text, when it changed (a long document isn't compared on a
-            // scroll); the selection always.
+            // A password's text is a bullet per character to assistive
+            // technology, as a platform's secure field is: never the text.
+            // Otherwise the text, when it changed (a long document isn't
+            // compared on a scroll); the selection always.
             if draw_hint.secure.get() {
-                // A password reads as a bullet per character, here as it
-                // shows, and its caret where it stands among them.
-                let text = e.text();
-                let at = |byte: usize| {
-                    '\u{2022}'.len_utf8() * text[..byte.min(text.len())].chars().count()
-                };
-                semantics.update_text_input(
+                secure_semantics(
+                    &mut semantics,
                     root,
-                    &"\u{2022}".repeat(text.chars().count()),
-                    (at(selection.anchor), at(selection.focus)),
+                    &e,
+                    (selection.anchor, selection.focus),
                     draw_read_only.get(),
+                    &draw_semantic_revision,
                 );
-                draw_semantic_revision.set(None);
-            } else if draw_semantic_revision.get() == Some(e.revision()) {
+            } else if cfg!(any(target_os = "macos", windows))
+                && let Some(preedit) = e.preedit()
+                && compositions_told()
+            {
+                composing_semantics(
+                    &mut semantics,
+                    root,
+                    &e,
+                    preedit,
+                    draw_read_only.get(),
+                    &draw_semantic_revision,
+                );
+            } else if draw_semantic_revision.get() == Some((e.revision(), false)) {
                 semantics.update_text_selection(
                     root,
                     (selection.anchor, selection.focus),
                     draw_read_only.get(),
                 );
             } else {
+                // No longer a password's.
+                if draw_semantic_revision
+                    .get()
+                    .is_some_and(|(_, secure)| secure)
+                {
+                    semantics.set_secure(root, false);
+                }
                 match e.long_text() {
                     // A long text shared, not copied.
                     Some(text) => semantics.update_long_text_input(
@@ -8639,7 +9882,23 @@ impl Ui {
                         draw_read_only.get(),
                     ),
                 }
-                draw_semantic_revision.set(Some(e.revision()));
+                draw_semantic_revision.set(Some((e.revision(), false)));
+            }
+            // Its atoms, each one unit to a reader (a text area with atoms
+            // alone: most never have one).
+            if e.has_atoms() || draw_hint.code().and_then(CodeHint::atoms).is_some() {
+                let atoms = draw_hint.code_made().atoms_made();
+                let told = (e.atoms_revision(), e.revision());
+                if atoms.semantic_units.get() != Some(told) {
+                    let units = (e.atoms().iter())
+                        .map(|atom| crate::semantics::TextUnit {
+                            range: atom.range.clone(),
+                            label: atom.name.as_deref().map(str::to_owned),
+                        })
+                        .collect();
+                    semantics.update_text_units(root, units);
+                    atoms.semantic_units.set(Some(told));
+                }
             }
             // What assistive technology reads of a long text: the lines in
             // view and a page each side, or a page around the caret when it
@@ -8688,6 +9947,12 @@ impl Ui {
             let metric_typography = typography.clone();
             let storage = Rc::downgrade(&self.storage);
             Rc::new(move || {
+                if told.mount_held.get() != 0 {
+                    told.mount_held.set(2);
+                    return;
+                }
+                #[cfg(debug_assertions)]
+                EDITOR_DRAWS.set(EDITOR_DRAWS.get() + 1);
                 let held = told.hold.get();
                 refresh();
                 // Spans that shape their lines found as it drew (the first
@@ -8701,6 +9966,7 @@ impl Ui {
                     told.hold.set(held);
                     refresh();
                 }
+                told.publish_scroll(&metric_scene);
                 EditorHint::watch_theme(&told, &storage, root, &watched_theme);
                 // Publish only after layout, with no scene/model borrow held,
                 // and only for an editor something has measured.
@@ -8722,7 +9988,7 @@ impl Ui {
                     None
                 };
                 if let Some(key) = key
-                    && metrics.take_key(key)
+                    && (metrics.take_key(key) | metrics.early.replace(false))
                     && !metrics.queued.replace(true)
                     && let Some(storage) = storage.upgrade()
                 {
@@ -8917,24 +10183,35 @@ impl Ui {
                 // Hit the visible edge, not an arbitrarily distant text row.
                 let x = (px - bounds.x).clamp(0., bounds.width.max(0.)) + offset.0;
                 let y = (py - bounds.y).clamp(0., (bounds.height - 0.01).max(0.)) + offset.1;
-                let hit = hit_out_of_atoms(&edit, &*layout, layout.hit_position(x, y), x);
-                let (anchor, focus) = match mode {
-                    EditorPointerSelection::Character(anchor) => (anchor, hit),
+                let raw = layout.hit_position(x, y);
+                let hit = hit_out_of_atoms(&edit, &*layout, raw, x);
+                let (anchor, focus, to) = match mode {
+                    EditorPointerSelection::Character(anchor) => {
+                        (anchor, hit, pointer_focus(anchor, raw, hit))
+                    }
                     EditorPointerSelection::Unit { edges, line } => {
                         let current = editor_pointer_unit(
-                            edit.around(hit.byte_offset),
+                            edit.around(raw.byte_offset),
                             layout.as_ref(),
-                            hit,
+                            raw,
                             x,
                             y,
                             line,
                             multiline,
                         );
-                        extend_by_units(edges, current)
+                        let (anchor, focus) = extend_by_units(edges, current);
+                        (anchor, focus, focus.byte_offset)
                     }
                 };
-                edit.set_selection(anchor, focus.byte_offset);
-                position.set(focus);
+                edit.set_selection(anchor, to);
+                // Where the selection ends, out of any atom it took whole.
+                position.set(match edit.selection().focus {
+                    at if at == focus.byte_offset => focus,
+                    byte_offset => TextPosition {
+                        byte_offset,
+                        affinity: TextAffinity::After,
+                    },
+                });
                 if let EditorPointerSelection::Unit { .. } = mode {
                     gesture.units.set(Some((
                         mode,
@@ -9141,8 +10418,16 @@ impl Ui {
                     }
                     // Focus coming to it, not its window coming back.
                     let dropped = gesture.dropped.replace(false);
+                    // A single-line field reached by Tab or an assistive
+                    // technology selects its text, as AppKit's, GTK's, a
+                    // Win32 dialog's and a browser's fields do; not by a
+                    // press or a program.
+                    let navigated = !multiline
+                        && input_storage
+                            .upgrade()
+                            .is_some_and(|storage| storage.input.focus_by_navigation());
                     // Back from its window or a menu: its selection as it was.
-                    if hint.select_on_focus.get()
+                    if (hint.select_on_focus.get() || navigated)
                         && window_blurred.replace(AWAY_NOT) == AWAY_NOT
                         && !dropped
                     {
@@ -9185,8 +10470,38 @@ impl Ui {
                     }
                 }
                 InputEvent::Scroll {
-                    delta_x, delta_y, ..
+                    x,
+                    y,
+                    mut delta_x,
+                    mut delta_y,
                 } => {
+                    // Sideways over a scroll group's line (a code block's):
+                    // the group takes it, at its edges too, and the text
+                    // area what is left (a trackpad's motion down).
+                    let mut group_moved = false;
+                    // (Down alone, as most wheels move, asks nothing more.)
+                    if multiline
+                        && (delta_x != 0. || crate::input::mouse_wheel_shift() == Some(true))
+                        && let Some(code) = wheel_hint.code()
+                        && let Some(lines) = code.lines.borrow().as_ref()
+                        && lines.last_grouped()
+                    {
+                        let at = *scroll.borrow();
+                        let taken = wheel_group(lines, &scene, viewport, at, (x, y), (delta_x, delta_y));
+                        if let Some((moved, shifted)) = taken {
+                            if shifted {
+                                delta_y = 0.;
+                            } else {
+                                delta_x = 0.;
+                            }
+                            if moved {
+                                reveal_caret.hold.set(true);
+                                group_moved = true;
+                            }
+                            cx.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }
                     if delta_x.is_finite() && delta_y.is_finite() {
                         let mut offset = scroll.borrow_mut();
                         let previous = *offset;
@@ -9203,7 +10518,9 @@ impl Ui {
                                 cx.prevent_default();
                                 cx.stop_propagation();
                             }
-                            return;
+                            if !group_moved {
+                                return;
+                            }
                         }
                         drop(offset);
                         reveal_caret.hold.set(true);
@@ -9230,6 +10547,34 @@ impl Ui {
                 }
                 InputEvent::SetTextSelection { anchor, focus } => {
                     let mut edit = editor.borrow_mut();
+                    // A password's offsets count the bullets it tells.
+                    let (anchor, focus) = match hint.secure.get() {
+                        true => {
+                            let text = edit.text();
+                            let at = |told: usize| {
+                                let chars = told / '\u{2022}'.len_utf8();
+                                text.char_indices().nth(chars).map_or(text.len(), |(i, _)| i)
+                            };
+                            (at(anchor), at(focus))
+                        }
+                        // Where a composition is told in the text
+                        // (`composing_semantics`): offsets after it are
+                        // the committed text's less its length, and one
+                        // inside it is where it began.
+                        false => match edit.preedit() {
+                            Some(preedit) if compositions_told() => {
+                                let start = edit.selection().range().start;
+                                let end = start + preedit.text.len();
+                                let at = |told: usize| match told {
+                                    _ if told <= start => told,
+                                    _ if told >= end => told - preedit.text.len(),
+                                    _ => start,
+                                };
+                                (at(anchor), at(focus))
+                            }
+                            _ => (anchor, focus),
+                        },
+                    };
                     edit.set_selection(anchor, focus);
                     position.set(TextPosition {
                         byte_offset: edit.selection().focus,
@@ -9260,7 +10605,8 @@ impl Ui {
                     let (x, y) = in_viewport(&s, viewport, x, y);
                     let x = x - bounds.x + scroll.0;
                     let y = y - bounds.y + scroll.1;
-                    let hit = hit_out_of_atoms(&edit, &*layout, layout.hit_position(x, y), x);
+                    let raw = layout.hit_position(x, y);
+                    let hit = hit_out_of_atoms(&edit, &*layout, raw, x);
                     // A press on the selection may drag it (as AppKit's text
                     // views and browsers do): it stays until the pointer
                     // moves or lets go.
@@ -9287,27 +10633,37 @@ impl Ui {
                         units.unwrap_or(EditorPointerSelection::Character(edit.selection().anchor))
                     } else {
                         match cx.click_count() {
+                            // A word of a chip: the words under the pointer,
+                            // the chip whole (`set_selection`).
                             2 => {
-                                let edges = editor_pointer_unit(edit.around(hit.byte_offset), layout.as_ref(), hit, x, y, false, multiline);
+                                let edges = editor_pointer_unit(edit.around(raw.byte_offset), layout.as_ref(), raw, x, y, false, multiline);
                                 EditorPointerSelection::Unit { edges, line: false }
                             }
                             3.. => {
-                                let edges = editor_pointer_unit(edit.around(hit.byte_offset), layout.as_ref(), hit, x, y, true, multiline);
+                                let edges = editor_pointer_unit(edit.around(raw.byte_offset), layout.as_ref(), raw, x, y, true, multiline);
                                 EditorPointerSelection::Unit { edges, line: true }
                             }
                             _ => EditorPointerSelection::Character(hit.byte_offset),
                         }
                     };
-                    let (anchor, focus) = match mode {
-                        EditorPointerSelection::Character(anchor) => (anchor, hit),
+                    let (anchor, focus, to) = match mode {
+                        EditorPointerSelection::Character(anchor) => (anchor, hit, pointer_focus(anchor, raw, hit)),
                         EditorPointerSelection::Unit { edges, line } if cx.pointer_modifiers().shift => {
-                            let current = editor_pointer_unit(edit.around(hit.byte_offset), layout.as_ref(), hit, x, y, line, multiline);
-                            extend_by_units(edges, current)
+                            let current = editor_pointer_unit(edit.around(raw.byte_offset), layout.as_ref(), raw, x, y, line, multiline);
+                            let (anchor, focus) = extend_by_units(edges, current);
+                            (anchor, focus, focus.byte_offset)
                         }
-                        EditorPointerSelection::Unit { edges, .. } => (edges.0.byte_offset, edges.1),
+                        EditorPointerSelection::Unit { edges, .. } => (edges.0.byte_offset, edges.1, edges.1.byte_offset),
                     };
-                    edit.set_selection(anchor, focus.byte_offset);
-                    position.set(focus);
+                    edit.set_selection(anchor, to);
+                    // Where the selection ends, out of any atom it took whole.
+                    position.set(match edit.selection().focus {
+                        at if at == focus.byte_offset => focus,
+                        byte_offset => TextPosition {
+                            byte_offset,
+                            affinity: TextAffinity::After,
+                        },
+                    });
                     gesture.cancel();
                     gesture.mode.set(Some(mode));
                     let made = (edit.selection().anchor, edit.selection().focus);
@@ -9393,7 +10749,7 @@ impl Ui {
                 }
                 InputEvent::PointerMove { x, y } if gesture.text_press.get().is_some() => {
                     let (px, py, _) = gesture.text_press.get().unwrap();
-                    if (x - px).hypot(y - py) > cx.drag_threshold() {
+                    if crate::input::past_drag_threshold(x - px, y - py, cx.drag_threshold()) {
                         gesture.text_press.set(None);
                         let edit = editor.borrow();
                         let range = edit.selection().range();
@@ -9483,12 +10839,7 @@ impl Ui {
                             if let Some(was) = gesture.drop_restore.take() {
                                 edit.set_selection(was.anchor, was.focus);
                             }
-                            let modifiers = cx.pointer_modifiers();
-                            let copy = if cfg!(target_os = "macos") {
-                                modifiers.alt
-                            } else {
-                                modifiers.control
-                            };
+                            let copy = cx.pointer_modifiers().drag_copies();
                             // From this very editor (this window's), its text
                             // still there: moved within it.
                             let here = text
@@ -10032,6 +11383,41 @@ fn in_viewport(s: &Scene, viewport: NodeId, x: f32, y: f32) -> (f32, f32) {
     s.point_in(viewport, x, y).unwrap_or((x, y))
 }
 
+/// A wheel at `point` (in the window) moving `delta` over a text area whose
+/// lines are in scroll groups, scrolled to `scroll`: if sideways over a
+/// group's line, inside its frame (a mouse wheel's motion down with Shift
+/// held counts as sideways), it moves the group. Whether it was taken, the
+/// group moved, and the motion was a shifted wheel's.
+#[cold]
+#[inline(never)]
+fn wheel_group(
+    lines: &crate::editor_lines::LineCache,
+    scene: &RefCell<Scene>,
+    viewport: NodeId,
+    scroll: (f32, f32),
+    (x, y): (f32, f32),
+    (delta_x, delta_y): (f32, f32),
+) -> Option<(bool, bool)> {
+    let shifted = delta_x == 0. && crate::input::mouse_wheel_shift() == Some(true);
+    let across = if shifted { delta_y } else { delta_x };
+    if !across.is_finite() || across == 0. {
+        return None;
+    }
+    let layout = lines.last_layout()?;
+    let (lx, ly) = {
+        let s = scene.borrow();
+        let bounds = s.bounds(viewport);
+        let (px, py) = in_viewport(&s, viewport, x, y);
+        (px - bounds.x + scroll.0, py - bounds.y + scroll.1)
+    };
+    let (group, frame) = layout.group_of(layout.line_at(ly))?;
+    if lx < frame.left || lx > frame.right() {
+        return None;
+    }
+    let now = lines.group_scroll(group);
+    let to = (now + across).clamp(0., frame.limit());
+    Some((to != now && lines.set_group_scroll(group, to), shifted))
+}
 /// What a macOS Control key does in an editor that no other key does.
 #[derive(Clone, Copy)]
 enum MacControl {
@@ -10336,6 +11722,903 @@ impl Ui {
     }
 }
 
+thread_local! {
+    static EDITOR_DRAWS: Cell<u64> = const { Cell::new(0) };
+}
+/// How many times editors on this thread were drawn from their model: for
+/// tests that an editor's options don't each draw it. Counted in debug
+/// builds only (0 in release ones).
+#[doc(hidden)]
+pub fn debug_editor_draws() -> u64 {
+    EDITOR_DRAWS.get()
+}
+/// The caret at `rect` (`position`) in a text area with scroll groups: those
+/// scrolled past their lines brought back, then its line's group moved to show it if `reveal` and its frame cuts it (and the
+/// caret placed again), and whether it is scrolled out of the frame.
+#[cold]
+#[inline(never)]
+fn caret_in_group(
+    lines: &crate::editor_lines::LinesLayout,
+    position: TextPosition,
+    rect: Rect,
+    reveal: bool,
+) -> (Rect, bool) {
+    let mut rect = rect;
+    // An edit may have cut a group's lines shorter than it is scrolled.
+    if lines.settle_groups() {
+        rect = lines.caret_position(position);
+    }
+    let i = lines.line_of(position.byte_offset);
+    let Some((group, frame)) = lines.group_of(i) else {
+        return (rect, false);
+    };
+    if reveal
+        && let Some((_, x)) = lines.reveal_in_group(i, rect)
+        && lines.set_group_scroll(group, x)
+    {
+        rect = lines.caret_position(position);
+    }
+    let clipped = rect.x < frame.left - 0.5 || rect.x > frame.right() + 0.5;
+    (rect, clipped)
+}
+/// A text area's line marks (`EditorHandle::set_line_marks`), drawn: two
+/// layers beside its lines' (under and over them), placed as that one is,
+/// and their nodes.
+#[derive(Default)]
+struct MarksDrawn {
+    under: Option<NodeId>,
+    over: Option<NodeId>,
+    under_nodes: Vec<NodeId>,
+    over_nodes: Vec<NodeId>,
+    /// How many lines the text had, and those the last draw showed.
+    shown: (usize, std::ops::Range<usize>),
+    /// What its marks with a look (`MarkLook`) are drawn with: none until one
+    /// has shown.
+    looks: Option<Box<MarkLooks>>,
+    /// What the last draw held of its lines' marks, emptied: its lists'
+    /// room kept for the next.
+    given: Given,
+}
+/// What a text area's marks with a look (`MarkLook`) are drawn with.
+#[derive(Default)]
+struct MarkLooks {
+    /// Their turns (`MarkLook::rotate`).
+    turns: crate::mark_turn::Turns,
+    /// A mark's node has held a picture.
+    pictured: bool,
+}
+/// The marks of the lines `shown` of `lines` drawn in their layers, made in
+/// `viewport` as the first shows (under `selection_layer`, or over
+/// `line_layer`) and placed as the lines' layer is (scroll content, moved
+/// by the scroll), each mark where its line is in the text. With no marks,
+/// any drawn go.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn place_line_marks(
+    s: &mut Scene,
+    lines: &crate::editor_lines::LinesLayout,
+    code: &CodeHint,
+    (viewport, line_layer, selection_layer): (NodeId, NodeId, NodeId),
+    shown: std::ops::Range<usize>,
+    font: &FontStyle,
+    (inner_width, scroll): (f32, (f32, f32)),
+    (theme, storage, root): (&crate::theme::ThemeScope, &std::rc::Weak<UiStorage>, NodeId),
+) {
+    // The groups that moved since the last draw (`place_groups`).
+    let moved: Vec<u32> = (code.groups_drawn.borrow().as_ref())
+        .map(|drawn| drawn.moved.clone())
+        .unwrap_or_default();
+    // What marks with a look are drawn with, once one has shown here.
+    let (mut looks, last, mut given) = (code.marks_drawn.borrow_mut().as_mut())
+        .map(|drawn| {
+            let given = std::mem::take(&mut drawn.given);
+            (drawn.looks.take(), drawn.shown.clone(), given)
+        })
+        .unwrap_or_default();
+    if let Some(looks) = &mut looks {
+        looks.turns.begin(lines.line_count());
+    }
+    marks_placed(
+        &mut given,
+        lines,
+        shown.clone(),
+        (inner_width, &moved),
+        |look, at| {
+            let looks = looks.get_or_insert_with(|| MarkLooks::new(lines, &last));
+            looks.angle(look, at, theme)
+        },
+    );
+    let mut drawn = code.marks_drawn.borrow_mut();
+    if given.under.is_empty() && given.over.is_empty() {
+        // None now: the layers go with their marks.
+        if let Some(drawn) = drawn.take() {
+            for layer in [drawn.under, drawn.over].into_iter().flatten() {
+                if s.contains(layer) {
+                    s.remove(layer);
+                }
+            }
+        }
+        return;
+    }
+    let drawn = drawn.get_or_insert_default();
+    drawn.shown = (lines.line_count(), shown.clone());
+    if let Some(looks) = &mut looks {
+        looks.turns.end(shown);
+        // Still turning: drawn again a step on, as an interaction deadline.
+        if let Some(now) = looks.turns.moving()
+            && let Some(storage) = storage.upgrade()
+        {
+            storage.scroll_reveals.borrow_mut().turning(root, now);
+        }
+    }
+    for (above, layer, nodes) in [
+        (false, &mut drawn.under, &mut drawn.under_nodes),
+        (true, &mut drawn.over, &mut drawn.over_nodes),
+    ] {
+        let marks = if above { &given.over } else { &given.under };
+        if marks.is_empty() && layer.is_none() {
+            continue;
+        }
+        if layer.is_none_or(|layer| !s.contains(layer)) {
+            let made = s.append(
+                viewport,
+                NodeKind::Container(Layout::Overlay),
+                Style::default(),
+            );
+            // Under the selection (which shows over a code block's wash
+            // and a quote's rule, as over an atom's), or just over the
+            // lines' layer (`LineMark::over_text`).
+            let mut order = s.children(viewport).to_vec();
+            order.retain(|id| *id != made);
+            let at = if above {
+                order
+                    .iter()
+                    .position(|id| *id == line_layer)
+                    .map_or(order.len(), |i| i + 1)
+            } else {
+                order
+                    .iter()
+                    .position(|id| *id == selection_layer)
+                    .unwrap_or(0)
+            };
+            order.insert(at, made);
+            s.reorder_children(viewport, &order);
+            // Scroll content, as the lines' layer is: a scroll copies it.
+            s.set_scroll_copy(made, true);
+            *layer = Some(made);
+            nodes.clear();
+        }
+        let layer = layer.expect("made above");
+        paint_line_marks(s, layer, nodes, (&given, marks), font, looks.as_deref_mut());
+        s.set_transform(
+            layer,
+            Transform {
+                x: -scroll.0,
+                y: -scroll.1,
+            },
+        );
+    }
+    drawn.looks = looks;
+    given.clear();
+    drawn.given = given;
+}
+/// The marks of the lines `shown`, placed: those under the text, and those
+/// over it, into `given` (emptied), with the lines' marks they are of.
+/// `angle`: given each mark's look, its line and its place there, the angle
+/// it shows at.
+#[inline(always)]
+fn marks_placed(
+    given: &mut Given,
+    lines: &crate::editor_lines::LinesLayout,
+    shown: std::ops::Range<usize>,
+    (inner_width, moved): (f32, &[u32]),
+    mut angle: impl FnMut(&MarkLook, (usize, usize)) -> f32,
+) {
+    if !lines.has_marks() {
+        return;
+    }
+    let Given {
+        kept,
+        each,
+        under,
+        over,
+    } = given;
+    for i in shown {
+        let inset = lines.inset(i);
+        if inset.hidden {
+            continue;
+        }
+        let top = lines.top(i) + inset.above;
+        let tall = (lines.height(i) - inset.above).max(0.);
+        let group = lines.group_of(i);
+        // Kept by who gives them (Luau's), shared; else made for this draw.
+        let (marks, line) = match lines.marks(i) {
+            MarksOf::Kept(marks) if marks.is_empty() => continue,
+            MarksOf::Each(marks) if marks.is_empty() => continue,
+            MarksOf::Kept(marks) => {
+                kept.push(marks);
+                let line = kept.len() as u32 - 1;
+                (&kept[line as usize][..], line)
+            }
+            // Moved into one list, their own let go at once.
+            MarksOf::Each(marks) => {
+                let start = each.len();
+                each.extend(marks);
+                (&each[start..], start as u32 | Given::EACH)
+            }
+        };
+        for (place, mark) in marks.iter().enumerate() {
+            let width = if mark.width.is_finite() {
+                mark.width
+            } else {
+                (inner_width - mark.x).max(0.)
+            };
+            let height = if mark.height.is_finite() {
+                mark.height
+            } else {
+                (tall - mark.y - mark.bottom).max(0.)
+            };
+            let mut x = if mark.from_right {
+                inner_width - mark.x - width
+            } else {
+                mark.x
+            };
+            let mut turned = 0.;
+            if let Some(look) = &mark.look {
+                turned = angle(look, (i, place));
+                x = aligned_x(look, (inset.left, inner_width), (x, mark.x), width);
+            }
+            let mut rect = Rect::new(x, top + mark.y, width, height);
+            let mut placed = PlacedMark::default();
+            if let Some((id, frame)) = &group {
+                placed = group_mark(lines, &mut rect, mark, (*id, frame), moved);
+            }
+            let at = MarkAt {
+                rect,
+                mark: (line, place as u32),
+                placed,
+                angle: turned,
+            };
+            if mark.over_text {
+                over.push(at);
+            } else {
+                under.push(at);
+            }
+        }
+    }
+}
+impl MarkLooks {
+    /// As a text area's first mark with a look is drawn, `lines` its text and
+    /// `last` what the last draw showed (`MarksDrawn::shown`).
+    #[cold]
+    #[inline(never)]
+    fn new(
+        lines: &crate::editor_lines::LinesLayout,
+        last: &(usize, std::ops::Range<usize>),
+    ) -> Box<Self> {
+        Box::new(Self {
+            turns: crate::mark_turn::Turns::new(lines.line_count(), last),
+            pictured: false,
+        })
+    }
+    /// The angle a mark with `look` shows at, `at` its line and place there.
+    #[cold]
+    #[inline(never)]
+    fn angle(
+        &mut self,
+        look: &MarkLook,
+        at: (usize, usize),
+        theme: &crate::theme::ThemeScope,
+    ) -> f32 {
+        self.turns.angle(at, look.rotate, || {
+            let fast = theme.number_untracked(tok::MOTION_DURATION_FAST);
+            std::time::Duration::from_secs_f32((fast / 1000.).max(0.))
+        })
+    }
+}
+/// Where a mark's `width` starts: at `x`, or aligned (`MarkLook::align`)
+/// across its line's width, from its indent `left` to the area's right edge
+/// `right`, `offset` along.
+#[cold]
+#[inline(never)]
+fn aligned_x(
+    look: &MarkLook,
+    (left, right): (f32, f32),
+    (x, offset): (f32, f32),
+    width: f32,
+) -> f32 {
+    use crate::text_layout::TextAlign;
+    match look.align {
+        None => x,
+        Some(TextAlign::Center) => left + (right - left - width) / 2. + offset,
+        Some(TextAlign::Right | TextAlign::End) => right - offset - width,
+        Some(_) => offset,
+    }
+}
+/// The marks of the lines in view a draw holds while it runs: those kept by
+/// who gives them, shared, and those made for it.
+#[derive(Default)]
+struct Given {
+    /// Lines' marks kept by who gives them (Luau's), shared.
+    kept: Vec<Rc<[LineMark]>>,
+    /// Marks made for this draw (a Rust closure's), in one list.
+    each: Vec<LineMark>,
+    /// The marks placed: under the text, and over it.
+    under: Vec<MarkAt>,
+    over: Vec<MarkAt>,
+}
+impl Given {
+    /// A `MarkAt::mark` of `each`: its first mark's place there.
+    const EACH: u32 = 1 << 31;
+    #[inline]
+    fn mark(&self, (line, mark): (u32, u32)) -> &LineMark {
+        if line & Self::EACH == 0 {
+            &self.kept[line as usize][mark as usize]
+        } else {
+            &self.each[(line & !Self::EACH) as usize + mark as usize]
+        }
+    }
+    /// Emptied, its lists' room kept.
+    fn clear(&mut self) {
+        self.kept.clear();
+        self.each.clear();
+        self.under.clear();
+        self.over.clear();
+    }
+}
+/// A mark in view: where it shows, which of the given lines' marks it is (the
+/// line among those kept and the mark among its own, or where its line's
+/// start in `Given::each` and the mark among them), and its turn.
+#[derive(Clone, Copy)]
+struct MarkAt {
+    rect: Rect,
+    mark: (u32, u32),
+    placed: PlacedMark,
+    angle: f32,
+}
+/// How a mark of a scroll group's line shows (`group_mark`): what of it the
+/// group's frame cuts, and whether it repaints where it is (still as the
+/// group moved, where a copy of the lines' pixels would take it along).
+#[derive(Clone, Copy, Default)]
+struct PlacedMark {
+    clip: Option<crate::scene::ClipInset>,
+    repaint: bool,
+}
+/// Mark `mark` at `rect` of a line in scroll group `id` (its `frame`):
+/// moved by the group's offset and cut to its frame, unless pinned
+/// (`LineMark::pinned`). A pinned one with edges, corners, a label, a picture, or over
+/// the text, inside the frame of a group in `moved`, repaints.
+#[cold]
+#[inline(never)]
+fn group_mark(
+    lines: &crate::editor_lines::LinesLayout,
+    rect: &mut Rect,
+    mark: &LineMark,
+    (id, frame): (u32, &crate::editor_lines::Group),
+    moved: &[u32],
+) -> PlacedMark {
+    let (left, right) = (frame.left, frame.right());
+    if mark.pinned {
+        let inside = |x: f32| x > left && x < right;
+        let shown = rect.x < right && rect.x + rect.width > left;
+        let plain = !mark.over_text
+            && mark.radius <= 0.
+            && mark.border_width <= 0.
+            && mark.label.is_none()
+            && mark.look.is_none()
+            && !inside(rect.x)
+            && !inside(rect.x + rect.width);
+        return PlacedMark {
+            clip: None,
+            repaint: shown && !plain && moved.contains(&id),
+        };
+    }
+    rect.x -= lines.group_scroll(id);
+    let width = rect.width.max(0.);
+    let cut_left = (left - rect.x).clamp(0., width);
+    let cut_right = (rect.x + width - right).clamp(0., width - cut_left);
+    PlacedMark {
+        clip: Some(crate::scene::ClipInset::px(0., cut_right, 0., cut_left)),
+        repaint: false,
+    }
+}
+/// `marks` drawn in `layer`'s `nodes`, made and let go as their count
+/// changes: a quad each (an SVG's or a picture's box, for a mark with one),
+/// and a text node for each label. `given`: the lines' marks they are of.
+/// `looks`: a mark with a look has shown.
+fn paint_line_marks(
+    s: &mut Scene,
+    layer: NodeId,
+    nodes: &mut Vec<NodeId>,
+    (given, marks): (&Given, &[MarkAt]),
+    font: &FontStyle,
+    mut looks: Option<&mut MarkLooks>,
+) {
+    let count: usize = marks
+        .iter()
+        .map(|at| 1 + usize::from(given.mark(at.mark).label.is_some()))
+        .sum();
+    while nodes.len() > count {
+        s.remove(nodes.pop().expect("longer than count"));
+    }
+    while nodes.len() < count {
+        nodes.push(s.append(layer, NodeKind::Rect(Color(0, 0, 0, 0)), Style::default()));
+    }
+    let mut ids = nodes.iter().copied();
+    for &at in marks {
+        let MarkAt {
+            rect,
+            mark,
+            placed,
+            angle,
+        } = at;
+        let mark = given.mark(mark);
+        let Some(id) = ids.next() else { return };
+        if placed.clip.is_some() || s.clip_inset(id).is_some() {
+            s.set_clip_inset(id, placed.clip);
+        }
+        if placed.repaint {
+            s.damage_still(id);
+        }
+        let quad = crate::scene::QuadStyle {
+            fill: mark.fill,
+            radius: mark.radius,
+            border_color: mark.border_color,
+            border_width: mark.border_width,
+            shadow: None,
+            decoration: None,
+            border_over: false,
+            outline: None,
+        };
+        if let Some(looks) = looks.as_deref_mut() {
+            paint_mark_look(s, id, &rect, quad, (mark.look(), angle), looks);
+        } else {
+            if !matches!(s.kind(id), NodeKind::Quad(q) if *q == quad) {
+                s.set_kind(id, NodeKind::Quad(quad));
+            }
+            s.set_style(id, fixed(rect.width, rect.height));
+        }
+        s.set_transform(
+            id,
+            Transform {
+                x: rect.x,
+                y: rect.y,
+            },
+        );
+        if let Some((label, label_color, label_size)) = &mark.label {
+            let Some(id) = ids.next() else { return };
+            if let Some(looks) = looks.as_deref_mut() {
+                plain_mark_node(s, id, looks);
+            }
+            let unchanged = matches!(
+                s.kind(id),
+                NodeKind::Text { text, color: c, font_size }
+                    if **text == **label && *c == *label_color && *font_size == *label_size
+            );
+            if !unchanged {
+                s.set_kind(
+                    id,
+                    NodeKind::Text {
+                        text: label.clone().into(),
+                        color: *label_color,
+                        font_size: *label_size,
+                    },
+                );
+            }
+            let mut label_font = font.clone();
+            if mark.label_font & crate::editor_lines::LABEL_MONO != 0 {
+                label_font.family = crate::text_layout::FontFamily::Monospace;
+            }
+            if mark.label_font & crate::editor_lines::LABEL_TABULAR != 0 {
+                label_font.features = label_font.features.with_feature(*b"tnum", 1);
+            }
+            if mark.height.is_finite() && mark.height > 0. {
+                label_font.line_height = crate::text_layout::LineHeight::px(mark.height);
+            }
+            s.set_font(id, label_font);
+            s.set_style(id, fixed(rect.width.max(1.), rect.height.max(1.)));
+            if placed.clip.is_some() || s.clip_inset(id).is_some() {
+                s.set_clip_inset(id, placed.clip);
+            }
+            if placed.repaint {
+                s.damage_still(id);
+            }
+            s.set_transform(
+                id,
+                Transform {
+                    x: rect.x,
+                    y: rect.y,
+                },
+            );
+        }
+    }
+}
+/// A mark's node `id`, `rect` big, in a text area whose marks have looks:
+/// its own `look`, or none over what its node showed.
+#[cold]
+#[inline(never)]
+fn paint_mark_look(
+    s: &mut Scene,
+    id: NodeId,
+    rect: &Rect,
+    mut quad: crate::scene::QuadStyle,
+    (look, angle): (Option<&MarkLook>, f32),
+    looks: &mut MarkLooks,
+) {
+    quad.decoration = look.and_then(|look| look.decoration.clone());
+    if looks.turns.any {
+        turn_mark(s, id, angle);
+    }
+    let svg = look.and_then(|look| look.svg.as_ref());
+    if svg.is_none()
+        && let Some(image) = look.and_then(|look| look.image.as_ref())
+    {
+        looks.pictured = true;
+        return paint_mark_image(s, id, rect, quad, image);
+    }
+    if looks.pictured {
+        drop_mark_image(s, id);
+    }
+    match svg {
+        Some(svg) => {
+            if !matches!(s.kind(id), NodeKind::Svg(shown) if **shown == **svg) {
+                s.set_kind(id, NodeKind::Svg(svg.clone()));
+            }
+        }
+        None => {
+            if !matches!(s.kind(id), NodeKind::Quad(q) if *q == quad) {
+                s.set_kind(id, NodeKind::Quad(quad));
+            }
+        }
+    }
+    s.set_style(id, fixed(rect.width, rect.height));
+}
+/// A label's node, which may have shown a mark with a look.
+#[cold]
+#[inline(never)]
+fn plain_mark_node(s: &mut Scene, id: NodeId, looks: &MarkLooks) {
+    if looks.pictured {
+        drop_mark_image(s, id);
+    }
+    if looks.turns.any {
+        turn_mark(s, id, 0.);
+    }
+}
+/// A mark's node turned `degrees` about its centre (`LineMark::rotate`).
+fn turn_mark(s: &mut Scene, id: NodeId, degrees: f32) {
+    s.set_local_transform(
+        id,
+        crate::scene::LocalTransform {
+            rotate: degrees.to_radians(),
+            ..crate::scene::LocalTransform::IDENTITY
+        },
+    );
+}
+/// The picture a mark's node held (`paint_mark_image`) gone, the node
+/// another mark's now.
+fn drop_mark_image(s: &mut Scene, id: NodeId) {
+    while let Some(picture) = s.children(id).first().copied() {
+        s.remove(picture);
+    }
+}
+/// A mark's picture (`LineMark::image`) in its node `id`, `rect` big: a
+/// panel clipping it to its rounded corners, the picture fitted in it.
+#[cold]
+#[inline(never)]
+fn paint_mark_image(
+    s: &mut Scene,
+    id: NodeId,
+    rect: &Rect,
+    quad: crate::scene::QuadStyle,
+    image: &MarkImage,
+) {
+    if !matches!(s.kind(id), NodeKind::Panel { quad: q, .. } if *q == quad) {
+        s.set_kind(
+            id,
+            NodeKind::Panel {
+                layout: Layout::Overlay,
+                quad,
+            },
+        );
+    }
+    s.set_style(
+        id,
+        Style {
+            clip: true,
+            ..fixed(rect.width, rect.height)
+        },
+    );
+    let picture = (s.children(id).first().copied())
+        .unwrap_or_else(|| s.append(id, NodeKind::Rect(Color(0, 0, 0, 0)), Style::default()));
+    if !matches!(s.kind(picture), NodeKind::Image(shown) if *shown == image.image) {
+        s.set_kind(picture, NodeKind::Image(image.image.clone()));
+    }
+    let (w, h) = crate::compose::fitted_image_size(
+        rect.width,
+        rect.height,
+        image.image.width() as f32,
+        image.image.height() as f32,
+        image.fit,
+    );
+    s.set_style(
+        picture,
+        Style {
+            absolute: true,
+            ..fixed(w, h)
+        },
+    );
+    s.set_transform(
+        picture,
+        Transform {
+            x: (rect.width - w) / 2.,
+            y: (rect.height - h) / 2.,
+        },
+    );
+}
+/// A text area's line nodes for the lines in view, each placed past its
+/// room (`set_line_insets`) in what its indent leaves; a hidden line
+/// (`LineInset::hidden`) has none. A scroll group's lines
+/// (`LineInset::scroll_group`) show in a layer of its own, cut to its frame
+/// and moved by its offset: a sideways scroll moves that layer alone, which
+/// the renderer copies, shaping and placing no line again. The draw's own
+/// loop, for an area with insets: one without places its lines as before.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn place_lines_in_room(
+    s: &mut Scene,
+    lines: &crate::editor_lines::LinesLayout,
+    (pool, free): (&mut Vec<(usize, NodeId)>, &mut Vec<NodeId>),
+    layer: NodeId,
+    (shown, scroll): (std::ops::Range<usize>, (f32, f32)),
+    code: &CodeHint,
+    cache: &crate::editor_lines::LineCache,
+    (color, size, font): (Color, f32, &FontStyle),
+    (wrap_width, text_wrap): (Option<f32>, bool),
+) {
+    // Each shown group's layer (made as it first shows), and those that no
+    // longer show gone, with their lines.
+    // An area that had groups and has none now lets go of their layers too.
+    let groups = (lines.grouped() || code.groups_drawn.borrow().is_some()).then(|| {
+        let nodes = (&mut *pool, &mut *free);
+        place_groups(s, lines, code, (layer, scroll), shown.clone(), nodes)
+    });
+    // Where line `i` goes: its group's layer, from its frame, or the lines'.
+    let home = |i: usize| -> (NodeId, f32, f32) {
+        let placed = groups.as_ref().and_then(|groups| {
+            let (id, frame) = lines.group_of(i)?;
+            let (_, content) = groups.iter().find(|(group, _)| *group == id)?.1;
+            Some((content, frame.left, lines.top(frame.first)))
+        });
+        placed.unwrap_or((layer, 0., 0.))
+    };
+    pool.retain(|(line, id)| {
+        let hidden = lines.inset(*line).hidden;
+        // In another layer than its line's now (its group's, or out of it).
+        let moved = !hidden && groups.is_some() && s.parent(*id) != Some(home(*line).0);
+        if hidden || moved {
+            free.push(*id);
+        }
+        !hidden && !moved
+    });
+    for i in shown {
+        if lines.inset(i).hidden || pool.iter().any(|(line, _)| *line == i) {
+            continue;
+        }
+        let parent = home(i).0;
+        // A node let go in the same layer, else one made there.
+        let reused = (free.iter().rposition(|id| s.parent(*id) == Some(parent)))
+            .map(|at| free.swap_remove(at));
+        let id = reused.unwrap_or_else(|| {
+            s.append(
+                parent,
+                NodeKind::Text {
+                    text: crate::TextStr::empty(),
+                    color,
+                    font_size: size,
+                },
+                Style::default(),
+            )
+        });
+        pool.push((i, id));
+    }
+    for (i, id) in pool.iter() {
+        let line = lines.line_text(*i);
+        let colored = cache.spans(lines, *i).and_then(|spans| {
+            let style = |looks: &[crate::editor_lines::SpanLook]| {
+                crate::editor_lines::styled_line(&line, &spans, color, size, font, looks)
+            };
+            if cache.has_rare() {
+                style(&cache.looks())
+            } else {
+                style(&[])
+            }
+        });
+        match colored {
+            Some(rich) => {
+                if !matches!(s.kind(*id), NodeKind::RichText { text } if **text == rich) {
+                    s.set_kind(*id, NodeKind::RichText { text: rich.into() });
+                }
+            }
+            None => {
+                let unchanged = matches!(
+                    s.kind(*id),
+                    NodeKind::Text { text, color: c, font_size }
+                        if **text == *line && *c == color && *font_size == size
+                );
+                if !unchanged {
+                    s.set_kind(
+                        *id,
+                        NodeKind::Text {
+                            text: line.to_arc().into(),
+                            color,
+                            font_size: size,
+                        },
+                    );
+                }
+            }
+        }
+        s.set_font(*id, font.clone());
+        let shaped = lines.line(*i).size();
+        let inset = lines.inset(*i);
+        let wrap_width = lines.draw_width(*i, wrap_width);
+        let width = wrap_width.unwrap_or(shaped.0 + 2.);
+        let mut style = fixed(width, lines.height(*i) - inset.above - inset.below);
+        style.text_wrap = text_wrap && !inset.nowrap;
+        s.set_style(*id, style);
+        s.know_text_size(*id, wrap_width, shaped);
+        if s.bounds(*id).width == 0. {
+            s.know_text_size(*id, Some(0.), shaped);
+        }
+        let (_, left, top) = home(*i);
+        s.set_transform(
+            *id,
+            Transform {
+                x: inset.left - left,
+                y: lines.top(*i) + inset.above - top,
+            },
+        );
+    }
+}
+/// What a text area's scroll groups drew (`place_groups`): each shown
+/// group's layer, by id: its frame's clip and, in it, its lines' layer
+/// (scroll content, moved by the group's offset), and the offset drawn.
+#[derive(Default)]
+struct GroupsDrawn {
+    layers: Vec<(u32, (NodeId, NodeId))>,
+    offsets: Vec<(u32, f32)>,
+    /// The groups whose offset changed since the last draw: what stays
+    /// still over or under their lines (pinned marks) repaints.
+    moved: Vec<u32>,
+    /// Its groups' scrollbar (`View::group_scrollbar`), if it has one.
+    bar: Option<Box<GroupBar>>,
+}
+/// A text area's scroll groups' scrollbar (`View::group_scrollbar`): the one
+/// scroll views show, across the bottom of the group that moved last (a code
+/// block's), following and moving its offset.
+struct GroupBar {
+    /// How far the group is scrolled across: the bar's drag writes it.
+    offset: Signal<f32>,
+    /// The group's frame: as wide as it shows, as tall as its lines.
+    size: Signal<(f32, f32)>,
+    /// How wide its lines reach.
+    extent: Signal<f32>,
+    /// The bar's corner, in the text area's viewport, at the frame's.
+    holder: NodeId,
+    /// What the last draw showed: the group, its frame's size, its lines'
+    /// width and its offset (told the signals after the draw).
+    shown: Cell<Option<BarShown>>,
+}
+/// What a group scrollbar shows (`GroupBar::shown`): the group, its frame's
+/// size, its lines' width and its offset.
+type BarShown = (u32, (f32, f32), f32, f32);
+/// The layers of the scroll groups with lines in `shown`, in the lines'
+/// `layer`: made as each first shows, each clip placed at its group's frame
+/// and its lines' layer moved by its offset. Those that no longer show go
+/// with the line nodes in them, shown ones (`pool`: its line left the group)
+/// and free ones alike, each taken out of what holds it. Each shown group
+/// and its layers.
+fn place_groups(
+    s: &mut Scene,
+    lines: &crate::editor_lines::LinesLayout,
+    code: &CodeHint,
+    (layer, scroll): (NodeId, (f32, f32)),
+    shown: std::ops::Range<usize>,
+    (pool, free): (&mut Vec<(usize, NodeId)>, &mut Vec<NodeId>),
+) -> Vec<(u32, (NodeId, NodeId))> {
+    let mut wanted: Vec<(u32, crate::editor_lines::Group)> = Vec::new();
+    for i in shown {
+        if let Some((id, frame)) = lines.group_of(i)
+            && !wanted.iter().any(|(group, _)| *group == id)
+        {
+            wanted.push((id, frame));
+        }
+    }
+    let mut drawn = code.groups_drawn.borrow_mut();
+    if wanted.is_empty() && drawn.is_none() {
+        return Vec::new();
+    }
+    let drawn = drawn.get_or_insert_default();
+    // Those not shown now go, with their lines.
+    drawn.layers.retain(|(id, (clip, _))| {
+        let keep = s.contains(*clip) && wanted.iter().any(|(group, _)| group == id);
+        if !keep {
+            if s.contains(*clip) {
+                s.remove(*clip);
+            }
+            pool.retain(|(_, node)| s.contains(*node));
+            free.retain(|node| s.contains(*node));
+        }
+        keep
+    });
+    drawn.moved.clear();
+    for (id, frame) in &wanted {
+        let (clip, content) = match drawn.layers.iter().find(|(group, _)| group == id) {
+            Some((_, layers)) => *layers,
+            None => {
+                let clip = s.append(
+                    layer,
+                    NodeKind::Container(Layout::Overlay),
+                    Style::default(),
+                );
+                let content =
+                    s.append(clip, NodeKind::Container(Layout::Overlay), Style::default());
+                // Scroll content: a sideways scroll moves it alone, which the
+                // renderer copies within the frame.
+                s.set_scroll_copy(content, true);
+                drawn.layers.push((*id, (clip, content)));
+                (clip, content)
+            }
+        };
+        let top = lines.top(frame.first);
+        let bottom = lines.top(frame.last) + lines.height(frame.last);
+        let mut style = fixed(frame.view.min(1.0e6), (bottom - top).max(0.));
+        style.clip = frame.view.is_finite();
+        s.set_style(clip, style);
+        s.set_transform(
+            clip,
+            Transform {
+                x: frame.left,
+                y: top,
+            },
+        );
+        let offset = lines.group_scroll(*id);
+        s.set_transform(content, Transform { x: -offset, y: 0. });
+        match drawn.offsets.iter_mut().find(|(group, _)| group == id) {
+            Some((_, drawn_at)) if *drawn_at == offset => {}
+            Some((_, drawn_at)) => {
+                *drawn_at = offset;
+                drawn.moved.push(*id);
+            }
+            None => drawn.offsets.push((*id, offset)),
+        }
+    }
+    // Its scrollbar: across the bottom of the group that moved last, if shown.
+    if let Some(bar) = &drawn.bar {
+        let last = lines.last_scrolled_group();
+        let shown = wanted.iter().find(|(id, _)| Some(*id) == last);
+        bar.shown.set(shown.map(|(id, frame)| {
+            let top = lines.top(frame.first);
+            let bottom = lines.top(frame.last) + lines.height(frame.last);
+            s.set_transform(
+                bar.holder,
+                Transform {
+                    x: frame.left - scroll.0,
+                    y: top - scroll.1,
+                },
+            );
+            let view = frame.view.min(1.0e6);
+            (
+                *id,
+                (view, (bottom - top).max(0.)),
+                frame.content.max(view),
+                lines.group_scroll(*id),
+            )
+        }));
+    }
+    drawn.layers.clone()
+}
 /// An input waiting to be drawn, with the model effect whose reads its
 /// draw's are.
 type InputDraw = (NodeId, u64, Rc<dyn Fn()>);
@@ -10552,6 +12835,90 @@ fn acts(event: &InputEvent) -> bool {
             | InputEvent::SetValue(_)
             | InputEvent::SetNumericValue(_)
     )
+}
+
+thread_local! {
+    /// Whether this thread's text inputs tell a composition in their text
+    /// (`tell_compositions`), on Windows.
+    static COMPOSITIONS_TOLD: Cell<bool> = const { Cell::new(false) };
+}
+/// Whether a text input tells assistive technology an input method's
+/// composition in its text (`composing_semantics`): always on macOS, as
+/// NSTextField's and NSTextView's value and selected range have it
+/// (VoiceOver reads the marked text from them); on Windows where its
+/// window's input methods compose through the Text Services Framework, as
+/// RichEdit's and WPF's TextBox's UI Automation value and selection have
+/// it, not through IMM32 (a Win32 edit's haven't); never on Linux, as a
+/// GtkEntry's text hasn't.
+fn compositions_told() -> bool {
+    cfg!(target_os = "macos") || (cfg!(windows) && COMPOSITIONS_TOLD.with(Cell::get))
+}
+/// Whether this thread's text inputs tell a composition in their text, on
+/// Windows (`compositions_told`): the host's, as its windows take the Text
+/// Services Framework. Elsewhere nothing changes.
+#[doc(hidden)]
+pub fn tell_compositions(on: bool) {
+    COMPOSITIONS_TOLD.with(|told| told.set(on));
+}
+
+/// A text input's semantics while an input method composes in it, where the
+/// composition is told (`compositions_told`; a text input's refresh, out of
+/// line: few frames compose): its text as it shows, the composition in place
+/// of the selection, and the selection the input method's in the
+/// composition. The text is told again once the composition ends.
+#[cold]
+#[inline(never)]
+fn composing_semantics(
+    semantics: &mut Semantics,
+    root: NodeId,
+    e: &TextEditor,
+    preedit: &crate::text_edit::Preedit,
+    read_only: bool,
+    revision: &Cell<Option<(u64, bool)>>,
+) {
+    let range = e.selection().range();
+    let (from, to) = preedit
+        .cursor
+        .unwrap_or((preedit.text.len(), preedit.text.len()));
+    let told = (range.start + from, range.start + to);
+    match e.long_text() {
+        Some(text) => {
+            let mut shown = text.clone();
+            shown.replace_range(range, &preedit.text);
+            semantics.update_long_text_input(root, &shown, told, read_only);
+        }
+        None => {
+            let mut shown = e.text().into_owned();
+            shown.replace_range(range, &preedit.text);
+            semantics.update_text_input(root, &shown, told, read_only);
+        }
+    }
+    revision.set(None);
+}
+
+/// A password's semantics (a text input's refresh, out of line: most aren't
+/// one): a bullet per character, its selection counted in bullets, the
+/// bullets told again only when the text changed.
+#[cold]
+#[inline(never)]
+fn secure_semantics(
+    semantics: &mut Semantics,
+    root: NodeId,
+    e: &TextEditor,
+    (anchor, focus): (usize, usize),
+    read_only: bool,
+    revision: &Cell<Option<(u64, bool)>>,
+) {
+    let bullets = |at: usize| e.slice(0..at.min(e.len())).chars().count() * '\u{2022}'.len_utf8();
+    let told = (bullets(anchor), bullets(focus));
+    semantics.set_secure(root, true);
+    if revision.get() == Some((e.revision(), true)) {
+        semantics.update_text_selection(root, told, read_only);
+    } else {
+        let text = "\u{2022}".repeat(e.text().chars().count());
+        semantics.update_text_input(root, &text, told, read_only);
+        revision.set(Some((e.revision(), true)));
+    }
 }
 
 #[cfg(test)]
@@ -12016,6 +14383,163 @@ struct RowFocus {
 }
 
 #[cfg(test)]
+mod border_scale_tests {
+    use super::Ui;
+    use crate::compose::prelude::*;
+    use crate::scene::{Color, Layout, NodeKind, QuadStyle, Scene, Style};
+
+    fn panel(width: f32) -> NodeKind {
+        NodeKind::Panel {
+            layout: Layout::Overlay,
+            quad: QuadStyle {
+                border_width: width,
+                border_color: Color(0, 0, 0, 255),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A fractional border given again as it was (a script's update), at a
+    /// scale that rounds it: the same kind held, nothing to lay out.
+    #[test]
+    fn the_same_fractional_border_given_again_lays_out_nothing() {
+        let mut scene = Scene::new(200., 200.);
+        scene.set_pixel_scale(1.);
+        let id = scene.append(
+            scene.root(),
+            panel(0.5),
+            Style {
+                width: Some(50.),
+                height: Some(50.),
+                ..Default::default()
+            },
+        );
+        scene.flush();
+        let (measures, passes) = (scene.measure_calls, scene.layout_passes());
+        for _ in 0..10 {
+            scene.set_kind(id, panel(0.5));
+            scene.flush();
+        }
+        assert_eq!(
+            (scene.measure_calls, scene.layout_passes()),
+            (measures, passes),
+            "laid out again"
+        );
+    }
+
+    /// Their given borders go with their boxes: none kept once they are
+    /// gone, and none at all with no pixel scale set.
+    #[test]
+    fn given_borders_go_with_their_boxes() {
+        let mut scene = Scene::new(200., 200.);
+        let root = scene.root();
+        let plain: Vec<_> = (0..100)
+            .map(|_| scene.append(root, panel(0.5), Style::default()))
+            .collect();
+        assert_eq!(scene.authored_borders_len(), 0, "no scale: nothing kept");
+        for id in plain {
+            scene.remove(id);
+        }
+        scene.set_pixel_scale(1.);
+        let ids: Vec<_> = (0..1000)
+            .map(|index| scene.append(root, panel(0.25 + index as f32 * 0.0005), Style::default()))
+            .collect();
+        scene.flush();
+        // (Each under a device pixel: every one rounds, and is kept.)
+        assert_eq!(scene.authored_borders_len(), 1000);
+        for id in ids {
+            scene.remove(id);
+        }
+        scene.flush();
+        assert_eq!(scene.authored_borders_len(), 0, "gone with their boxes");
+    }
+
+    /// Measures and arranges a frame takes after the pixel scale goes from
+    /// 1x to 2x, over 200 bordered boxes of which `rounded` have a border
+    /// (1.5) that 1x and 2x round differently; the rest's (1) is whole at
+    /// both.
+    fn relaid(rounded: usize) -> (u64, u64) {
+        let mut ui = Ui::new(400., 4000.);
+        let boxes = (0..200).map(|index| {
+            let width = if index < rounded { 1.5 } else { 1. };
+            div()
+                .size(100., 10.)
+                .border(width)
+                .border_color(crate::scene::Color(0, 0, 0, 255))
+                .child(div().size(4., 4.))
+        });
+        let _view = ui.mount(column().children(boxes));
+        ui.scene.borrow_mut().set_pixel_scale(1.);
+        for _ in 0..2 {
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+        }
+        let before = {
+            let scene = ui.scene.borrow();
+            (scene.measure_calls, scene.arrange_calls)
+        };
+        ui.scene.borrow_mut().set_pixel_scale(2.);
+        ui.prepare_frame();
+        ui.scene.borrow_mut().flush();
+        let scene = ui.scene.borrow();
+        (
+            scene.measure_calls - before.0,
+            scene.arrange_calls - before.1,
+        )
+    }
+
+    #[test]
+    fn a_pixel_scale_lays_out_again_only_boxes_whose_border_it_rounds() {
+        assert_eq!(relaid(0), (0, 0), "no border rounds otherwise: nothing");
+        // Each box whose border rounds otherwise lays out alone (its size
+        // is its own), with its child: never the column or the other boxes.
+        assert_eq!(relaid(1), (2, 2), "one box");
+        assert_eq!(relaid(10), (20, 20), "ten boxes");
+    }
+
+    /// A box sized by what it holds grows with its rounded border, so its
+    /// column lays out again: where its next sibling goes, and its own size.
+    #[test]
+    fn a_box_its_border_resizes_lays_out_its_ancestors_again() {
+        let mut ui = Ui::new(400., 400.);
+        let view = ui.mount(
+            column().children([
+                div()
+                    .border(1.5)
+                    .border_color(crate::scene::Color(0, 0, 0, 255))
+                    .child(div().size(4., 4.)),
+                div().size(10., 10.),
+            ]),
+        );
+        ui.scene.borrow_mut().set_pixel_scale(1.);
+        let place = |ui: &mut Ui| {
+            ui.prepare_frame();
+            ui.scene.borrow_mut().flush();
+            let scene = ui.scene.borrow();
+            let [first, next] = scene.children(view.node())[..] else {
+                panic!("two boxes")
+            };
+            (
+                scene.bounds(first).height,
+                scene.bounds(next).y - scene.bounds(view.node()).y,
+            )
+        };
+        assert_eq!(place(&mut ui), (6., 6.), "1x: a pixel's border round its 4");
+        let measures = ui.scene.borrow().measure_calls;
+        ui.scene.borrow_mut().set_pixel_scale(2.);
+        assert_eq!(
+            place(&mut ui),
+            (7., 7.),
+            "2x: 1.5 round its 4, its sibling below"
+        );
+        assert!(
+            ui.scene.borrow().measure_calls - measures >= 3,
+            "the column with it"
+        );
+    }
+}
+
+#[cfg(test)]
 mod layout_drag_tests {
     use super::Ui;
     mod layout_drag_page {
@@ -12124,6 +14648,42 @@ mod input_draw_pass_tests {
                 "{line:?} in {bounds:?}"
             );
         }
+    }
+
+    /// Layout passes a mount of `n` rows, each a label beside a box, takes
+    /// to its first drawn frame: the box an icon if `icons`.
+    fn passes_to_draw_rows(n: usize, icons: bool) -> u64 {
+        let mut ui = Ui::new(1200., 800.);
+        let artwork = std::sync::Arc::new(
+            crate::svg::SvgData::new(
+                &br#"<svg viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#[..],
+            )
+            .unwrap(),
+        );
+        let before = ui.scene.borrow().layout_passes();
+        let _handle = ui.mount(column().children((0..n).map(|i| {
+            let mark = match icons {
+                true => svg("Folder", artwork.clone()).size(16., 16.),
+                false => div().size(16., 16.),
+            };
+            row().gap(8.).child(mark).child(text(format!("Row {i}")))
+        })));
+        ui.prepare_frame();
+        ui.scene.borrow_mut().flush();
+        ui.prepare_frame();
+        ui.scene.borrow_mut().flush();
+        ui.scene.borrow().layout_passes() - before
+    }
+
+    /// Icons mount drawn in their boxes: as many layout passes as boxes take,
+    /// none more once their boxes have their sizes.
+    #[test]
+    fn icons_mount_in_the_layout_their_boxes_take() {
+        let (boxes, icons) = (
+            passes_to_draw_rows(50, false),
+            passes_to_draw_rows(50, true),
+        );
+        assert_eq!(icons, boxes, "{icons} passes for icons, {boxes} for boxes");
     }
 }
 /// A handle to no `Ui`, for a node `zgx-dom` mounted.

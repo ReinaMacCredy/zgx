@@ -239,7 +239,11 @@ fn animate_as_a_function_is_asked_at_each_change() {
             ui.button { id = "flip""#,
     ));
     h.change("flip");
-    assert_eq!((h.y("a"), h.y("b"), h.y("c")), (40., 20., 0.), "nil: the rows jump");
+    assert_eq!(
+        (h.y("a"), h.y("b"), h.y("c")),
+        (40., 20., 0.),
+        "nil: the rows jump"
+    );
     assert!(!h.clock.wants_frame(), "nil: nothing runs");
     h.click("move");
     h.frame();
@@ -538,14 +542,25 @@ fn a_reorder_damages_in_the_same_order_every_run() {
     assert_eq!(run(), run());
 }
 
-
 #[test]
 fn a_rows_own_y_stays_under_its_slide_and_follows_its_state_after() {
     for (what, row) in [
-        ("literal, with an id", r#"ui.div { id = r, w = 40, h = 20, shrink = 0, y = 7 }"#),
-        ("function, with an id", r#"ui.div { id = r, w = 40, h = 20, shrink = 0, y = function() return shift:get() end }"#),
-        ("literal, no id", r#"ui.column { ui.div { id = r, w = 40, h = 20, shrink = 0 }, y = 7 }"#),
-        ("function, no id", r#"ui.column { ui.div { id = r, w = 40, h = 20, shrink = 0 }, y = function() return shift:get() end }"#),
+        (
+            "literal, with an id",
+            r#"ui.div { id = r, w = 40, h = 20, shrink = 0, y = 7 }"#,
+        ),
+        (
+            "function, with an id",
+            r#"ui.div { id = r, w = 40, h = 20, shrink = 0, y = function() return shift:get() end }"#,
+        ),
+        (
+            "literal, no id",
+            r#"ui.column { ui.div { id = r, w = 40, h = 20, shrink = 0 }, y = 7 }"#,
+        ),
+        (
+            "function, no id",
+            r#"ui.column { ui.div { id = r, w = 40, h = 20, shrink = 0 }, y = function() return shift:get() end }"#,
+        ),
     ] {
         let mut h = Harness::inline(&format!(
             r##"local rows = ui.state("rows", {{ "a", "b", "c" }})
@@ -570,11 +585,19 @@ fn a_rows_own_y_stays_under_its_slide_and_follows_its_state_after() {
         h.run_ms(50.);
         close(h.y("a"), 27., &format!("{what}: a half way"));
         h.run_ms(70.);
-        assert_eq!((h.y("a"), h.y("b"), h.y("c")), (47., 27., 7.), "{what}: settled");
+        assert_eq!(
+            (h.y("a"), h.y("b"), h.y("c")),
+            (47., 27., 7.),
+            "{what}: settled"
+        );
         if what.starts_with("function") {
             h.click("shift");
             h.frame();
-            assert_eq!((h.y("a"), h.y("b"), h.y("c")), (52., 32., 12.), "{what}: follows its state");
+            assert_eq!(
+                (h.y("a"), h.y("b"), h.y("c")),
+                (52., 32., 12.),
+                "{what}: follows its state"
+            );
         }
     }
 }

@@ -236,7 +236,7 @@ pub(crate) const VSYNC_RESYNC: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 pub(crate) use compositor_clock::{DisplayLink, refresh_phase, sleep_precisely};
 #[cfg(target_os = "macos")]
-pub(crate) use display_link::DisplayLink;
+pub(crate) use display_link::{DisplayLink, host_seconds};
 
 #[cfg(target_os = "macos")]
 mod display_link {
@@ -359,6 +359,12 @@ mod display_link {
             (info.numer as i128, info.denom.max(1) as i128)
         });
         ticks * numer / denom
+    }
+    /// Now on the host clock (`mach_absolute_time`), in seconds: the clock
+    /// a capture's display times are on, for a probe timing what it sees.
+    pub(crate) fn host_seconds() -> f64 {
+        // SAFETY: reads the monotonic host clock.
+        nanos(i128::from(unsafe { mach_absolute_time() })) as f64 / 1e9
     }
 
     /// One window's subscription, reachable from the link thread.
@@ -883,6 +889,9 @@ mod display_link {
             }
             reconcile(self.display);
         }
+        pub(crate) fn on_view_clock(&self) -> bool {
+            self.subscriber.view_clock.load(Ordering::Acquire)
+        }
         fn host_to_instant(host: u64) -> Option<Instant> {
             if host == 0 {
                 return None;
@@ -892,7 +901,8 @@ mod display_link {
             let ago = nanos(host_now as i128 - host as i128).clamp(0, 1_000_000_000) as u64;
             Instant::now().checked_sub(Duration::from_nanos(ago))
         }
-        /// When the most recently delivered refresh started (`Instant`).
+        /// When the most recently delivered refresh started (`Instant`),
+        /// from `CADisplayLink.timestamp` or `CVDisplayLink`'s callback time.
         pub(crate) fn last_fired_at(&self) -> Option<Instant> {
             Self::host_to_instant(self.subscriber.fired_host.load(Ordering::Acquire))
         }
@@ -902,9 +912,6 @@ mod display_link {
         /// precedes callback dispatch by several milliseconds.
         pub(crate) fn last_dispatched_at(&self) -> Option<Instant> {
             Self::host_to_instant(self.subscriber.dispatched_host.load(Ordering::Acquire))
-        }
-        pub(crate) fn on_view_clock(&self) -> bool {
-            self.subscriber.view_clock.load(Ordering::Acquire)
         }
         /// How far into a refresh of the window's display now is, and the
         /// refresh period, on the display's refresh grid as the link last
@@ -1418,6 +1425,24 @@ mod tests {
     const REFRESH: Duration = Duration::from_nanos(16_666_667);
     fn ms(ms: f64) -> Duration {
         Duration::from_secs_f64(ms / 1000.)
+    }
+
+    /// A replay's start (`host_seconds`) is on the clock ScreenCaptureKit
+    /// stamps frames with, `CLOCK_UPTIME_RAW`: a probe subtracts the two.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn host_seconds_are_on_the_capture_clock() {
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: u32) -> u64;
+        }
+        const CLOCK_UPTIME_RAW: u32 = 8;
+        // SAFETY: reads a clock.
+        let uptime = unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) } as f64 / 1e9;
+        let host = host_seconds();
+        assert!(
+            (0. ..0.05).contains(&(host - uptime)),
+            "{host} against {uptime}"
+        );
     }
 
     #[test]

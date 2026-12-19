@@ -2,8 +2,8 @@
 //! on it. Both are rare, kept beside the nodes: a scene without selectable
 //! text pays a length check for them.
 use super::{
-    COMPOSITE, Color, NodeId, NodeKind, PAINT, PAINTED, Rect, Scene, Transform, clipped_bounds,
-    own_visible,
+    COMPOSITE, Color, MadeMask, NodeId, NodeKind, PAINT, PAINTED, Rect, Scene, Transform,
+    clipped_bounds, own_visible,
 };
 use std::collections::HashMap;
 
@@ -43,6 +43,33 @@ impl TextHighlight {
         shape_pieces(&self.rects, self.radius, (x, y), scale, &mut pieces);
         pieces
     }
+    /// Its rectangles at (`x`, `y`), square, each edge on its device pixel
+    /// at `scale` (`device_pixel`) as Blink's selection rects are
+    /// (`ToPixelSnappedRect`): where the node lies, not where its box would
+    /// snap to, so a line between pixels lands as Chrome's does.
+    #[doc(hidden)]
+    pub fn device_rects(&self, x: f32, y: f32, scale: f32) -> impl Iterator<Item = Rect> + '_ {
+        self.rects.iter().map(move |r| {
+            let (left, top) = (device_pixel(x + r.x, scale), device_pixel(y + r.y, scale));
+            let right = device_pixel(x + r.x + r.width, scale);
+            let bottom = device_pixel(y + r.y + r.height, scale);
+            Rect::new(left, top, right - left, bottom - top)
+        })
+    }
+}
+
+/// `v` points on the nearest whole device pixel at `scale` (none: as it
+/// is), a half rounding down the page and to the right, as Blink snaps a
+/// caret's and a selection's rects. Blink adds in 64ths of a pixel
+/// (`LayoutUnit`); an `f32` sum of thirds or sevenths lands a hair under a
+/// half that is one, so `v` is first taken to its 64th.
+#[doc(hidden)]
+#[inline]
+pub fn device_pixel(v: f32, scale: f32) -> f32 {
+    match scale > 0. {
+        true => (((v * scale * 64.).round() / 64.) + 0.5).floor() / scale,
+        false => v,
+    }
 }
 
 /// `TextHighlight::pieces` of `rects` rounded by `radius`, into `pieces`.
@@ -53,7 +80,7 @@ fn shape_pieces(
     scale: f32,
     pieces: &mut Vec<HighlightPiece>,
 ) {
-    let snap = |value: f32| (value * scale).round() / scale;
+    let snap = |value: f32| device_pixel(value, scale);
     let pixel = 1. / scale;
     let mut rects = rects.to_vec();
     rects.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
@@ -209,7 +236,29 @@ pub struct DropShadow {
     /// this one's.
     pub color: Color,
 }
+/// A drop shadow as drawn (first: what the renderer reads) and its offset
+/// as given, for a new pixel grid (`Scene::set_pixel_scale`).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub(super) struct CastShadow {
+    /// Its offset on whole device pixels (`DropShadow::on_pixels`).
+    drawn: DropShadow,
+    given: Transform,
+}
 impl DropShadow {
+    /// It moved by whole device pixels at `scale` (none: as it is), rounded
+    /// down as Chrome's is: 3 points at 1.25x are 3 pixels, not 3.75, and
+    /// -3 are -4.
+    pub(crate) fn on_pixels(mut self, scale: f32) -> Self {
+        if scale > 0. {
+            let on = |at: f32| (at * scale + 1e-3).floor() / scale;
+            self.offset = Transform {
+                x: on(self.offset.x),
+                y: on(self.offset.y),
+            };
+        }
+        self
+    }
     /// Where it can paint, for a subtree painting in `ink`.
     pub(crate) fn ink(&self, ink: Rect) -> Rect {
         ink.translated(self.offset).expand(self.blur.max(0.) * 3.)
@@ -246,8 +295,9 @@ pub(super) struct Selectable {
     /// radius.
     marks: HashMap<NodeId, (Vec<TextMark>, Option<Box<MarkShapes>>)>,
 }
-/// Where each shape of a text's marks ends, and their radius.
-type MarkShapes = (Vec<usize>, f32);
+/// Where each shape of a text's marks ends, their corner radius, and each
+/// one's where they differ (empty when they don't: a text area's chips).
+type MarkShapes = (Vec<usize>, f32, Vec<f32>);
 impl Selectable {
     /// Whether anything allows selection.
     pub(super) fn any(&self) -> bool {
@@ -422,6 +472,12 @@ impl Scene {
     }
     /// Draw node `id`'s outline (`QuadStyle::outline`) dashed or dotted
     /// (CSS's `outline-style`), or solid (`BorderStyle::Solid`, the default).
+    /// Laid out as Chrome lays a box's out, in device pixels: a square one
+    /// side by side, each from corner to corner with a dash or dot at both
+    /// and its gap evened out; a rounded one round its middle, its gap
+    /// evened out round it. Its dots (`BorderStyle::DOTTED`) are square up
+    /// to 3 device pixels wide, round past that; CSS's dashes
+    /// (`BorderStyle::CssDashed`) in its ratio for the width on screen.
     pub fn set_outline_style(&mut self, id: NodeId, style: crate::decoration::BorderStyle) {
         let held = self
             .cold
@@ -438,7 +494,44 @@ impl Scene {
             style => maps.outline_styles.insert(id, style),
         };
         self.sync_cold(id);
-        self.invalidate(id, PAINTED);
+        // Its own paint changed: damaged there.
+        self.invalidate(id, PAINT);
+    }
+    /// Draw box `id`'s corners on `curve`: its fill, border (dashed and dotted
+    /// too), shadows, sharp inset shadows and solid outline follow it. What it
+    /// clips, its blurred inset shadows, a dashed or dotted outline, a backdrop
+    /// blur and a shader fill keep to the circular corner. (Not for apps yet:
+    /// see `CornerCurve::Continuous`.)
+    #[doc(hidden)]
+    pub fn set_corner_curve(&mut self, id: NodeId, curve: crate::decoration::CornerCurve) {
+        if !self.contains(id) || self.corner_curve(id) == curve {
+            return;
+        }
+        let maps = self.cold.get_or_insert_default();
+        match curve {
+            crate::decoration::CornerCurve::Circular => maps.corner_curves.remove(&id),
+            curve => maps.corner_curves.insert(id, curve),
+        };
+        self.sync_cold(id);
+        // Its own paint changed: damaged there.
+        self.invalidate(id, PAINT);
+    }
+    /// Whether any box's corners are other than circular.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn has_corner_curves(&self) -> bool {
+        self.cold
+            .as_ref()
+            .is_some_and(|cold| !cold.corner_curves.is_empty())
+    }
+    /// The curve of box `id`'s corners (`set_corner_curve`).
+    #[doc(hidden)]
+    pub fn corner_curve(&self, id: NodeId) -> crate::decoration::CornerCurve {
+        self.cold
+            .as_ref()
+            .and_then(|cold| cold.corner_curves.get(&id))
+            .copied()
+            .unwrap_or_default()
     }
     /// Draw node `id`'s image in nine pieces as `slice` cuts it (a
     /// nine-patch, `ImageSlice`); `None`: whole, as it fits.
@@ -584,11 +677,7 @@ impl Scene {
     /// in place of an image mask; `None`: no more mask. Its image is made at
     /// the next flush, and again whenever the box's size changes.
     pub fn set_mask_gradient(&mut self, id: NodeId, gradient: Option<crate::decoration::Gradient>) {
-        let held = self
-            .cold
-            .as_ref()
-            .and_then(|cold| cold.mask_gradients.get(&id))
-            .map(|(gradient, _)| gradient);
+        let held = self.mask_gradient(id);
         if !self.contains(id) || held == gradient.as_ref() {
             return;
         }
@@ -597,7 +686,44 @@ impl Scene {
         match gradient {
             // Made at the next flush, at the box's size then.
             Some(gradient) => {
-                maps.mask_gradients.insert(id, (gradient, (-1., -1.)));
+                let made = MadeMask::Gradient(gradient);
+                maps.mask_gradients.insert(id, (made, (-1., -1., -1.)));
+            }
+            None => {
+                if had {
+                    maps.mask_gradients.remove(&id);
+                    self.set_mask(id, None);
+                }
+            }
+        }
+        self.sync_cold(id);
+        self.invalidate(id, PAINTED);
+    }
+    /// Clip node `id`'s subtree to `clip` (CSS's `clip-path`), in place of
+    /// an image mask; `None`: no more clip. Its mask is made at the next
+    /// flush, and again whenever the box's size or the display's scale
+    /// changes.
+    pub fn set_clip_path(&mut self, id: NodeId, clip: Option<&crate::decoration::CssClipPath>) {
+        // Most styled nodes: none, and none held anywhere.
+        if clip.is_none() && (self.cold.as_ref()).is_none_or(|cold| cold.mask_gradients.is_empty())
+        {
+            return;
+        }
+        let held = (self.cold.as_ref())
+            .and_then(|cold| cold.mask_gradients.get(&id))
+            .and_then(|(of, _)| match of {
+                MadeMask::Clip(clip) => Some(clip),
+                MadeMask::Gradient(_) => None,
+            });
+        if !self.contains(id) || held == clip {
+            return;
+        }
+        let had = held.is_some();
+        let maps = self.cold.get_or_insert_default();
+        match clip {
+            Some(clip) => {
+                let made = MadeMask::Clip(clip.clone());
+                maps.mask_gradients.insert(id, (made, (-1., -1., -1.)));
             }
             None => {
                 maps.mask_gradients.remove(&id);
@@ -614,7 +740,10 @@ impl Scene {
         self.cold
             .as_ref()
             .and_then(|cold| cold.mask_gradients.get(&id))
-            .map(|(gradient, _)| gradient)
+            .and_then(|(of, _)| match of {
+                MadeMask::Gradient(gradient) => Some(gradient),
+                MadeMask::Clip(_) => None,
+            })
     }
     /// Fill text node `id`'s glyphs with `gradient` over its box rather than
     /// its colour (CSS's `background-clip: text`); `None`: its colour again.
@@ -727,20 +856,33 @@ impl Scene {
     /// the shadow's colour; `None`: no more. It paints as a cached layer
     /// while it has one, and the shadow is that layer's, blurred once: a
     /// shadow moved or recoloured composites again without repainting it.
+    /// On a pixel grid (`set_pixel_scale`), it lies on whole device pixels
+    /// from what casts it, its offset rounded down as Chrome's is
+    /// (`drop_shadow` gives it so).
     pub fn set_drop_shadow(&mut self, id: NodeId, shadow: Option<DropShadow>) {
         let shadow = shadow.filter(|shadow| shadow.color.3 > 0);
-        let held = self
-            .cold
-            .as_ref()
-            .and_then(|cold| cold.drop_shadows.get(&id));
-        if !self.contains(id) || held == shadow.as_ref() {
+        let held = self.cold.as_ref().and_then(|cold| {
+            let cast = cold.drop_shadows.get(&id)?;
+            Some(DropShadow {
+                offset: cast.given,
+                ..cast.drawn
+            })
+        });
+        if !self.contains(id) || held == shadow {
             return;
         }
         self.damage_subtree(id);
         let shadowed = shadow.is_some();
+        let scale = self.pixel_scale;
         let maps = self.cold.get_or_insert_default();
         let had = match shadow {
-            Some(shadow) => maps.drop_shadows.insert(id, shadow),
+            Some(shadow) => maps.drop_shadows.insert(
+                id,
+                CastShadow {
+                    drawn: shadow.on_pixels(scale),
+                    given: shadow.offset,
+                },
+            ),
             None => maps.drop_shadows.remove(&id),
         }
         .is_some();
@@ -762,6 +904,39 @@ impl Scene {
         self.invalidate(id, COMPOSITE);
         self.damage_subtree(id);
     }
+    /// Each drop shadow on the pixel grid as it is now, from its offset as
+    /// given: one that moves damages where it was and where it is.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn place_drop_shadows(&mut self) {
+        let scale = self.pixel_scale;
+        let Some(cold) = &self.cold else {
+            return;
+        };
+        let mut moved = Vec::new();
+        for (id, cast) in cold.drop_shadows.iter() {
+            let given = DropShadow {
+                offset: cast.given,
+                ..cast.drawn
+            };
+            let drawn = given.on_pixels(scale);
+            if drawn != cast.drawn {
+                moved.push((*id, drawn));
+            }
+        }
+        for (id, drawn) in moved {
+            self.damage_subtree(id);
+            if let Some(cast) = self
+                .cold
+                .as_mut()
+                .and_then(|cold| cold.drop_shadows.get_mut(&id))
+            {
+                cast.drawn = drawn;
+            }
+            self.invalidate(id, COMPOSITE);
+            self.damage_subtree(id);
+        }
+    }
     /// Whether any node has a drop shadow.
     #[inline(always)]
     pub fn has_drop_shadows(&self) -> bool {
@@ -769,13 +944,15 @@ impl Scene {
             .as_ref()
             .is_some_and(|cold| !cold.drop_shadows.is_empty())
     }
-    /// Node `id`'s drop shadow (`set_drop_shadow`), if it has one.
+    /// Node `id`'s drop shadow (`set_drop_shadow`), if it has one, as it's
+    /// drawn: on the pixel grid.
     #[inline]
     pub fn drop_shadow(&self, id: NodeId) -> Option<&DropShadow> {
         self.cold
             .as_ref()
             .filter(|cold| !cold.drop_shadows.is_empty())
             .and_then(|cold| cold.drop_shadows.get(&id))
+            .map(|cast| &cast.drawn)
     }
     /// Whether any node has text shadows.
     #[inline(always)]
@@ -891,9 +1068,27 @@ impl Scene {
         ends: Vec<usize>,
         radius: f32,
     ) {
-        self.set_marks(id, marks, Some((ends, radius.max(0.))));
+        self.set_marks(id, marks, Some((ends, radius.max(0.), Vec::new())));
     }
-    fn set_marks(&mut self, id: NodeId, marks: Vec<TextMark>, shapes: Option<(Vec<usize>, f32)>) {
+    /// `set_text_mark_shapes`, each shape rounded by its own radius
+    /// (`radii`, one for each of `ends`): a text area's chips, each with
+    /// its own corners, beside its search's matches. (Pin line.)
+    #[doc(hidden)]
+    pub fn set_text_mark_shapes_rounded(
+        &mut self,
+        id: NodeId,
+        marks: Vec<TextMark>,
+        ends: Vec<usize>,
+        radii: Vec<f32>,
+    ) {
+        let mut radii: Vec<f32> = radii.into_iter().map(|r| r.max(0.)).collect();
+        let first = radii.first().copied().unwrap_or(0.);
+        if radii.iter().all(|r| *r == first) {
+            radii = Vec::new();
+        }
+        self.set_marks(id, marks, Some((ends, first, radii)));
+    }
+    fn set_marks(&mut self, id: NodeId, marks: Vec<TextMark>, shapes: Option<MarkShapes>) {
         let held = self.selectable.marks.get(&id);
         let old = held.map_or(&[][..], |(marks, _)| marks.as_slice());
         let old_shapes = held.and_then(|(_, shapes)| shapes.as_deref());
@@ -904,7 +1099,8 @@ impl Scene {
         let reach = old_shapes
             .into_iter()
             .chain(shapes.as_ref())
-            .map(|(_, radius)| radius + 1.)
+            .flat_map(|(_, radius, radii)| std::iter::once(radius).chain(radii))
+            .map(|radius| radius + 1.)
             .fold(0., f32::max);
         let changed: Vec<Rect> = old
             .iter()
@@ -933,12 +1129,13 @@ impl Scene {
         scale: f32,
     ) -> Option<Vec<(HighlightPiece, Color)>> {
         let (_, shapes) = self.selectable.marks.get(&id)?;
-        let (ends, radius) = shapes.as_deref()?;
+        let (ends, radius, radii) = shapes.as_deref()?;
         let marks = self.text_marks(id);
         let mut out = Vec::with_capacity(marks.len() * 2);
         let mut pieces = Vec::new();
         let mut start = 0;
-        for &end in ends {
+        for (i, &end) in ends.iter().enumerate() {
+            let radius = radii.get(i).unwrap_or(radius);
             let Some(shape) = marks.get(start..end.min(marks.len())) else {
                 break;
             };

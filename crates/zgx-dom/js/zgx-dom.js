@@ -90,6 +90,7 @@ export function zgx_init(baseCss, onDispatch, onFlush, onEvent, onKeys) {
   document.addEventListener("compositionstart", onCompositionStart, true);
   document.addEventListener("compositionend", onCompositionEnd, true);
   document.addEventListener("keydown", onEditKey, true);
+  document.addEventListener("selectionchange", onEditSelection);
 }
 
 // A link with no href (`role=link`): Enter presses it, as it does a link.
@@ -430,6 +431,10 @@ export function zgx_apply(memory, opsPtr, opsLen, strPtr, strLen) {
             resizeObserver.unobserve(node);
             node.$$r = undefined;
           }
+          if (node && node.$$color !== undefined) {
+            colorLater.delete(node);
+            colorArt.delete(node);
+          }
           if (node && node.$$o) {
             // Gone with its block: it reports nothing more.
             shown.delete(node);
@@ -450,6 +455,7 @@ export function zgx_apply(memory, opsPtr, opsLen, strPtr, strLen) {
       }
       case 13: { // RULE str
         const rule = str();
+        if (rule.includes("--zgx-image-")) imageRule(rule);
         try {
           sheet.insertRule(rule, sheet.cssRules.length);
         } catch (_) {
@@ -619,6 +625,48 @@ export function zgx_apply(memory, opsPtr, opsLen, strPtr, strLen) {
         setOff(el, ops[i++] === 1);
         break;
       }
+      case 36: { // CSS_IMAGE width height ptr len premultiplied name: an image CSS names
+        const w = ops[i++];
+        const h = ops[i++];
+        const ptr = ops[i++];
+        const len = ops[i++];
+        const premultiplied = ops[i++] === 1;
+        const name = str();
+        let value = "none";
+        if (w > 0 && h > 0 && len === w * h * 4) {
+          const pixels = new Uint8ClampedArray(memory.buffer, ptr, len).slice();
+          if (premultiplied) {
+            for (let k = 0; k < len; k += 4) {
+              const a = pixels[k + 3];
+              if (a > 0 && a < 255) {
+                pixels[k] = (pixels[k] * 255) / a;
+                pixels[k + 1] = (pixels[k + 1] * 255) / a;
+                pixels[k + 2] = (pixels[k + 2] * 255) / a;
+              }
+            }
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext("2d").putImageData(new ImageData(pixels, w, h), 0, 0);
+          value = `url("${canvas.toDataURL()}")`;
+        }
+        // On the root, so every box under it (shadow roots too) reads it.
+        document.documentElement.style.setProperty(name, value);
+        cssImages.add(name);
+        break;
+      }
+      case 37: { // STYLE_COLOR id str: STYLE, its currentColor the element's colour
+        const node = nodes[ops[i++]];
+        node.$$color = str();
+        node.$$shown = undefined;
+        colorArt.add(node);
+        listenForColor();
+        // Once in the document, where it has a colour.
+        if (node.isConnected) styleInColor(node);
+        else colorLater.add(node);
+        break;
+      }
       case 31: // PREVENT: the click being handled doesn't do its default
         prevented = true;
         break;
@@ -641,6 +689,136 @@ export function zgx_apply(memory, opsPtr, opsLen, strPtr, strLen) {
       pending.delete(panel);
       show(panel, true);
     }
+  }
+  for (const node of colorLater) {
+    if (node.isConnected) {
+      colorLater.delete(node);
+      styleInColor(node);
+    }
+  }
+}
+
+// Images CSS names (`CSS_IMAGE`), set as custom properties on the root,
+// and the classes whose rules name each (`RULE`), by class name.
+const cssImages = new Set();
+const imageClasses = new Map();
+function imageRule(rule) {
+  const own = /^\.(c\d+)/.exec(rule);
+  if (!own) return;
+  let names = imageClasses.get(own[1]);
+  if (!names) imageClasses.set(own[1], (names = new Set()));
+  for (const name of rule.match(/--zgx-image-\d+/g)) names.add(name);
+}
+
+// Let go of the images nothing in the document shows: each property whose
+// image no element's class or inline style names is removed, and with it
+// its pixels. Run as the page goes idle, so an image a frame takes off and
+// the next puts back stays; one query over the document, and only while
+// images are held. Returns the names let go, comma-separated, for the wasm
+// side to forget (CSS naming one again gives it again).
+export function zgx_release_css_images() {
+  if (!cssImages.size) return "";
+  const classes = [];
+  for (const [name, images] of imageClasses) {
+    for (const image of images) {
+      if (cssImages.has(image)) {
+        classes.push("." + name);
+        break;
+      }
+    }
+  }
+  classes.push('[style*="--zgx-image-"]');
+  const used = new Set();
+  const root = document.documentElement;
+  for (const element of document.querySelectorAll(classes.join(","))) {
+    // The root holds the properties themselves.
+    if (element === root) continue;
+    for (const name of element.classList) {
+      const images = imageClasses.get(name);
+      if (images) for (const image of images) used.add(image);
+    }
+    const style = element.getAttribute("style");
+    if (style && style.includes("--zgx-image-")) {
+      for (const image of style.match(/--zgx-image-\d+/g)) used.add(image);
+    }
+  }
+  const gone = [];
+  for (const name of cssImages) {
+    if (!used.has(name)) {
+      root.style.removeProperty(name);
+      cssImages.delete(name);
+      gone.push(name);
+    }
+  }
+  return gone.join(",");
+}
+
+// Elements whose style names their colour (`STYLE_COLOR`): every one
+// (`colorArt`), and those yet to be in the document (`colorLater`).
+const colorArt = new Set();
+const colorLater = new Set();
+
+// `node`'s style with each `currentColor` its colour, URL-encoded: it
+// lies in an SVG data URL, which can't read the page's colour. The colour
+// is its parent's (the `svg` view's), as `node`'s own lags behind its
+// transition; written again only when it has changed.
+function styleInColor(node) {
+  const color = getComputedStyle(node.parentElement || node).color;
+  if (node.$$shown === color) return;
+  node.$$shown = color;
+  node.style.cssText =
+    node.$$color.replace(/currentcolor/gi, encodeURIComponent(color)) +
+    "transition:color 1ms;";
+}
+
+// A colour change reaches the art it changes, and nothing else costs. Each
+// art node has a 1 ms transition of `color`, so a change of the colour it
+// inherits (hover, a theme switched, a class) starts one there, which
+// `transitionrun` reports. An ancestor's own transition of `color` animates
+// what the art inherits without starting one: the art under it is written
+// each frame until it ends. Listening starts with the first art.
+let colorListening = false;
+const colorAnimating = new Set();
+let colorFrame = 0;
+function listenForColor() {
+  if (colorListening) return;
+  colorListening = true;
+  document.addEventListener("transitionrun", colorTransition, true);
+  document.addEventListener("transitionend", colorTransitionEnd, true);
+  document.addEventListener("transitioncancel", colorTransitionEnd, true);
+}
+function colorTransition(event) {
+  if (event.propertyName !== "color") return;
+  const target = event.target;
+  if (target.$$color !== undefined) {
+    styleInColor(target);
+    return;
+  }
+  for (const node of colorArt) {
+    if (target.contains(node)) {
+      colorAnimating.add(target);
+      if (!colorFrame) colorFrame = requestAnimationFrame(colorFrames);
+      return;
+    }
+  }
+}
+function colorTransitionEnd(event) {
+  if (event.propertyName !== "color" || !colorAnimating.delete(event.target)) return;
+  restyleIn(event.target);
+}
+function colorFrames() {
+  colorFrame = 0;
+  for (const target of colorAnimating) {
+    if (!target.isConnected) colorAnimating.delete(target);
+    else restyleIn(target);
+  }
+  if (colorAnimating.size) colorFrame = requestAnimationFrame(colorFrames);
+}
+// The art inside `root` written in its colour now: after an ancestor's
+// transition, or as a panel shows (no transition runs while hidden).
+function restyleIn(root) {
+  for (const node of colorArt) {
+    if (node.isConnected && root.contains(node)) styleInColor(node);
   }
 }
 
@@ -757,8 +935,10 @@ function show(panel, on) {
   if (on === isShown(panel)) return;
   if (o.kind === DIALOG) {
     o.open = on;
-    if (on) panel.showModal();
-    else panel.close();
+    if (on) {
+      panel.showModal();
+      if (colorArt.size) restyleIn(panel);
+    } else panel.close();
     return;
   }
   if (!on) {
@@ -768,6 +948,7 @@ function show(panel, on) {
   o.open = true;
   panel.showPopover();
   place(panel);
+  if (colorArt.size) restyleIn(panel);
   if (o.kind === MENU || o.kind === SUBMENU) {
     const first = items(panel)[0];
     (first || panel).focus({ preventScroll: true });
@@ -1777,6 +1958,32 @@ export function zgx_measure(font, text) {
   return new Float64Array([m.width, m.fontBoundingBoxAscent + m.fontBoundingBoxDescent]);
 }
 
+// Text measured as the page lays it out, nothing of it shown: one hidden
+// box kept off the page, its font, spacing and features set each time, as
+// wide as the text up to `width` (wrapping there; -1 for none). Width and
+// height in CSS pixels.
+let textBox = null;
+export function zgx_measure_text(font, text, width, lineHeight, letterSpacing, features) {
+  if (!textBox) {
+    textBox = document.createElement("div");
+    textBox.setAttribute("aria-hidden", "true");
+    textBox.style.cssText = "position:absolute;left:-100000px;top:0;visibility:hidden;contain:layout style;pointer-events:none";
+    document.body.appendChild(textBox);
+  }
+  const s = textBox.style;
+  s.font = font;
+  s.lineHeight = lineHeight > 0 ? lineHeight + "px" : "normal";
+  s.letterSpacing = letterSpacing ? letterSpacing + "px" : "normal";
+  s.fontFeatureSettings = features || "normal";
+  s.whiteSpace = width >= 0 ? "pre-wrap" : "pre";
+  s.overflowWrap = width >= 0 ? "anywhere" : "normal";
+  s.width = "max-content";
+  s.maxWidth = width >= 0 ? width + "px" : "none";
+  textBox.textContent = text;
+  const r = textBox.getBoundingClientRect();
+  return new Float64Array([r.width, r.height]);
+}
+
 // A secondary click: the nearest element with a context menu (a span's own
 // before its paragraph's) builds its entries, told where and the span it
 // was on; one that opens a menu prevents the browser's.
@@ -1845,6 +2052,24 @@ export function zgx_clipboard_write_typed(text, html, types) {
   typedCopy = null;
   if (!taken) return zgx_clipboard_write(text, html);
   clipboard = { text, html: html === undefined ? null : html, types: pairs };
+  return true;
+}
+
+// `text`, `html` and `png` (an encoded PNG's bytes) as one ClipboardItem:
+// the async Clipboard API's image/png beside text/plain and text/html. A
+// page's own types can't go with an image (a copy event's data takes no
+// image), so a write with both takes the image. Refused (no permission, the
+// page not focused): what was asked stays what this page reads.
+export function zgx_clipboard_write_image(text, html, png) {
+  clipboard = { text, html: html === undefined ? null : html, types: [] };
+  const c = navigator.clipboard;
+  if (!c || typeof ClipboardItem === "undefined") return false;
+  const item = {
+    "text/plain": new Blob([text], { type: "text/plain" }),
+    "image/png": new Blob([png], { type: "image/png" }),
+  };
+  if (html != null) item["text/html"] = new Blob([html], { type: "text/html" });
+  c.write([new ClipboardItem(item)]).catch(() => {});
   return true;
 }
 
@@ -1928,6 +2153,48 @@ function pointAt(el, at) {
   return [el, el.childNodes.length];
 }
 
+// The chip (an atom of a text area over a model) `node`, a point of a
+// selection, is inside, if any.
+function chipOf(node) {
+  for (let at = node; at; at = at.parentNode) {
+    if (at.nodeType === 1 && at.hasAttribute("data-atom")) return at;
+    if (at.$$e !== undefined) return null;
+  }
+  return null;
+}
+
+// A selection with an end inside a chip, as the model has it: a caret at
+// the chip's nearer edge, a selection taking the chip whole (the browser
+// leaves a point inside one where it was put there, or dragged there).
+function onEditSelection() {
+  const selection = document.getSelection();
+  if (!selection || selection.rangeCount === 0) return;
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  const anchorChip = chipOf(anchorNode);
+  const focusChip = chipOf(focusNode);
+  if (!anchorChip && !focusChip) return;
+  const el = editHost(anchorChip || focusChip);
+  if (!el) return;
+  const at = (node, offset) => textOffset(el, node, offset);
+  const edges = (chip) => {
+    const start = at(chip.parentNode, Array.prototype.indexOf.call(chip.parentNode.childNodes, chip));
+    return [start, start + chip.textContent.length];
+  };
+  let anchor = at(anchorNode, anchorOffset);
+  let focus = at(focusNode, focusOffset);
+  if (anchor === focus) {
+    const [start, end] = edges(anchorChip || focusChip);
+    anchor = focus = anchor - start < end - anchor ? start : end;
+  } else {
+    const forward = anchor < focus;
+    if (anchorChip) anchor = edges(anchorChip)[forward ? 0 : 1];
+    if (focusChip) focus = edges(focusChip)[forward ? 1 : 0];
+  }
+  const [aNode, aOffset] = pointAt(el, anchor);
+  const [fNode, fOffset] = pointAt(el, focus);
+  selection.setBaseAndExtent(aNode, aOffset, fNode, fOffset);
+}
+
 // `el`'s selection set from its model's (UTF-16 units), while it has the focus.
 function selectIn(el, anchor, focus) {
   const active = document.activeElement;
@@ -1988,9 +2255,17 @@ function onBeforeInput(event) {
   const text = el.textContent;
   const [start, end] = editRange(el, event);
   let data = event.data;
-  // A paste or a drop: its plain text alone.
-  if (data == null && event.dataTransfer) data = event.dataTransfer.getData("text/plain");
-  sendEdit(el, event.inputType, data || "", utf8(text, start), utf8(text, end));
+  let kind = event.inputType;
+  // A paste or a drop: its plain text, and a copy's atoms beside it.
+  if (data == null && event.dataTransfer) {
+    data = event.dataTransfer.getData("text/plain");
+    const atoms = kind === "insertFromPaste" ? event.dataTransfer.getData(ATOMS_TYPE) : "";
+    if (atoms) {
+      kind = "insertFromPasteAtoms";
+      data = (data || "") + "\0" + atoms;
+    }
+  }
+  sendEdit(el, kind, data || "", utf8(text, start), utf8(text, end));
 }
 
 function onCompositionStart(event) {
@@ -2062,6 +2337,18 @@ export function zgx_focus_snapshot() {
   return el.selectionDirection === "backward" ? [id, tag, end, start] : [id, tag, start, end];
 }
 
+// A text area over a model's selection in the page, as UTF-8 bytes of its
+// text (anchor, focus in order), for an edit a script makes there at the
+// caret; undefined where the selection is elsewhere.
+export function zgx_edit_selection(id) {
+  const el = nodes[id];
+  const selection = document.getSelection();
+  if (!el || !selection || selection.rangeCount === 0 || !el.contains(selection.anchorNode)) return undefined;
+  const text = el.textContent;
+  const [start, end] = editSelection(el);
+  return [utf8(text, start), utf8(text, end)];
+}
+
 // `NodeHandle::restore_focus`: focus back on the snapshot's node, its
 // selection set, nothing scrolled (no container around it, the page or the
 // field's own text). False, and nothing changed, if the node is gone or its
@@ -2131,6 +2418,46 @@ export function zgx_open_url(url) {
   return window.open(url, "_blank", "noopener,noreferrer") !== null || true;
 }
 
+// A text area's atoms on the clipboard beside its text (`ATOMS_TYPE` in
+// zgx): what its model hands a copy (`zgx_copy_atoms`).
+const ATOMS_TYPE = "application/x-zgx-atoms";
+let atomsCopy = null;
+
+export function zgx_copy_atoms(text, atoms) {
+  atomsCopy = { text, atoms: atoms === undefined ? null : atoms };
+}
+
+// A copy or a cut out of a text area over a model (one with atoms): its
+// model's text and atoms, the cut taken out of the model as an edit.
+function copyFromModel(event) {
+  const selection = document.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return false;
+  const el = editHost(selection.anchorNode);
+  if (!el || !el.contains(selection.focusNode) || !event.clipboardData) return false;
+  const text = el.textContent;
+  const [start, end] = editSelection(el);
+  atomsCopy = null;
+  sendEdit(el, "copy", "", utf8(text, start), utf8(text, end));
+  const copy = atomsCopy;
+  atomsCopy = null;
+  if (!copy) return false;
+  const data = event.clipboardData;
+  data.setData("text/plain", copy.text);
+  const types = [];
+  if (copy.atoms !== null) {
+    data.setData(ATOMS_TYPE, copy.atoms);
+    types.push([ATOMS_TYPE, copy.atoms]);
+  }
+  clipboard = { text: copy.text, html: null, types };
+  event.preventDefault();
+  if (event.type === "cut") {
+    const now = el.textContent;
+    const [from, to] = editSelection(el);
+    sendEdit(el, "deleteByCut", "", utf8(now, from), utf8(now, to));
+  }
+  return true;
+}
+
 function onCopy(event) {
   // A copy `zgx_clipboard_write_typed` made: what it writes, nothing else.
   if (typedCopy && event.clipboardData) {
@@ -2143,6 +2470,7 @@ function onCopy(event) {
     event.stopImmediatePropagation();
     return;
   }
+  if (copyFromModel(event)) return;
   const selection = document.getSelection();
   const text = selection ? selection.toString() : "";
   if (text) clipboard = { text, html: null, types: [] };

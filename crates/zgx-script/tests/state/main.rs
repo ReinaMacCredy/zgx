@@ -9,18 +9,30 @@ mod app_api;
 mod async_handlers;
 #[path = "../calls.rs"]
 mod calls;
+#[path = "../composed_rust.rs"]
+mod composed_rust;
+#[path = "../composition_live.rs"]
+mod composition_live;
+#[path = "../composition_model.rs"]
+mod composition_model;
+#[path = "../composition_owners.rs"]
+mod composition_owners;
+#[path = "../composition_targets.rs"]
+mod composition_targets;
+#[path = "../contribution_order.rs"]
+mod contribution_order;
 #[path = "../converted_at_idle.rs"]
 mod converted_at_idle;
 #[path = "../converted_with_collection.rs"]
 mod converted_with_collection;
 #[path = "../form_values.rs"]
 mod form_values;
-#[path = "../guard_doors.rs"]
-mod guard_doors;
 #[path = "../host_registration.rs"]
 mod host_registration;
 #[path = "../io.rs"]
 mod io;
+#[path = "../json_data.rs"]
+mod json_data;
 #[path = "../large_data.rs"]
 mod large_data;
 #[path = "../load_font.rs"]
@@ -55,8 +67,6 @@ mod plugin_packages;
 mod plugin_report;
 #[path = "../plugin_rows.rs"]
 mod plugin_rows;
-#[path = "../plugin_rules.rs"]
-mod plugin_rules;
 #[path = "../plugin_shared.rs"]
 mod plugin_shared;
 #[path = "../plugin_targets.rs"]
@@ -73,6 +83,10 @@ mod retarget;
 mod router;
 #[path = "../script.rs"]
 mod script;
+#[path = "../scripts_equal.rs"]
+mod scripts_equal;
+#[path = "../shared_upsert.rs"]
+mod shared_upsert;
 #[path = "../socket.rs"]
 mod socket;
 #[path = "../state.rs"]

@@ -436,6 +436,10 @@ impl Element {
     pub fn base_transform(&self) -> BaseTransform {
         self.base.get()
     }
+    /// Its mounted node, once it is.
+    pub(crate) fn node_handle(&self) -> Option<&NodeHandle> {
+        self.handle.get()
+    }
     /// Binds an element only Rust animates (a layout animation's) to its
     /// mounted node, without making it something selectors find.
     pub fn attach(&self, handle: NodeHandle) {
@@ -1306,12 +1310,15 @@ fn off_clock<R>(lua: &mlua::Lua, work: impl FnOnce(&zgx::reactive::Runtime) -> R
 pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<()> {
     type El<'a> = mlua::UserDataRef<ElementUd>;
     let editor_of = |e: &El| e.0.handle.get().and_then(NodeHandle::editor);
+    // Its text, atoms and undo on every target (the DOM's text area with
+    // atoms keeps a model of its own).
+    let edits_of = |e: &El| e.0.handle.get().and_then(NodeHandle::text_edits);
     let table = lua.create_table()?;
     table.set(
         "undo",
         lua.create_function(move |lua, e: El| {
             settle(lua);
-            let Some(editor) = editor_of(&e) else {
+            let Some(editor) = edits_of(&e) else {
                 return Ok(false);
             };
             let mut done = false;
@@ -1324,7 +1331,7 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
         "redo",
         lua.create_function(move |lua, e: El| {
             settle(lua);
-            let Some(editor) = editor_of(&e) else {
+            let Some(editor) = edits_of(&e) else {
                 return Ok(false);
             };
             let mut done = false;
@@ -1337,14 +1344,14 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
         "can_undo",
         lua.create_function(move |lua, e: El| {
             settle(lua);
-            Ok(editor_of(&e).is_some_and(|editor| editor.editor.borrow().can_undo()))
+            Ok(edits_of(&e).is_some_and(|editor| editor.can_undo()))
         })?,
     )?;
     table.set(
         "can_redo",
         lua.create_function(move |lua, e: El| {
             settle(lua);
-            Ok(editor_of(&e).is_some_and(|editor| editor.editor.borrow().can_redo()))
+            Ok(edits_of(&e).is_some_and(|editor| editor.can_redo()))
         })?,
     )?;
     table.set(
@@ -1366,13 +1373,14 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
         lua.create_function(
             move |lua, (e, label, options): (El, String, Option<mlua::Table>)| {
                 settle(lua);
-                let Some(editor) = editor_of(&e) else {
+                let Some(editor) = edits_of(&e) else {
                     return Ok(None);
                 };
-                let (mut key, mut data, mut bg, mut range) =
-                    (None, crate::value::Value::Nil, None, None);
+                let (mut key, mut data, mut bg, mut range, mut name) =
+                    (None, crate::value::Value::Nil, None, None, None);
                 if let Some(options) = &options {
                     key = options.get::<Option<String>>("id")?;
+                    name = options.get::<Option<String>>("name")?;
                     data = options
                         .get::<Option<crate::value::Value>>("data")?
                         .unwrap_or_default();
@@ -1380,7 +1388,7 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
                         bg = style.get::<Option<String>>("bg")?;
                     }
                     if let Some(replace) = options.get::<Option<mlua::Table>>("replace")? {
-                        let text = editor.editor.borrow().text().into_owned();
+                        let text = editor.text();
                         let from = replace.get::<Option<usize>>("from")?;
                         let to = replace.get::<Option<usize>>("to")?;
                         range = match (from, to) {
@@ -1397,7 +1405,12 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
                 let wash = bg.as_deref().and_then(crate::node::parse_color);
                 let payload = crate::atoms::payload(key.clone(), &data, bg);
                 let made = off_clock(lua, |_| {
-                    editor.insert_atom(&label, range, wash, Some(payload))
+                    let id = editor.insert_atom(&label, range, wash, Some(payload))?;
+                    // What a reader reads for it instead of its text.
+                    if let Some(name) = name.filter(|name| !name.is_empty()) {
+                        editor.set_atom_name(id, Some(std::sync::Arc::from(name)));
+                    }
+                    Some(id)
                 })
                 .flatten();
                 settle(lua);
@@ -1410,10 +1423,10 @@ pub(crate) fn install_editor(lua: &mlua::Lua, ui: &mlua::Table) -> mlua::Result<
     table.set(
         "atoms",
         lua.create_function(move |lua, e: El| {
-            let Some(editor) = editor_of(&e) else {
+            let Some(editor) = edits_of(&e) else {
                 return Ok(None);
             };
-            let text = editor.editor.borrow().text().into_owned();
+            let text = editor.text();
             let list = crate::atoms::list(&editor.atoms(), |byte| {
                 crate::atoms::char_of_byte(&text, byte)
             });
@@ -1496,6 +1509,20 @@ impl UserData for ElementUd {
                 None => true,
             };
             Ok(e.0.handle.get().is_some_and(|h| h.focus_with(scroll)))
+        });
+        // How far a scroll view or list is scrolled and how far it can go:
+        // `{ offset, range, at_start, at_end }` along its axis, nil for
+        // anything else.
+        methods.add_method("scroll_info", |lua, e, ()| {
+            let Some((offset, range)) = e.0.handle.get().and_then(|h| h.scroll_extent()) else {
+                return Ok(None);
+            };
+            let info = lua.create_table()?;
+            info.set("offset", offset)?;
+            info.set("range", range)?;
+            info.set("at_start", offset <= 0.5)?;
+            info.set("at_end", offset >= range - 0.5)?;
+            Ok(Some(info))
         });
         // A list's row in view: `el:scroll_to_row(i, { align = "center" })`,
         // `i` from 1, `align` start, center, end or nearest (the default).
@@ -1654,6 +1681,103 @@ impl UserData for ElementUd {
             // The state it is bound to holds the new text when this returns.
             settle(lua);
             Ok(true)
+        });
+        // A caret move or a deletion, as its key does it: `el:edit("word_left")`,
+        // `el:edit("line_end", true)` extending the selection there,
+        // `el:edit("delete_word_backward")` (one step of undo). Whether the
+        // selection or the text changed; false for other elements, and for
+        // a change to a read-only field.
+        methods.add_method("edit", |lua, e, (name, extend): (String, Option<bool>)| {
+            let Some(edit) = zgx::text_edit::EditAction::parse(&name) else {
+                let names: Vec<_> = zgx::text_edit::EditAction::ALL
+                    .iter()
+                    .map(|(n, _)| *n)
+                    .collect();
+                return Err(mlua::Error::runtime(format!(
+                    "el:edit(`{name}`): one of {}",
+                    names.join(", ")
+                )));
+            };
+            settle(lua);
+            let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
+                return Ok(false);
+            };
+            let changed =
+                off_clock(lua, |_| editor.edit(edit, extend.unwrap_or(false))).unwrap_or(false);
+            // The state it is bound to holds the new text when this returns.
+            settle(lua);
+            Ok(changed)
+        });
+        // Its undo and redo stacks bounded each to `entries` steps and
+        // `bytes` of the text they keep: a long log's field that keeps
+        // little history. False for other elements.
+        methods.add_method(
+            "set_history_limits",
+            |_, e, (entries, bytes): (f64, f64)| {
+                let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
+                    return Ok(false);
+                };
+                let clamp = |n: f64| {
+                    if n >= usize::MAX as f64 {
+                        usize::MAX
+                    } else {
+                        n.max(0.) as usize
+                    }
+                };
+                editor
+                    .editor
+                    .borrow_mut()
+                    .set_history_limits(clamp(entries), clamp(bytes));
+                Ok(true)
+            },
+        );
+        // Its selected text, as its Copy puts on the clipboard (empty in a
+        // password field); `el:cut()` then deletes it where the field is
+        // editable. Nil for other elements.
+        for (name, cut) in [("copy", false), ("cut", true)] {
+            methods.add_method(name, move |lua, e, ()| {
+                settle(lua);
+                let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
+                    return Ok(None);
+                };
+                if !cut {
+                    return Ok(Some(editor.copy()));
+                }
+                let text = off_clock(lua, |_| editor.cut()).unwrap_or_default();
+                // The state it is bound to holds the new text when this returns.
+                settle(lua);
+                Ok(Some(text))
+            });
+        }
+        // The box (`x`, `y`, `width`, `height` in the window's points) of
+        // each line its text from `first` to `last` (characters from 0, as
+        // `selection` counts) runs on, in order: a mention's chip wrapped
+        // across lines has one on each. Empty for other elements.
+        methods.add_method("range_boxes", |lua, e, (first, last): (i64, i64)| {
+            settle(lua);
+            let out = lua.create_table()?;
+            let Some(editor) = e.0.handle.get().and_then(NodeHandle::editor) else {
+                return Ok(out);
+            };
+            let range = {
+                let held = editor.editor.borrow();
+                let text = held.text();
+                let byte = |chars: i64| {
+                    text.char_indices()
+                        .nth(chars.max(0) as usize)
+                        .map_or(text.len(), |(at, _)| at)
+                };
+                byte(first)..byte(last)
+            };
+            for (i, b) in editor.range_boxes(range).into_iter().enumerate() {
+                let t = lua.create_table()?;
+                t.raw_set("x", b.x)?;
+                t.raw_set("y", b.y)?;
+                t.raw_set("width", b.width)?;
+                t.raw_set("height", b.height)?;
+                out.raw_set(i + 1, t)?;
+            }
+            Ok(out)
         });
         // A picture of the element as the window last showed it, at most
         // `max_width` pixels wide (480 if not given): the `src` of an image

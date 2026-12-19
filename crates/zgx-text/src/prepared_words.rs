@@ -8,7 +8,8 @@
 //! as one left-to-right span (`cosmic_text::plain_words` says which, and
 //! where its words are, as `ShapeSpan::build` finds them) keeps its words as
 //! shapes shared by every text holding them (`WordCache`), each shaped once,
-//! alone, by `ShapeWord`. It is measured from them (`Compact::of_words`) and
+//! alone, by `ShapeWord`, and held only here (not in cosmic-text's run cache
+//! too: `ShapeWord::plain`). It is measured from them (`Compact::of_words`) and
 //! laid out from them, wrapping as `layout_to_buffer` wraps (word, else
 //! glyph) and placing glyphs as it places a left-to-right line's.
 use cosmic_text::{Align, AttrsList, FontSystem, LayoutLine, ShapeGlyph, ShapeWord};
@@ -19,8 +20,9 @@ use std::{
 };
 use zgx::text_layout::{FontFeatures, FontStyle};
 
-/// Word shapes kept at most (estimated bytes): past it the cache starts
-/// again (texts holding shapes keep theirs).
+/// Word shapes no prepared text holds kept at most (estimated bytes), past
+/// those it holds: a text scrolled back shows its words without shaping
+/// them again. Past it they go (`WordCache::keep_held`).
 const BUDGET: usize = 4 * 1024 * 1024;
 
 /// What preparing and laying out a paragraph did, for tests that a stream's
@@ -79,6 +81,9 @@ pub(super) struct Words {
     glyphs: usize,
     /// Laid out at this wrap width (`lay_out`), into `lines`.
     laid: Option<Option<f32>>,
+    /// The lines of it `lines` holds at most (`lay_out_lines`): `usize::MAX`
+    /// for all.
+    laid_lines: usize,
     pub lines: Vec<LayoutLine>,
     /// What a paragraph long enough to stream into keeps, to be laid out
     /// and measured from where a chunk changes it; none for a short one,
@@ -186,15 +191,36 @@ pub(super) struct WordCache {
     fonts: Vec<(Font, AttrsList)>,
     shapes: FxHashMap<u64, (u32, Box<str>, Arc<Shape>)>,
     bytes: usize,
+    /// The bytes of the words prepared texts held when it last dropped the
+    /// rest (`keep_held`): it drops them again a `BUDGET` past these.
+    held: usize,
+    /// The room a long paragraph's word ranges took, kept for the next
+    /// (`words`).
+    ranges: Ranges,
+}
+
+/// A paragraph's words' byte ranges, each with whether it is blank.
+type Ranges = smallvec::SmallVec<[(usize, usize, bool); 16]>;
+/// The room `WordCache::ranges` keeps past a sweep: a long paragraph's (a
+/// thousand words and their blanks), 48 KB.
+const RANGES_KEPT: usize = 2048;
+
+/// The bytes a word's shape is counted as: its glyphs, its text, and what
+/// holds them.
+fn bytes(shape: &Shape, word: &str) -> usize {
+    shape.glyphs.len() * size_of::<ShapeGlyph>() + word.len() + 64
 }
 
 /// Whether text in `font` can be laid out from its words: its attributes
-/// are one span (no fallback families), and nothing changes its glyphs
-/// after shaping (masking, letter spacing, hyphenation).
+/// are one span (no fallback families), nothing changes its glyphs after
+/// shaping (masking, letter spacing, hyphenation), and its lines aren't
+/// justified.
 pub(super) fn qualifies(font: &FontStyle) -> bool {
     font.fallbacks.is_empty()
         && !font.masked
         && font.letter_spacing == zgx::text_layout::LetterSpacing::ZERO
+        // Justified lines widen at their blanks: laid out by the buffer.
+        && font.align != zgx::text_layout::TextAlign::Justify
         && !font
             .features
             .settings()
@@ -202,26 +228,64 @@ pub(super) fn qualifies(font: &FontStyle) -> bool {
             .any(|(tag, _)| *tag == FontFeatures::HYPHENS)
 }
 
+/// Whether `kept`'s word before its word `next` ends in a glyph its face
+/// kerns into what follows: a space where `kerned.0` says a face kerns into
+/// one, else (another word) a break where `kerned.1` says a word has ended
+/// in one its face kerns (`WordCache::respace`). Inline in its loops, which
+/// ask it of every word.
+#[inline(always)]
+fn kerns_before(fonts: &mut FontSystem, kept: &Words, next: usize, kerned: (bool, bool)) -> bool {
+    let (shape, after) = (&kept.words[next - 1].1, &kept.words[next].1);
+    if shape.blank || !(if after.blank { kerned.0 } else { kerned.1 }) {
+        return false;
+    }
+    let Some(glyph) = shape.glyphs.last() else {
+        return false;
+    };
+    match after.blank {
+        true => fonts.kerns_into_space(glyph.font_id, glyph.glyph_id),
+        false => fonts.kerns_from_break(glyph.font_id, glyph.glyph_id),
+    }
+}
+
 impl WordCache {
     /// Keep only the words a prepared text holds: what was shown and went
-    /// is shaped again if it comes back (cosmic-text's run cache, swept by
-    /// age, may still hold it), and memory goes back to what is shown.
+    /// is shaped again if it comes back, and memory goes back to what is
+    /// shown. (The only copy of a word's shape: cosmic-text's run cache
+    /// keeps none of these, `ShapeWord::plain`.)
     pub fn sweep(&mut self) {
-        self.shapes
-            .retain(|_, (_, _, shape)| Arc::strong_count(shape) > 1);
-        self.bytes = self
-            .shapes
-            .values()
-            .map(|(_, word, shape)| shape.glyphs.len() * size_of::<ShapeGlyph>() + word.len() + 64)
-            .sum();
+        self.keep_held();
         if self.shapes.capacity() > 2 * self.shapes.len() + 64 {
             self.shapes.shrink_to_fit();
+        }
+        if self.ranges.capacity() > RANGES_KEPT {
+            self.ranges = Ranges::new();
         }
     }
     /// How many words it holds.
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.shapes.len()
+    }
+    /// How many words it holds, and their estimated bytes.
+    pub fn held(&self) -> (usize, usize) {
+        (self.shapes.len(), self.bytes)
+    }
+    /// Its words held by prepared texts kept, the rest dropped: at a sweep,
+    /// and past its `BUDGET`, where those held stay shared (a text shaped
+    /// again finds them; the words just shaped for the text being prepared
+    /// are among them).
+    #[cold]
+    #[inline(never)]
+    fn keep_held(&mut self) {
+        self.shapes
+            .retain(|_, (_, _, shape)| Arc::strong_count(shape) > 1);
+        self.bytes = self
+            .shapes
+            .values()
+            .map(|(_, word, shape)| bytes(shape, word))
+            .sum();
+        self.held = self.bytes;
     }
     fn font(&mut self, run: &Run<'_>) -> u32 {
         let size = run.size.max(1.);
@@ -243,6 +307,164 @@ impl WordCache {
         let attrs = AttrsList::new(&attrs);
         self.fonts.push(((run.font.clone(), bits, span), attrs));
         self.fonts.len() as u32 - 1
+    }
+    /// `kept`'s words of `text` from `taken` on, each before a space and
+    /// ending in a glyph its face kerns into one
+    /// (`FontSystem::kerns_into_space`), shaped with that space (`spaced`),
+    /// and each before another word and ending in a break its face kerns
+    /// (a hyphen), shaped with that word's first character, as
+    /// cosmic-text's lines shape both (its `respace`): as it was where what
+    /// follows sets another line height than the word's.
+    /// (Out of line and unable to fail, its call costs `words`' loop nothing
+    /// where no face kerns into a space and no word shaped alone has ended
+    /// in a break its face kerns: `FontSystem::kerning_past_words`.)
+    #[cold]
+    #[inline(never)]
+    fn respace(
+        &mut self,
+        fonts: &mut FontSystem,
+        text: &str,
+        runs: &[Run<'_>],
+        kept: &mut Words,
+        taken: usize,
+        size: f32,
+    ) {
+        let kerned = (fonts.space_kerning(), fonts.broken());
+        // The run a word is in, and its font once looked up (`font`): one
+        // run's words all take the same.
+        let mut run = (0, None);
+        if kerned.0 {
+            for next in taken + 1..kept.words.len() {
+                if kerns_before(fonts, kept, next, kerned) {
+                    self.respace_at(fonts, text, runs, kept, next, size, &mut run);
+                }
+            }
+            return;
+        }
+        // Where no face kerns into a space, only a word ending in a break
+        // has a shape to look at: found by the bytes a break ends in (a
+        // hyphen, a slash, or the last of U+2010, U+2013 or U+2014's three,
+        // all led by 0xE2), not by looking at every word; and of those,
+        // only one a word may start after (`may_start_after_break`).
+        let (Some(first), Some(last)) = (kept.words.get(taken), kept.words.last()) else {
+            return;
+        };
+        let (from, to) = (first.0, last.0);
+        let bytes = text.as_bytes();
+        let mut next = taken + 1;
+        for at in memchr::memchr3_iter(b'-', b'/', 0xE2, &bytes[from..to]) {
+            let at = from + at;
+            let end = match bytes[at] {
+                0xE2 if bytes.get(at + 1) == Some(&0x80)
+                    && bytes
+                        .get(at + 2)
+                        .is_some_and(|&b| cosmic_text::may_end_in_break(b)) =>
+                {
+                    at + 3
+                }
+                0xE2 => continue,
+                _ => at + 1,
+            };
+            if !cosmic_text::may_start_after_break(bytes.get(end)) {
+                continue;
+            }
+            next += kept.words[next..].partition_point(|(start, _)| *start < end);
+            if kept.words.get(next).is_some_and(|(start, _)| *start == end)
+                && kerns_before(fonts, kept, next, kerned)
+            {
+                self.respace_at(fonts, text, runs, kept, next, size, &mut run);
+            }
+        }
+    }
+    /// `respace` of the word before `kept`'s word `next`, which kerns into
+    /// what follows it (`kerns_before`); `run` the run `respace` is at and
+    /// its font. Out of line: most words don't kern into what follows.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn respace_at(
+        &mut self,
+        fonts: &mut FontSystem,
+        text: &str,
+        runs: &[Run<'_>],
+        kept: &mut Words,
+        next: usize,
+        size: f32,
+        run: &mut (usize, Option<u32>),
+    ) {
+        let end = kept.words[next].0;
+        let at = next - 1;
+        let ((start, shape), after) = (&kept.words[at], &kept.words[next].1);
+        let start = *start;
+        // Its run's font, looked up once a run (comparing styles), and only
+        // for a word that kerns into what follows.
+        while runs[run.0].end <= start {
+            *run = (run.0 + 1, None);
+        }
+        let id = match run.1 {
+            Some(id) => id,
+            None => *run.1.insert(self.font(&runs[run.0])),
+        };
+        let glyphs = shape.glyphs.len();
+        let past = match after.blank {
+            true => kept.words.get(at + 2).map_or(text.len(), |(next, _)| *next),
+            false => end + text[end..].chars().next().map_or(0, char::len_utf8),
+        };
+        let Some(spaced) = self.spaced(fonts, id, &text[start..past], end - start, size) else {
+            return;
+        };
+        kept.glyphs = kept.glyphs + spaced.glyphs.len() - glyphs;
+        kept.words[at].1 = spaced;
+    }
+    /// The shape of `word`, a word and the space (or the next word's first
+    /// character) after it, in font `id`:
+    /// its glyphs of its first `keep` bytes (the word's), kept apart from
+    /// the word alone. None for one whose glyphs set different line heights.
+    #[cold]
+    #[inline(never)]
+    fn spaced(
+        &mut self,
+        fonts: &mut FontSystem,
+        id: u32,
+        word: &str,
+        keep: usize,
+        size: f32,
+    ) -> Option<Arc<Shape>> {
+        let mut hasher = FxHasher::default();
+        id.hash(&mut hasher);
+        false.hash(&mut hasher);
+        word.hash(&mut hasher);
+        let hash = hasher.finish();
+        if let Some((font, text, shape)) = self.shapes.get(&hash)
+            && *font == id
+            && **text == *word
+        {
+            return Some(shape.clone());
+        }
+        let mut shaped = ShapeWord::plain(fonts, word, &self.fonts[id as usize].1, false);
+        shaped.glyphs.retain(|glyph| glyph.start < keep);
+        let height = |glyph: &ShapeGlyph| glyph.metrics_opt.map(|m| m.line_height);
+        let first = shaped.glyphs.first().and_then(height);
+        if shaped.glyphs.iter().any(|glyph| height(glyph) != first) {
+            return None;
+        }
+        let shape = Arc::new(Shape {
+            width: shaped.width(size),
+            blank: shaped.blank,
+            glyphs: shaped.glyphs.into_boxed_slice(),
+        });
+        let bytes = shape.glyphs.len() * size_of::<ShapeGlyph>() + word.len() + 64;
+        if self.bytes + bytes > BUDGET {
+            self.shapes.clear();
+            self.bytes = 0;
+        }
+        self.bytes += bytes;
+        // (`entry`, not a second call of `insert`: the words' own stays
+        // inlined where they're shaped.)
+        self.shapes
+            .entry(hash)
+            .insert_entry((id, word.into(), shape.clone()));
+        Some(shape)
     }
     /// `text`'s words in its `runs` (in order, the last ending at its end),
     /// shaped, where it is a paragraph laid out from them (`qualifies`,
@@ -275,7 +497,20 @@ impl WordCache {
         }
         let size = font_size.max(1.);
         let ids: smallvec::SmallVec<[u32; 4]> = runs.iter().map(|run| self.font(run)).collect();
-        let mut ranges: smallvec::SmallVec<[(usize, usize, bool); 16]> = smallvec::SmallVec::new();
+        // A long paragraph's ranges in the room the last one left (`ranges`),
+        // at least a word and its blank every six bytes: grown by doubling
+        // afresh, each growth copied them, a fifth of mounting a page of
+        // text. A short paragraph's stay inline, as they were.
+        let long = text.len() > 96;
+        let mut ranges = match long {
+            true => {
+                let mut kept = std::mem::take(&mut self.ranges);
+                kept.clear();
+                kept.reserve(text.len() / 3);
+                kept
+            }
+            false => Ranges::new(),
+        };
         // (`plain_line` was asked first: `TextCache::words_of`.) Read from
         // where the words it grew from stop holding.
         let (grew, taken) = match grew {
@@ -307,6 +542,7 @@ impl WordCache {
                     align: None,
                     glyphs: 0,
                     laid: None,
+                    laid_lines: usize::MAX,
                     lines: Vec::new(),
                     stream: None,
                 })
@@ -326,7 +562,7 @@ impl WordCache {
         words.truncate(taken);
         words.reserve(ranges.len());
         let mut run = 0;
-        for (start, end, blank) in ranges {
+        for (start, end, blank) in ranges.drain(..) {
             while runs[run].end <= start {
                 run += 1;
             }
@@ -359,10 +595,9 @@ impl WordCache {
                         blank: shaped.blank,
                         glyphs: shaped.glyphs.into_boxed_slice(),
                     });
-                    let bytes = shape.glyphs.len() * size_of::<ShapeGlyph>() + word.len() + 64;
-                    if self.bytes + bytes > BUDGET {
-                        self.shapes.clear();
-                        self.bytes = 0;
+                    let bytes = bytes(&shape, word);
+                    if self.bytes + bytes > self.held + BUDGET {
+                        self.keep_held();
                     }
                     self.bytes += bytes;
                     self.shapes.insert(hash, (id, word.into(), shape.clone()));
@@ -396,9 +631,22 @@ impl WordCache {
                 false => stream.measured.clear(),
             }
         }
+        if long {
+            self.ranges = ranges;
+        }
         kept.font_size = size;
         kept.align = align;
         kept.laid = None;
+        // A word before a space, ending in a glyph its face kerns into one,
+        // is shaped with it, and one ending in a break its face kerns with
+        // the next word's first character, as cosmic-text's lines shape
+        // them (its `respace`):
+        // after the words, which shape as they did without it. Last, where
+        // little else is held: before the stream's measures, its check
+        // shifted how the loop over the words above was compiled.
+        if fonts.kerning_past_words() {
+            self.respace(fonts, text, runs, &mut kept, taken, size);
+        }
         Some((kept, taken))
     }
 }
@@ -785,11 +1033,25 @@ impl Words {
     /// the first line its new words can change (`resume_line`), the lines
     /// before kept: a chunk lays out its own lines, however long the
     /// paragraph.
+    #[cfg(test)]
     pub fn lay_out(&mut self, width: Option<f32>) {
-        if self.laid == Some(width) {
+        self.lay_out_lines(width, usize::MAX);
+    }
+    /// `lay_out`, its glyphs placed on its first `count` lines alone (its
+    /// lines broken all the same): what a text clamped to fewer lines is
+    /// measured from (`clamped_measure`), which a narrow width (a
+    /// min-content probe, a line a glyph) would otherwise place across
+    /// dozens of lines, each a list of its own. All of a stream's.
+    pub fn lay_out_lines(&mut self, width: Option<f32>, count: usize) {
+        if self.laid == Some(width) && self.laid_lines >= count {
             return;
         }
+        let count = match self.stream.is_some() || self.words.len() >= STREAM_WORDS {
+            true => usize::MAX,
+            false => count,
+        };
         self.laid = Some(width);
+        self.laid_lines = count;
         let grown = self.stream.as_mut().and_then(|stream| stream.grown.take());
         let (kept, from) = match grown {
             Some((laid, at)) if laid == width => self.resume_line(at, width),
@@ -808,7 +1070,7 @@ impl Words {
         // Room for as many lines as it lays out (an empty text one), at
         // once: a first push would make room for four, and most texts are
         // a line, kept laid out as long as they show.
-        let wanted = (kept + visual.len()).max(1);
+        let wanted = (kept + visual.len().min(count)).max(1);
         if lines.capacity() < wanted {
             lines.reserve_exact(wanted - lines.len());
         }
@@ -820,7 +1082,7 @@ impl Words {
             bounds
         });
         let mut made = kept;
-        for (start, end, w) in visual {
+        for (start, end, w) in visual.into_iter().take(count) {
             if let Some(bounds) = &mut bounds {
                 bounds.push((start, end));
             }
@@ -839,6 +1101,7 @@ impl Words {
                     line_height_opt: None,
                     glyphs: Vec::new(),
                     decorations: Vec::new(),
+                    css_box: false,
                 });
             }
             let line = &mut lines[made];
@@ -864,7 +1127,7 @@ impl Words {
                 };
                 for glyph in included {
                     let glyph_font_size = glyph.metrics_opt.map_or(font_size, |m| m.font_size);
-                    let x_advance = glyph_font_size.mul_add(glyph.x_advance, 0.0);
+                    let x_advance = cosmic_text::skia_advance(glyph_font_size * glyph.x_advance);
                     let mut laid = glyph.laid(
                         glyph_font_size,
                         glyph.metrics_opt.map(|m| m.line_height),
@@ -899,6 +1162,7 @@ impl Words {
                     line_height_opt: None,
                     glyphs: Vec::new(),
                     decorations: Vec::new(),
+                    css_box: false,
                 });
             }
             let line = &mut lines[0];
@@ -966,5 +1230,25 @@ mod grid_tests {
             letter_spacing: LetterSpacing::ZERO,
             ..grid
         }));
+    }
+}
+
+#[cfg(test)]
+mod shape_room_tests {
+    use cosmic_text::{Attrs, AttrsList, Family, FontSystem, ShapeWord};
+
+    /// A word's glyphs are shaped into room for exactly them: boxed for the
+    /// cache (`WordCache::words`), a word of a glyph or two isn't moved.
+    #[test]
+    fn a_words_glyphs_take_the_room_they_need() {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../zgx-desktop/assets/DejaVuSans.ttf").to_vec());
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let attrs = AttrsList::new(&Attrs::new().family(Family::Name("DejaVu Sans")));
+        for word in ["a", "ab", "abc", "abcde"] {
+            let shaped = ShapeWord::plain(&mut fonts, word, &attrs, false);
+            assert_eq!(shaped.glyphs.len(), word.len(), "{word}");
+            assert_eq!(shaped.glyphs.capacity(), word.len(), "{word}");
+        }
     }
 }

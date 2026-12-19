@@ -11,6 +11,7 @@
 //! settles. A rejection nothing handles is reported as a script error.
 //! Everything a promise calls back runs on the script's budget; a script
 //! that has reloaded since hears nothing.
+use crate::Field;
 use crate::{
     Vm,
     errors::{Failure, Kind, UiError},
@@ -74,9 +75,8 @@ struct BodyInner {
     /// whether the transport has told it.
     progress: RefCell<Option<Progress>>,
     told: Cell<bool>,
-    /// The plugin that asked (`caller`), and the app's policy then.
-    caller: std::cell::OnceCell<Rc<str>>,
-    policy: std::cell::OnceCell<std::sync::Arc<dyn crate::fetch_policy::FetchPolicy>>,
+    /// The script that asked (`script`).
+    script: std::cell::OnceCell<Rc<str>>,
 }
 impl Body {
     fn new(sink: Option<Sink>) -> Self {
@@ -86,47 +86,55 @@ impl Body {
             open: Cell::new(true),
             progress: RefCell::default(),
             told: Cell::new(false),
-            caller: std::cell::OnceCell::new(),
-            policy: std::cell::OnceCell::new(),
+            script: std::cell::OnceCell::new(),
         }))
     }
-    /// The request is `lua`'s script's, under `policy`.
-    pub(crate) fn asked_by(&self, lua: &mlua::Lua, policy: &crate::fetch_policy::SharedPolicy) {
-        if let Some(caller) = crate::fetch_policy::caller_of(lua) {
-            let _ = self.0.caller.set(caller);
-        }
-        if let Some(policy) = policy.borrow().clone() {
-            let _ = self.0.policy.set(policy);
+    /// The request is `lua`'s script's.
+    pub(crate) fn asked_by(&self, lua: &mlua::Lua) {
+        if let Some(script) = crate::script_of(lua) {
+            let _ = self.0.script.set(script);
         }
     }
-    /// The plugin that made this request (its name), `None` for the app's
-    /// own scripts: what a transport tells `FetchPolicy` it is asking for.
-    pub fn caller(&self) -> Option<&str> {
-        self.0.caller.get().map(|caller| &**caller)
-    }
-    /// The app's policy as this request was made
-    /// (`ScriptHost::fetch_policy`), for a transport to ask.
-    pub fn fetch_policy(&self) -> Option<std::sync::Arc<dyn crate::fetch_policy::FetchPolicy>> {
-        self.0.policy.get().cloned()
+    /// The script that made this request (its name), for a host's transport
+    /// to answer each script in its own way. `None` for one no script made.
+    #[doc(hidden)]
+    pub fn script(&self) -> Option<&str> {
+        self.0.script.get().map(|script| &**script)
     }
     /// A body kept whole, for the response's `body`.
     pub(crate) fn kept() -> Self {
         Self::new(None)
     }
-    /// The request is `caller`'s (a plugin's name; `None` for the app's),
-    /// under `policy`: for one made with no script running (a sound's file,
-    /// fetched in the browser).
+    /// A body for a request no script made (zgx-c's `zgx_fetch`): each
+    /// piece to `sink` (kept whole without), the request's own going out
+    /// to `progress`.
+    #[doc(hidden)]
+    pub fn streaming(sink: Option<Sink>, progress: Option<Progress>) -> Self {
+        let body = Self::new(sink);
+        *body.0.progress.borrow_mut() = progress;
+        body
+    }
+    /// Stops listening, as a script's cancel does: the transport stops.
+    #[doc(hidden)]
+    pub fn cancel(&self) {
+        self.close();
+    }
+    /// Whether the transport told how the request's body went out.
+    #[doc(hidden)]
+    pub fn told(&self) -> bool {
+        self.0.told.get()
+    }
+    /// What was kept whole, then `rest` (what the answer held).
+    #[doc(hidden)]
+    pub fn take_whole(&self, rest: Vec<u8>) -> Vec<u8> {
+        self.whole(rest)
+    }
+    /// The request is `script`'s: for one made with no script running (a
+    /// sound's file, fetched in the browser).
     #[cfg(all(feature = "audio", target_arch = "wasm32"))]
-    pub(crate) fn asked_as(
-        &self,
-        caller: Option<Rc<str>>,
-        policy: &crate::fetch_policy::SharedPolicy,
-    ) {
-        if let Some(caller) = caller {
-            let _ = self.0.caller.set(caller);
-        }
-        if let Some(policy) = policy.borrow().clone() {
-            let _ = self.0.policy.set(policy);
+    pub(crate) fn asked_as(&self, script: Option<Rc<str>>) {
+        if let Some(script) = script {
+            let _ = self.0.script.set(script);
         }
     }
     /// Write the next piece of the body. Nothing hears it once the request
@@ -322,11 +330,13 @@ fn hear(waiter: Waiter, settled: &Settled) {
         } => {
             let Some(vm) = vm.upgrade() else { return };
             let result = match settled {
-                Settled::Value(value) => on_value.map(|f| vm.call::<()>(&f, value.clone())),
+                Settled::Value(value) => {
+                    on_value.map(|f| vm.call_as::<()>("the on_value handler", &f, value.clone()))
+                }
                 Settled::Error(error) => on_error.map(|f| {
                     vm.lua
                         .create_userdata(UiError::of(error.clone()))
-                        .and_then(|error| vm.call::<()>(&f, error))
+                        .and_then(|error| vm.call_as::<()>("the on_error handler", &f, error))
                 }),
                 Settled::Pending => None,
             };
@@ -508,6 +518,10 @@ pub(crate) fn pending(lua: &Lua, name: String) -> mlua::Result<Rc<Promise>> {
         abort: RefCell::default(),
     }))
 }
+/// Settle `promise` with `value` now (a caller batching what it wakes).
+pub(crate) fn resolve(promise: &Rc<Promise>, value: Value) {
+    promise.settle(Ok(value));
+}
 /// Settle `promise` with what `future` gives, on the window's tasks.
 pub(crate) fn settle_with(
     lua: &Lua,
@@ -589,18 +603,20 @@ fn request(lua: &Lua, url: String, opts: Option<Table>) -> mlua::Result<Request>
     Ok(request)
 }
 /// What a request's body is read from: a file, or a form's fields.
-enum Upload {
+#[doc(hidden)]
+pub enum Upload {
     File(std::path::PathBuf),
     /// `multipart = { name = value }`: text, or a `File`, in name order.
     Multipart(Vec<(String, Part)>),
 }
-enum Part {
+#[doc(hidden)]
+pub enum Part {
     Text(String),
     File(std::path::PathBuf),
 }
 
 /// `file`, `multipart` and `on_progress` of `ui.fetch`'s options.
-fn uploading(opts: &Table, files: bool) -> mlua::Result<(Option<Upload>, Option<Function>)> {
+fn uploading(opts: &Table) -> mlua::Result<(Option<Upload>, Option<Function>)> {
     let path_of = |value: mlua::Value, what: &str| -> mlua::Result<std::path::PathBuf> {
         match value {
             mlua::Value::Table(file) => Ok(file.get::<String>("path")?.into()),
@@ -637,12 +653,6 @@ fn uploading(opts: &Table, files: bool) -> mlua::Result<(Option<Upload>, Option<
             ));
         }
     };
-    if upload.is_some() && !files {
-        return Err(mlua::Error::runtime(
-            "ui.fetch: a plugin sends files only if the host grants it \
-             (`ScriptHost::grant(plugin, Capability::Files)`)",
-        ));
-    }
     Ok((upload, opts.get("on_progress")?))
 }
 
@@ -734,6 +744,25 @@ fn read_upload(upload: Upload) -> impl Future<Output = Result<(Vec<u8>, String),
     })
 }
 
+/// `request` with `upload`'s body, read on a thread of its own, and its
+/// content type unless `request` names one; a GET becomes a POST.
+#[doc(hidden)]
+pub async fn with_upload(mut request: Request, upload: Upload) -> Result<Request, String> {
+    let (bytes, kind) = read_upload(upload).await?;
+    if !request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        request.headers.push(("content-type".into(), kind));
+    }
+    if request.method == "GET" {
+        request.method = "POST".into();
+    }
+    request.body = Some(bytes);
+    Ok(request)
+}
+
 /// A number different each call (a multipart boundary's).
 fn nonce() -> u64 {
     use std::hash::{BuildHasher, Hasher};
@@ -757,7 +786,11 @@ fn sending(
         let vm = env(lua)?.vm.clone();
         *body.0.progress.borrow_mut() = Some(Box::new(move |sent, total| {
             if let Some(vm) = vm.upgrade()
-                && let Err(e) = vm.call::<()>(&on_progress, (sent as f64, total as f64))
+                && let Err(e) = vm.call_as::<()>(
+                    "the on_progress handler",
+                    &on_progress,
+                    (sent as f64, total as f64),
+                )
             {
                 vm.report(e);
             }
@@ -765,18 +798,7 @@ fn sending(
     }
     Ok(Box::pin(async move {
         if let Some(upload) = upload {
-            let (bytes, kind) = read_upload(upload).await?;
-            if !request
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            {
-                request.headers.push(("content-type".into(), kind));
-            }
-            if request.method == "GET" {
-                request.method = "POST".into();
-            }
-            request.body = Some(bytes);
+            request = with_upload(request, upload).await?;
         }
         let total = request.body.as_ref().map_or(0, |b| b.len() as u64);
         let response = fetch(request, body.clone()).await?;
@@ -790,12 +812,12 @@ fn sending(
 /// A response as a script reads it: `status`, `ok` (2xx), `headers`
 /// (lower-case names), `body` (text) and `json` (when it is JSON).
 fn response_value(response: Response) -> Value {
-    let headers: Vec<(Rc<str>, Value)> = {
-        let mut headers: Vec<(Rc<str>, Value)> = response
+    let headers: Vec<Field> = {
+        let mut headers: Vec<Field> = response
             .headers
             .iter()
             .map(|(name, value)| {
-                (
+                Field(
                     name.to_lowercase().into(),
                     Value::Str(value.as_str().into()),
                 )
@@ -805,7 +827,7 @@ fn response_value(response: Response) -> Value {
         headers.dedup_by(|a, b| a.0 == b.0);
         headers
     };
-    let json = headers.iter().any(|(name, value)| {
+    let json = headers.iter().any(|Field(name, value)| {
         &**name == "content-type" && matches!(value, Value::Str(v) if v.contains("json"))
     });
     let body = String::from_utf8_lossy(&response.body);
@@ -814,15 +836,15 @@ fn response_value(response: Response) -> Value {
     } else {
         Value::Nil
     };
-    let mut fields: Vec<(Rc<str>, Value)> = vec![
-        ("body".into(), Value::Str(body.as_ref().into())),
-        ("headers".into(), Value::Map(headers.into())),
-        ("json".into(), parsed),
-        (
+    let mut fields: Vec<Field> = vec![
+        Field("body".into(), Value::Str(body.as_ref().into())),
+        Field("headers".into(), Value::Map(headers.into())),
+        Field("json".into(), parsed),
+        Field(
             "ok".into(),
             Value::Bool((200..300).contains(&response.status)),
         ),
-        ("status".into(), Value::Num(response.status as f64)),
+        Field("status".into(), Value::Num(response.status as f64)),
     ];
     fields.sort_by(|a, b| a.0.cmp(&b.0));
     Value::Map(fields.into())
@@ -877,9 +899,7 @@ struct Listener {
     vm: Weak<Vm>,
     runtime: Runtime,
     promise: Weak<Promise>,
-    /// A character split between pieces, waiting for its end.
-    partial: Vec<u8>,
-    events: Events,
+    stream: TextStream,
     /// The start of the body, kept until the status is known.
     failure: Vec<u8>,
 }
@@ -901,8 +921,7 @@ impl Listener {
             vm: env.vm.clone(),
             runtime: env.runtime.clone(),
             promise: Rc::downgrade(promise),
-            partial: Vec::new(),
-            events: Events::default(),
+            stream: TextStream::default(),
             failure: Vec::new(),
         }))))
     }
@@ -915,6 +934,60 @@ impl Listener {
             self.failure
                 .extend_from_slice(&bytes[..bytes.len().min(room)]);
         }
+        let text = self.stream.text(bytes);
+        self.tell(&text);
+    }
+    /// The body has ended: what is left of a character, as U+FFFD. An event
+    /// with no blank line after it is dropped, as browsers drop it.
+    fn end(&mut self) {
+        let text = self.stream.end();
+        self.tell(&text);
+    }
+    fn tell(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(vm) = self.vm.upgrade() else {
+            // The script reloaded: nothing hears the rest.
+            if let Some(promise) = self.promise.upgrade() {
+                promise.abort();
+            }
+            return;
+        };
+        let events = match self.on_event {
+            Some(_) => self.stream.events(text),
+            None => Vec::new(),
+        };
+        batch(&self.runtime, || {
+            if let Some(f) = &self.on_chunk
+                && let Err(error) = vm.call_as::<()>("the on_chunk handler", f, text)
+            {
+                vm.report(error);
+            }
+            if let Some(f) = &self.on_event {
+                for event in events {
+                    if let Err(error) = vm.call_as::<()>("the on_event handler", f, event.value()) {
+                        vm.report(error);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// A streamed body read as text: in whole characters, a character split
+/// between pieces waiting for its end, and server-sent events as each
+/// ends.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TextStream {
+    /// A character split between pieces, waiting for its end.
+    partial: Vec<u8>,
+    events: Events,
+}
+impl TextStream {
+    /// The text `bytes` end, up to a character still to come.
+    pub fn text(&mut self, bytes: &[u8]) -> String {
         self.partial.extend_from_slice(bytes);
         // Up to a character still to come, which waits for the next piece;
         // bytes that are no UTF-8 at all become U+FFFD, as lossy decoding of
@@ -946,45 +1019,38 @@ impl Listener {
         }
         let whole = self.partial.len() - rest.len();
         self.partial.drain(..whole);
-        self.tell(&text);
+        text
     }
-    /// The body has ended: what is left of a character, as U+FFFD. An event
+    /// The body has ended: what is left of a character, as U+FFFD.
+    pub fn end(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.partial)).into_owned()
+    }
+    /// The server-sent events `text` ends (`text/event-stream`). An event
     /// with no blank line after it is dropped, as browsers drop it.
-    fn end(&mut self) {
-        if !self.partial.is_empty() {
-            let text = String::from_utf8_lossy(&std::mem::take(&mut self.partial)).into_owned();
-            self.tell(&text);
-        }
+    pub fn events(&mut self, text: &str) -> Vec<ServerEvent> {
+        self.events.feed(text)
     }
-    fn tell(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
+}
+
+/// A server-sent event: its name (`"message"` unless named), its `data`
+/// lines joined by line breaks, and its id.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerEvent {
+    pub event: String,
+    pub data: String,
+    pub id: Option<String>,
+}
+impl ServerEvent {
+    fn value(self) -> Value {
+        let mut fields = vec![
+            ("event", Value::Str(self.event.as_str().into())),
+            ("data", Value::Str(self.data.as_str().into())),
+        ];
+        if let Some(id) = &self.id {
+            fields.push(("id", Value::Str(id.as_str().into())));
         }
-        let Some(vm) = self.vm.upgrade() else {
-            // The script reloaded: nothing hears the rest.
-            if let Some(promise) = self.promise.upgrade() {
-                promise.abort();
-            }
-            return;
-        };
-        let events = match self.on_event {
-            Some(_) => self.events.feed(text),
-            None => Vec::new(),
-        };
-        batch(&self.runtime, || {
-            if let Some(f) = &self.on_chunk
-                && let Err(error) = vm.call::<()>(f, text)
-            {
-                vm.report(error);
-            }
-            if let Some(f) = &self.on_event {
-                for event in events {
-                    if let Err(error) = vm.call::<()>(f, event) {
-                        vm.report(error);
-                    }
-                }
-            }
-        });
+        Value::record(fields)
     }
 }
 
@@ -1006,7 +1072,7 @@ struct Events {
     started: bool,
 }
 impl Events {
-    fn feed(&mut self, text: &str) -> Vec<Value> {
+    fn feed(&mut self, text: &str) -> Vec<ServerEvent> {
         let mut out = Vec::new();
         let mut text = text;
         // One byte order mark the stream starts with is no part of its
@@ -1035,7 +1101,7 @@ impl Events {
         out
     }
     /// One line: a field, a comment, or (blank) the event's end.
-    fn field(&mut self, line: &str) -> Option<Value> {
+    fn field(&mut self, line: &str) -> Option<ServerEvent> {
         if line.is_empty() {
             if !self.has_data {
                 self.event.clear();
@@ -1045,18 +1111,12 @@ impl Events {
                 true => "message".to_string(),
                 false => std::mem::take(&mut self.event),
             };
-            let mut fields = vec![
-                ("event", Value::Str(event.as_str().into())),
-                (
-                    "data",
-                    Value::Str(std::mem::take(&mut self.data).as_str().into()),
-                ),
-            ];
-            if let Some(id) = &self.id {
-                fields.push(("id", Value::Str(id.as_str().into())));
-            }
             self.has_data = false;
-            return Some(Value::record(fields));
+            return Some(ServerEvent {
+                event,
+                data: std::mem::take(&mut self.data),
+                id: self.id.clone(),
+            });
         }
         let (name, value) = match line.split_once(':') {
             Some(("", _)) => return None,
@@ -1079,16 +1139,12 @@ impl Events {
     }
 }
 
-/// Installs `ui.call`, `ui.task` and `ui.fetch` (`fetcher`, unless the
-/// script may not reach the network: a plugin the host did not grant it).
+/// Installs `ui.call`, `ui.task` and `ui.fetch` (through `fetcher`).
 pub(crate) fn install(
     lua: &Lua,
     ui: &Table,
     actions: AsyncActions,
-    fetcher: Option<SharedFetcher>,
-    policy: crate::fetch_policy::SharedPolicy,
-    // Whether it may read files for a body (`file`, `multipart`).
-    files: bool,
+    fetcher: SharedFetcher,
 ) -> mlua::Result<()> {
     let (await_fn, try_fn): (Function, Function) =
         crate::lazy::builtin(lua, "=await", AWAIT_SOURCE)?.call(ui.clone())?;
@@ -1104,23 +1160,19 @@ pub(crate) fn install(
     ui.set(
         "call",
         lua.create_function(move |lua, (name, arg): (String, Option<Value>)| {
-            {
-                let env = env(lua)?;
-                env.permits(&env.exposed_actions, &name, "ui.call")?;
-            }
             let arg = arg.unwrap_or(Value::Nil);
             let promise = pending(lua, name.clone())?;
             let action = actions.borrow().get(&name).cloned();
             let plain = env(lua)?.actions.borrow().get(&name).cloned();
-            let kind = match action.is_some() {
-                true => crate::GuardKind::AsyncAction,
-                false => crate::GuardKind::Action,
-            };
-            crate::rules::guard(lua, kind, &name)?;
+            let who = crate::script_of(lua);
             if let Some(action) = action {
-                settle_with(lua, &promise, Kind::Action, action(arg))?;
+                let started = crate::calling(who, || action(arg));
+                settle_with(lua, &promise, Kind::Action, started)?;
             } else if let Some(action) = plain {
-                action(arg);
+                crate::calling(who, || action(arg));
+                if let Some(error) = crate::modules::failure() {
+                    return Err(error);
+                }
                 promise.state.set(Settled::Value(Value::Nil));
             } else {
                 return Err(mlua::Error::runtime(format!(
@@ -1133,21 +1185,6 @@ pub(crate) fn install(
     ui.set(
         "fetch",
         lua.create_function(move |lua, (url, opts): (String, Option<Table>)| {
-            // Refused, its promise rejects, as a request the network refused:
-            // what handles those says so, and a top level isn't failed.
-            if let Err(error) = crate::rules::guard(lua, crate::GuardKind::Fetch, &url) {
-                let promise = pending(lua, format!("fetch {url}"))?;
-                settle_with(lua, &promise, Kind::Network, async move {
-                    Err(error.to_string())
-                })?;
-                return Ok(PromiseUd(promise));
-            }
-            let Some(fetcher) = &fetcher else {
-                return Err(mlua::Error::runtime(
-                    "ui.fetch: a plugin reaches the network only if the host grants it \
-                     (`ScriptHost::grant(plugin, Capability::Fetch)`)",
-                ));
-            };
             let Some(fetch) = fetcher.borrow().clone() else {
                 return Err(mlua::Error::runtime(
                     "ui.fetch: the host has no fetcher (`ScriptHost::fetcher`)",
@@ -1167,7 +1204,7 @@ pub(crate) fn install(
             // `file` or `multipart`: a body read from files, off the
             // window's thread; `on_progress(sent, total)` as it goes out.
             let (upload, on_progress) = match &opts {
-                Some(opts) => uploading(opts, files)?,
+                Some(opts) => uploading(opts)?,
                 None => (None, None),
             };
             let request = request(lua, url.clone(), opts)?;
@@ -1180,7 +1217,7 @@ pub(crate) fn install(
                 }
                 None => Body::kept(),
             };
-            body.asked_by(lua, &policy);
+            body.asked_by(lua);
             let future = match (upload, on_progress) {
                 (None, None) => fetch(request, body.clone()),
                 (upload, on_progress) => {

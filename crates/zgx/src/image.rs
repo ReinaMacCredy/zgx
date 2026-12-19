@@ -704,6 +704,20 @@ impl ImageData {
         }
         let mut pending = kept.pending.lock().unwrap_or_else(|p| p.into_inner());
         if pending.is_none_or(|(w, h)| w < size.0 || h < size.1) {
+            // A decode may have ended since `held` was read: it publishes its
+            // pixels (or its failure) before it stops being pending, so what
+            // it made is there now (`decode_at`). Not asked for twice.
+            if kept.failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(held) = kept.held.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+                && held.width >= size.0
+                && held.height >= size.1
+            {
+                kept.used
+                    .store(USES.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+                return Some(held.clone());
+            }
             *pending = Some(size);
             send((Arc::clone(&self.pixels), (self.width, self.height), size));
         }
@@ -737,6 +751,14 @@ impl ImageData {
         drop(held);
         let mut pending = kept.pending.lock().unwrap_or_else(|p| p.into_inner());
         if pending.is_some_and(covers) {
+            return None;
+        }
+        // Read again: a decode that ended since published first (`decode_at`).
+        if kept.failed.load(Ordering::Relaxed)
+            || (kept.held.lock().unwrap_or_else(|p| p.into_inner()))
+                .as_ref()
+                .is_some_and(|held| covers((held.width, held.height)))
+        {
             return None;
         }
         let mut ahead = AHEAD.lock().unwrap_or_else(|p| p.into_inner());
@@ -1106,17 +1128,21 @@ fn decode_at(
             pixels: rgba.map_or(straight, Arc::from),
         }
     });
+    // What came of it is published before it stops being pending: a draw
+    // in between found neither, and asked for the same decode again.
+    match &done {
+        Some(done) => {
+            hold(kept, Some(done.clone()));
+        }
+        None => kept.failed.store(true, Ordering::Relaxed),
+    }
     // (A larger one queued since stays pending: asked for again, it would decode twice.)
     let mut pending = kept.pending.lock().unwrap_or_else(|p| p.into_inner());
     if pending.is_some_and(|(w, h)| w <= size.0 && h <= size.1) {
         *pending = None;
     }
     drop(pending);
-    let Some(done) = done else {
-        kept.failed.store(true, Ordering::Relaxed);
-        return None;
-    };
-    hold(kept, Some(done.clone()));
+    let done = done?;
     kept.used
         .store(USES.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
     DECODES.fetch_add(1, Ordering::Relaxed);
@@ -1140,27 +1166,72 @@ fn decode_at(
 /// vectorized: one per pixel (an early return for opaque pixels) made a
 /// canvas's a pixel at a time.
 pub fn premultiply(pixels: &mut [u8]) {
-    for block in pixels.chunks_mut(64) {
-        let (mut all, mut any) = (255u8, 0u8);
-        for pixel in block.as_chunks::<4>().0 {
-            all &= pixel[3];
-            any |= pixel[3];
-        }
+    let (blocks, tail) = pixels.as_chunks_mut::<64>();
+    for b in blocks {
+        let all = b[3]
+            & b[7]
+            & b[11]
+            & b[15]
+            & b[19]
+            & b[23]
+            & b[27]
+            & b[31]
+            & b[35]
+            & b[39]
+            & b[43]
+            & b[47]
+            & b[51]
+            & b[55]
+            & b[59]
+            & b[63];
         if all == 255 {
             continue;
         }
+        let any = b[3]
+            | b[7]
+            | b[11]
+            | b[15]
+            | b[19]
+            | b[23]
+            | b[27]
+            | b[31]
+            | b[35]
+            | b[39]
+            | b[43]
+            | b[47]
+            | b[51]
+            | b[55]
+            | b[59]
+            | b[63];
         if any == 0 {
-            block.fill(0);
+            b.fill(0);
             continue;
         }
-        for pixel in block.as_chunks_mut::<4>().0 {
+        for pixel in b.as_chunks_mut::<4>().0 {
             let alpha = u16::from(pixel[3]);
-            for channel in &mut pixel[..3] {
-                // ⌊x / 255⌋ is (x + 1 + (x >> 8)) >> 8 for every x c · a + 127
-                // reaches (at most 65,152, where the sum is 65,407: 16 bits).
-                let x = u16::from(*channel) * alpha + 127;
-                *channel = ((x + 1 + (x >> 8)) >> 8) as u8;
-            }
+            // ⌊x / 255⌋ is (x + 1 + (x >> 8)) >> 8 for every x c · a + 127
+            // reaches (at most 65,152, where the sum is 65,407: 16 bits).
+            let r = u16::from(pixel[0]) * alpha + 127;
+            let g = u16::from(pixel[1]) * alpha + 127;
+            let bl = u16::from(pixel[2]) * alpha + 127;
+            pixel[0] = ((r + 1 + (r >> 8)) >> 8) as u8;
+            pixel[1] = ((g + 1 + (g >> 8)) >> 8) as u8;
+            pixel[2] = ((bl + 1 + (bl >> 8)) >> 8) as u8;
+        }
+    }
+    for pixel in tail.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        if alpha == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+        } else if alpha < 255 {
+            let r = u16::from(pixel[0]) * alpha + 127;
+            let g = u16::from(pixel[1]) * alpha + 127;
+            let bl = u16::from(pixel[2]) * alpha + 127;
+            pixel[0] = ((r + 1 + (r >> 8)) >> 8) as u8;
+            pixel[1] = ((g + 1 + (g >> 8)) >> 8) as u8;
+            pixel[2] = ((bl + 1 + (bl >> 8)) >> 8) as u8;
         }
     }
 }
@@ -1179,20 +1250,54 @@ pub mod resample {
     /// each texel the mean of the two by two it covers (an odd edge repeats).
     pub fn halve(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
         let (w, h) = (width.div_ceil(2), height.div_ceil(2));
+        if w == 0 || h == 0 {
+            return (Vec::new(), w, h);
+        }
         let mut out = vec![0u8; w as usize * h as usize * 4];
-        let at = |x: u32, y: u32| ((y.min(height - 1) * width + x.min(width - 1)) * 4) as usize;
-        for y in 0..h {
-            for x in 0..w {
-                let (a, b) = (at(2 * x, 2 * y), at(2 * x + 1, 2 * y));
-                let (c, d) = (at(2 * x, 2 * y + 1), at(2 * x + 1, 2 * y + 1));
-                let o = ((y * w + x) * 4) as usize;
-                for k in 0..4 {
-                    let sum = u32::from(pixels[a + k])
-                        + u32::from(pixels[b + k])
-                        + u32::from(pixels[c + k])
-                        + u32::from(pixels[d + k]);
-                    out[o + k] = ((sum + 2) / 4) as u8;
-                }
+        let row_bytes = width as usize * 4;
+        let out_row_bytes = w as usize * 4;
+        let full_h = (height / 2) as usize;
+        let last_y = height as usize - 1;
+        for (y, dst) in out.chunks_exact_mut(out_row_bytes).enumerate() {
+            let y0 = 2 * y;
+            let y1 = if y < full_h { y0 + 1 } else { last_y };
+            let r0 = &pixels[y0 * row_bytes..(y0 + 1) * row_bytes];
+            let r1 = &pixels[y1 * row_bytes..(y1 + 1) * row_bytes];
+            let (r0_pairs, r0_rem) = r0.as_chunks::<8>();
+            let (r1_pairs, r1_rem) = r1.as_chunks::<8>();
+            let (dst_px, _) = dst.as_chunks_mut::<4>();
+            for ((d, p0), p1) in dst_px.iter_mut().zip(r0_pairs).zip(r1_pairs) {
+                d[0] = ((u32::from(p0[0])
+                    + u32::from(p0[4])
+                    + u32::from(p1[0])
+                    + u32::from(p1[4])
+                    + 2)
+                    >> 2) as u8;
+                d[1] = ((u32::from(p0[1])
+                    + u32::from(p0[5])
+                    + u32::from(p1[1])
+                    + u32::from(p1[5])
+                    + 2)
+                    >> 2) as u8;
+                d[2] = ((u32::from(p0[2])
+                    + u32::from(p0[6])
+                    + u32::from(p1[2])
+                    + u32::from(p1[6])
+                    + 2)
+                    >> 2) as u8;
+                d[3] = ((u32::from(p0[3])
+                    + u32::from(p0[7])
+                    + u32::from(p1[3])
+                    + u32::from(p1[7])
+                    + 2)
+                    >> 2) as u8;
+            }
+            if r0_rem.len() == 4 && r1_rem.len() == 4 {
+                let d = &mut dst_px[r0_pairs.len()];
+                d[0] = ((u32::from(r0_rem[0]) * 2 + u32::from(r1_rem[0]) * 2 + 2) >> 2) as u8;
+                d[1] = ((u32::from(r0_rem[1]) * 2 + u32::from(r1_rem[1]) * 2 + 2) >> 2) as u8;
+                d[2] = ((u32::from(r0_rem[2]) * 2 + u32::from(r1_rem[2]) * 2 + 2) >> 2) as u8;
+                d[3] = ((u32::from(r0_rem[3]) * 2 + u32::from(r1_rem[3]) * 2 + 2) >> 2) as u8;
             }
         }
         (out, w, h)
@@ -1207,35 +1312,106 @@ pub mod resample {
     /// one, with no division a texel.
     pub fn shrink(pixels: &[u8], width: u32, height: u32, to: (u32, u32)) -> Vec<u8> {
         let (tw, th) = (to.0 as usize, to.1 as usize);
+        if tw == 0 || th == 0 || width == 0 || height == 0 {
+            return Vec::new();
+        }
         let (xs, ys) = (Taps::new(width, tw), Taps::new(height, th));
         let row = width as usize * 4;
         let mut out = vec![0u8; tw * th * 4];
         // A target row's source rows, each texel's channels summed down.
         let mut down = vec![0f32; row];
         for (ty, target) in out.chunks_exact_mut(tw * 4).enumerate() {
-            down.fill(0.);
-            let (y0, wy) = ys.of(ty);
+            let y0 = ys.first[ty];
+            let wy = &ys.weights[ty * ys.taps..(ty + 1) * ys.taps];
+            let mut initialized = false;
             for (dy, &ky) in wy.iter().enumerate() {
                 // (A tap past a row's own span: nothing to add.)
                 if ky == 0. {
                     continue;
                 }
                 let source = &pixels[(y0 + dy) * row..][..row];
-                for (sum, texel) in down.iter_mut().zip(source) {
-                    *sum += f32::from(*texel) * ky;
-                }
-            }
-            let texels = down.as_chunks::<4>().0;
-            for (tx, out) in target.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (x0, wx) = xs.of(tx);
-                let mut sum = [0f32; 4];
-                for (texel, kx) in texels[x0..x0 + wx.len()].iter().zip(wx) {
-                    for c in 0..4 {
-                        sum[c] += texel[c] * kx;
+                let (d4, _) = down.as_chunks_mut::<4>();
+                let (s4, _) = source.as_chunks::<4>();
+                if !initialized {
+                    for (d, s) in d4.iter_mut().zip(s4) {
+                        d[0] = f32::from(s[0]) * ky;
+                        d[1] = f32::from(s[1]) * ky;
+                        d[2] = f32::from(s[2]) * ky;
+                        d[3] = f32::from(s[3]) * ky;
+                    }
+                    initialized = true;
+                } else {
+                    for (d, s) in d4.iter_mut().zip(s4) {
+                        d[0] += f32::from(s[0]) * ky;
+                        d[1] += f32::from(s[1]) * ky;
+                        d[2] += f32::from(s[2]) * ky;
+                        d[3] += f32::from(s[3]) * ky;
                     }
                 }
-                for c in 0..4 {
-                    out[c] = sum[c].round() as u8;
+            }
+            if !initialized {
+                down.fill(0.);
+            }
+            let texels = down.as_chunks::<4>().0;
+            let out_px = target.as_chunks_mut::<4>().0;
+            match xs.taps {
+                1 => {
+                    for ((out, &x0), &k0) in out_px.iter_mut().zip(&xs.first).zip(&xs.weights) {
+                        let t0 = texels[x0];
+                        out[0] = (t0[0] * k0).round() as u8;
+                        out[1] = (t0[1] * k0).round() as u8;
+                        out[2] = (t0[2] * k0).round() as u8;
+                        out[3] = (t0[3] * k0).round() as u8;
+                    }
+                }
+                2 => {
+                    for ((out, &x0), w) in out_px
+                        .iter_mut()
+                        .zip(&xs.first)
+                        .zip(xs.weights.as_chunks::<2>().0)
+                    {
+                        let pair = &texels[x0..x0 + 2];
+                        let (t0, t1) = (pair[0], pair[1]);
+                        let (k0, k1) = (w[0], w[1]);
+                        out[0] = (t0[0] * k0 + t1[0] * k1).round() as u8;
+                        out[1] = (t0[1] * k0 + t1[1] * k1).round() as u8;
+                        out[2] = (t0[2] * k0 + t1[2] * k1).round() as u8;
+                        out[3] = (t0[3] * k0 + t1[3] * k1).round() as u8;
+                    }
+                }
+                3 => {
+                    for ((out, &x0), w) in out_px
+                        .iter_mut()
+                        .zip(&xs.first)
+                        .zip(xs.weights.as_chunks::<3>().0)
+                    {
+                        let tri = &texels[x0..x0 + 3];
+                        let (t0, t1, t2) = (tri[0], tri[1], tri[2]);
+                        let (k0, k1, k2) = (w[0], w[1], w[2]);
+                        out[0] = (t0[0] * k0 + t1[0] * k1 + t2[0] * k2).round() as u8;
+                        out[1] = (t0[1] * k0 + t1[1] * k1 + t2[1] * k2).round() as u8;
+                        out[2] = (t0[2] * k0 + t1[2] * k1 + t2[2] * k2).round() as u8;
+                        out[3] = (t0[3] * k0 + t1[3] * k1 + t2[3] * k2).round() as u8;
+                    }
+                }
+                taps => {
+                    for ((out, &x0), wx) in out_px
+                        .iter_mut()
+                        .zip(&xs.first)
+                        .zip(xs.weights.chunks_exact(taps))
+                    {
+                        let mut sum = [0f32; 4];
+                        for (texel, &kx) in texels[x0..x0 + taps].iter().zip(wx) {
+                            sum[0] += texel[0] * kx;
+                            sum[1] += texel[1] * kx;
+                            sum[2] += texel[2] * kx;
+                            sum[3] += texel[3] * kx;
+                        }
+                        out[0] = sum[0].round() as u8;
+                        out[1] = sum[1].round() as u8;
+                        out[2] = sum[2].round() as u8;
+                        out[3] = sum[3].round() as u8;
+                    }
                 }
             }
         }
@@ -1281,15 +1457,19 @@ pub mod resample {
                 taps,
             }
         }
-        fn of(&self, t: usize) -> (usize, &[f32]) {
-            (self.first[t], &self.weights[t * self.taps..][..self.taps])
-        }
     }
 }
 
 #[cfg(test)]
 mod resample_tests {
-    use super::resample::shrink;
+    use super::resample::{halve, shrink};
+
+    #[test]
+    fn zero_dimension_resample_returns_empty() {
+        assert_eq!(halve(&[], 2, 0), (Vec::new(), 1, 0));
+        assert_eq!(halve(&[], 0, 2), (Vec::new(), 0, 1));
+        assert!(shrink(&[], 2, 0, (1, 0)).is_empty());
+    }
 
     /// A texel of a test image, by where it is.
     type Texel = dyn Fn(u32, u32) -> [u8; 4];
@@ -1508,6 +1688,35 @@ mod kept_tests {
         *image.pixels.kept.as_ref().unwrap().pending.lock().unwrap()
     }
 
+    /// Drawn again and again while its decode ends, a picture is decoded
+    /// once: the decode's pixels are there before it stops being pending, and
+    /// a draw that found neither reads them again (`decode_at`, `pixels_at`).
+    /// Each round asks without waiting between draws, to land in that window.
+    #[test]
+    fn a_picture_drawn_as_its_decode_ends_is_decoded_once() {
+        let _alone = alone();
+        for round in 0..20 {
+            let image = ImageData::kept(300, 300, Arc::from(&b"ahead"[..]), counted_2).unwrap();
+            let before = AHEAD_DECODES[2].load(Ordering::Relaxed);
+            let _ahead = image.decode_ahead((150, 150)).expect("asked ahead");
+            let until = crate::time::Instant::now() + std::time::Duration::from_secs(10);
+            while image.pixels_at((150, 150)).is_none() {
+                assert!(crate::time::Instant::now() < until, "never decoded");
+                std::hint::spin_loop();
+            }
+            // A second decode, had one been asked for, ends by now.
+            let until = crate::time::Instant::now() + std::time::Duration::from_millis(200);
+            while crate::time::Instant::now() < until && pending(&image).is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(
+                AHEAD_DECODES[2].load(Ordering::Relaxed) - before,
+                1,
+                "round {round}: decoded once"
+            );
+        }
+    }
     /// A decode asked for ahead of a picture being drawn is made off this
     /// thread, and drawn at that size the picture finds it, decoded once;
     /// held, there's nothing more to ask.

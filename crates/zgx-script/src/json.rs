@@ -2,10 +2,12 @@
 //! between, and each object key one string however many objects name it
 //! (10,000 messages' `id` share one).
 
+use crate::Field;
+use crate::Str;
 use crate::value::Value;
+use mlua::{AnyUserData, Lua, MetaMethod, Table};
 use rustc_hash::FxHashMap;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use std::rc::Rc;
 
 /// `text`, which must be JSON whole, as a value: objects as maps (their keys
 /// sorted, the last of a key given twice kept, as serde_json's map keeps
@@ -16,8 +18,22 @@ pub(crate) fn parse(text: &str) -> serde_json::Result<Value> {
 /// [`parse`] of bytes, which must be UTF-8 where JSON needs it.
 pub(crate) fn parse_bytes(text: &[u8]) -> serde_json::Result<Value> {
     let mut keys = Keys::default();
-    let mut reader = serde_json::Deserializer::from_slice(text);
-    let value = Json(&mut keys).deserialize(&mut reader)?;
+    match std::str::from_utf8(text) {
+        Ok(text) => whole(serde_json::Deserializer::from_str(text), Json(&mut keys)),
+        Err(_) => whole(serde_json::Deserializer::from_slice(text), Json(&mut keys)),
+    }
+}
+/// `seed` read from `reader`, which must hold it whole. Text is read as a
+/// `str` where it is UTF-8 (`from_utf8`, once), its strings then taken as
+/// they are, where a reader of bytes checks each string as it reads it:
+/// 51,000 checks in a chat feed of 10,000 messages, 4 M instructions. Bytes
+/// that aren't UTF-8 are read as bytes, for serde_json's error where it
+/// meets them.
+fn whole<'de, R: serde_json::de::Read<'de>, S: DeserializeSeed<'de>>(
+    mut reader: serde_json::Deserializer<R>,
+    seed: S,
+) -> serde_json::Result<S::Value> {
+    let value = seed.deserialize(&mut reader)?;
     reader.end()?;
     Ok(value)
 }
@@ -29,16 +45,16 @@ pub(crate) fn parse_bytes(text: &[u8]) -> serde_json::Result<Value> {
 /// then be copied.
 #[derive(Default)]
 struct Keys {
-    known: FxHashMap<Box<str>, Rc<str>>,
+    known: FxHashMap<Box<str>, Str>,
     items: Vec<Value>,
-    fields: Vec<(Rc<str>, Value)>,
+    fields: Vec<Field>,
 }
 impl Keys {
-    fn get(&mut self, key: &str) -> Rc<str> {
+    fn get(&mut self, key: &str) -> Str {
         if let Some(known) = self.known.get(key) {
             return known.clone();
         }
-        let made: Rc<str> = key.into();
+        let made: Str = key.into();
         self.known.insert(key.into(), made.clone());
         made
     }
@@ -79,13 +95,13 @@ impl<'de> Visitor<'de> for Json<'_> {
         while let Some(item) = items.next_element_seed(Json(&mut *self.0))? {
             self.0.items.push(item);
         }
-        Ok(Value::List(self.0.items.drain(from..).collect()))
+        Ok(Value::List(crate::List::taken(&mut self.0.items, from)))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
         let from = self.0.fields.len();
         while let Some(key) = entries.next_key_seed(Key(&mut *self.0))? {
             let value = entries.next_value_seed(Json(&mut *self.0))?;
-            self.0.fields.push((key, value));
+            self.0.fields.push(Field(key, value));
         }
         let fields = &mut self.0.fields[from..];
         // Sorted, as maps are (often they come so); a key given twice keeps
@@ -94,33 +110,33 @@ impl<'de> Visitor<'de> for Json<'_> {
         if !fields.is_sorted_by(|a, b| a.0 < b.0) {
             fields.sort_by(|a, b| a.0.cmp(&b.0));
             if fields.windows(2).any(|w| w[0].0 == w[1].0) {
-                let mut kept: Vec<(Rc<str>, Value)> = Vec::with_capacity(fields.len());
-                for (key, value) in self.0.fields.drain(from..) {
+                let mut kept: Vec<Field> = Vec::with_capacity(fields.len());
+                for Field(key, value) in self.0.fields.drain(from..) {
                     match kept.last_mut() {
                         Some(last) if last.0 == key => last.1 = value,
-                        _ => kept.push((key, value)),
+                        _ => kept.push(Field(key, value)),
                     }
                 }
                 return Ok(Value::Map(kept.into()));
             }
         }
-        Ok(Value::Map(self.0.fields.drain(from..).collect()))
+        Ok(Value::Map(crate::Map::taken(&mut self.0.fields, from)))
     }
 }
 
 struct Key<'a>(&'a mut Keys);
 impl<'de> DeserializeSeed<'de> for Key<'_> {
-    type Value = Rc<str>;
-    fn deserialize<D: Deserializer<'de>>(self, reader: D) -> Result<Rc<str>, D::Error> {
+    type Value = Str;
+    fn deserialize<D: Deserializer<'de>>(self, reader: D) -> Result<Str, D::Error> {
         reader.deserialize_str(self)
     }
 }
 impl<'de> Visitor<'de> for Key<'_> {
-    type Value = Rc<str>;
+    type Value = Str;
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a key")
     }
-    fn visit_str<E>(self, key: &str) -> Result<Rc<str>, E> {
+    fn visit_str<E>(self, key: &str) -> Result<Str, E> {
         Ok(self.0.get(key))
     }
 }
@@ -147,6 +163,31 @@ struct Tape {
     objects: bool,
 }
 impl Tape {
+    /// Room for `text`'s document, made once: its strings' bytes are no more
+    /// than `text`'s, and every value but the first and each list's or
+    /// map's first follows a `,` or a `:` (those in strings counted too, as
+    /// spare). A tape grown as read copied itself a dozen times over for a
+    /// large document (an app's bundled data, read as it starts).
+    fn for_text(text: &[u8]) -> Tape {
+        // In runs of 128, counted as bytes: a loop the compiler vectorizes
+        // whole (0.7 instructions a byte on x86-64; runs of any length, or
+        // of 32, cost twice that and more).
+        let is_mark = |b: &u8| matches!(b, b',' | b':' | b'[' | b'{');
+        let (runs, rest) = text.as_chunks::<128>();
+        let mut marks = rest.iter().filter(|b| is_mark(b)).count();
+        for run in runs {
+            let mut in_run = 0_u8;
+            for b in run {
+                in_run += u8::from(is_mark(b));
+            }
+            marks += usize::from(in_run);
+        }
+        Tape {
+            toks: Vec::with_capacity(marks + 1),
+            bytes: Vec::with_capacity(text.len()),
+            objects: false,
+        }
+    }
     fn string(&mut self, s: &str) -> Tok {
         let at = self.bytes.len() as u32;
         self.bytes.extend_from_slice(s.as_bytes());
@@ -238,18 +279,237 @@ impl<'de> Visitor<'de> for KeyOnTape<'_> {
 /// and dropped it). The same tables, counted the same, but that a key an
 /// object gives twice counts twice (its last value kept, as ever).
 pub(crate) fn decode_to_lua(lua: &mlua::Lua, text: &[u8]) -> Result<mlua::Value, DecodeError> {
-    let mut tape = Tape::default();
-    let mut reader = serde_json::Deserializer::from_slice(text);
-    OnTape(&mut tape)
-        .deserialize(&mut reader)
-        .map_err(DecodeError::Json)?;
-    reader.end().map_err(DecodeError::Json)?;
+    let tape = read_tape(text).map_err(DecodeError::Json)?;
     crate::value::tape_to_lua(lua, &tape.toks, &tape.bytes, tape.objects).map_err(DecodeError::Lua)
+}
+/// `text`, which must be JSON whole, onto a tape.
+fn read_tape(text: &[u8]) -> Result<Tape, serde_json::Error> {
+    let mut tape = Tape::for_text(text);
+    // Checked once, as `parse_bytes` reads (`whole`).
+    match std::str::from_utf8(text) {
+        Ok(text) => whole(serde_json::Deserializer::from_str(text), OnTape(&mut tape)),
+        Err(_) => whole(
+            serde_json::Deserializer::from_slice(text),
+            OnTape(&mut tape),
+        ),
+    }?;
+    Ok(tape)
 }
 /// Why `decode_to_lua` failed: the JSON, or making its tables.
 pub(crate) enum DecodeError {
     Json(serde_json::Error),
     Lua(mlua::Error),
+}
+
+/// What a write to `ui.json.data`'s lists and objects says.
+const READ_ONLY: &str = "ui.json.data's lists and objects are read-only: \
+                         ui.json.decode(text) gives tables a script can change";
+
+/// `ui.json.data`'s lists and objects (`JsonData` to scripts): a userdata
+/// over the value, read through `__index`, `__len`, `__iter` (`for k, v in
+/// data do`) and `__eq`, so data handed on whole (to `ui.state`, a list's
+/// `data`) is never made into tables at all, and is its value again without
+/// a walk (`value::convert`). Its parts are made as they are read and kept
+/// in its user value by key, so a part read twice is the same. Not a table,
+/// it fails `pairs`, `ipairs`, `next`, `rawget` and the `table` library
+/// with a type error, rather than reading as empty.
+pub(crate) struct Data(pub(crate) Value);
+
+/// `ui.json.load` of a VM, resolving as its `require` does.
+pub(crate) type LoadFn = std::rc::Rc<dyn Fn(&mlua::Lua, String) -> mlua::Result<mlua::Value>>;
+pub(crate) struct Load(pub LoadFn);
+
+/// `__iter`'s step, one per VM.
+struct Step(mlua::Function);
+
+impl mlua::UserData for Data {
+    fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field(MetaMethod::Type, "JsonData");
+    }
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_function(
+            MetaMethod::Index,
+            |lua, (data, key): (AnyUserData, mlua::Value)| index(lua, &data, key),
+        );
+        methods.add_meta_method(MetaMethod::Len, |_, data, ()| {
+            Ok(match &data.0 {
+                Value::List(items) => items.len(),
+                _ => 0,
+            })
+        });
+        methods.add_meta_function(MetaMethod::Iter, |lua, data: AnyUserData| {
+            Ok((step(lua)?, data, mlua::Value::Nil))
+        });
+        methods.add_meta_function(MetaMethod::Eq, |_, (a, b): (AnyUserData, AnyUserData)| {
+            let (a, b) = (a.borrow::<Data>()?, b.borrow::<Data>()?);
+            let id = crate::value::identity(&a.0);
+            Ok(id != 0 && id == crate::value::identity(&b.0))
+        });
+        methods.add_meta_function(MetaMethod::NewIndex, |_, ()| {
+            Err::<(), _>(mlua::Error::runtime(READ_ONLY))
+        });
+    }
+}
+
+/// `value` for a script to read: a list or object as `Data`, else as
+/// itself.
+pub(crate) fn data(lua: &Lua, value: &Value) -> mlua::Result<mlua::Value> {
+    match value {
+        Value::List(_) | Value::Map(_) => lua
+            .create_userdata(Data(value.clone()))
+            .map(mlua::Value::UserData),
+        _ => crate::value::to_lua(value, lua, true),
+    }
+}
+
+/// `data[key]`: an item (by its position) or a field, a list or object
+/// made the first time it is read and kept.
+fn index(lua: &Lua, data: &AnyUserData, key: mlua::Value) -> mlua::Result<mlua::Value> {
+    let part = {
+        let this = data.borrow::<Data>()?;
+        let part = match (&this.0, &key) {
+            (Value::List(items), mlua::Value::Integer(i)) => usize::try_from(*i)
+                .ok()
+                .and_then(|i| items.get(i.checked_sub(1)?)),
+            (Value::List(items), mlua::Value::Number(n)) if n.fract() == 0. && *n >= 1. => {
+                items.get(*n as usize - 1)
+            }
+            (Value::Map(_), mlua::Value::String(name)) => match name.to_str() {
+                Ok(name) => this.0.field(&name),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        match part {
+            None => return Ok(mlua::Value::Nil),
+            Some(part @ (Value::List(_) | Value::Map(_))) => part.clone(),
+            Some(part) => return crate::value::to_lua(part, lua, true),
+        }
+    };
+    let kept: Option<Table> = data.user_value()?;
+    if let Some(kept) = &kept
+        && let found @ (mlua::Value::UserData(_) | mlua::Value::Table(_)) =
+            kept.raw_get::<mlua::Value>(&key)?
+    {
+        return Ok(found);
+    }
+    let made = data_part(lua, &part)?;
+    let kept = match kept {
+        Some(kept) => kept,
+        None => {
+            let kept = lua.create_table()?;
+            data.set_user_value(&kept)?;
+            kept
+        }
+    };
+    kept.raw_set(key, &made)?;
+    Ok(made)
+}
+/// A part as a script reads it: as a read-only table, made whole at once,
+/// when it is small (a row, a paragraph's runs) or holds plain values alone
+/// (a series of numbers, of any length): its items then read at a table's
+/// speed, where each `Data` read is a call (60-75 ns in a release build,
+/// against a table's 2-4). Lists and objects of lists and objects stay
+/// `Data`, their parts made as they are read.
+fn data_part(lua: &Lua, part: &Value) -> mlua::Result<mlua::Value> {
+    if small(part) || plain(part) {
+        return crate::value::to_lua(part, lua, true);
+    }
+    lua.create_userdata(Data(part.clone()))
+        .map(mlua::Value::UserData)
+}
+/// Whether `value` holds no list or object: plain values alone.
+fn plain(value: &Value) -> bool {
+    match value {
+        Value::List(items) => items
+            .iter()
+            .all(|v| !matches!(v, Value::List(_) | Value::Map(_))),
+        Value::Map(fields) => fields
+            .iter()
+            .all(|Field(_, v)| !matches!(v, Value::List(_) | Value::Map(_))),
+        _ => true,
+    }
+}
+/// The most values a part made a table holds.
+const TABLE_UP_TO: usize = 512;
+/// Whether `value` holds `TABLE_UP_TO` values or fewer, all the way down.
+fn small(value: &Value) -> bool {
+    fn count(value: &Value, left: &mut usize) -> bool {
+        let children: &mut dyn Iterator<Item = &Value> = match value {
+            Value::List(items) => &mut items.iter(),
+            Value::Map(fields) => &mut fields.iter().map(|Field(_, v)| v),
+            _ => return true,
+        };
+        for child in children {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            if !count(child, left) {
+                return false;
+            }
+        }
+        true
+    }
+    count(value, &mut TABLE_UP_TO.clone())
+}
+
+/// The VM's `__iter` step: `(data, key)` to the next key and its value,
+/// past nulls (as a table holds none).
+fn step(lua: &Lua) -> mlua::Result<mlua::Function> {
+    if let Some(step) = lua.app_data_ref::<Step>() {
+        return Ok(step.0.clone());
+    }
+    let step = lua.create_function(|lua, (data, key): (AnyUserData, mlua::Value)| {
+        let next = {
+            let this = data.borrow::<Data>()?;
+            let mut at = match (&this.0, &key) {
+                (_, mlua::Value::Nil) => 0,
+                (Value::List(_), mlua::Value::Integer(i)) => *i as usize,
+                (Value::List(_), mlua::Value::Number(n)) => *n as usize,
+                (Value::Map(fields), mlua::Value::String(name)) => {
+                    let name = name.to_str()?;
+                    match fields.binary_search_by(|Field(k, _)| (**k).cmp(&*name)) {
+                        Ok(i) => i + 1,
+                        Err(_) => return Err(mlua::Error::runtime("invalid key to iterate")),
+                    }
+                }
+                _ => return Err(mlua::Error::runtime("invalid key to iterate")),
+            };
+            match &this.0 {
+                Value::List(items) => {
+                    while items.get(at).is_some_and(|v| matches!(v, Value::Nil)) {
+                        at += 1;
+                    }
+                    (at < items.len()).then(|| mlua::Value::Integer((at + 1) as mlua::Integer))
+                }
+                Value::Map(fields) => {
+                    while fields
+                        .get(at)
+                        .is_some_and(|Field(_, v)| matches!(v, Value::Nil))
+                    {
+                        at += 1;
+                    }
+                    match fields.get(at) {
+                        Some(Field(name, _)) => {
+                            Some(mlua::Value::String(lua.create_string(&**name)?))
+                        }
+                        None => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        match next {
+            Some(key) => {
+                let value = index(lua, &data, key.clone())?;
+                Ok((key, value))
+            }
+            None => Ok((mlua::Value::Nil, mlua::Value::Nil)),
+        }
+    })?;
+    lua.set_app_data(Step(step.clone()));
+    Ok(step)
 }
 
 #[cfg(test)]
@@ -355,9 +615,18 @@ mod tests {
 
     /// `text` both ways: through a value (`parse`, then `to_lua`) and onto
     /// a tape (`decode_to_lua`): the tables read back as the same value, or
-    /// both fail; and the tables and items each counted.
+    /// both fail; and the tables and items each counted. A tape read whole
+    /// fits in the room it was made with.
     fn both_ways(lua: &mlua::Lua, text: &str) -> Option<(Read, Read)> {
         use crate::value::{convert, tables_converted, to_lua, values_converted};
+        if let Ok(tape) = read_tape(text.as_bytes()) {
+            let room = Tape::for_text(text.as_bytes());
+            assert_eq!(
+                (tape.toks.capacity(), tape.bytes.capacity()),
+                (room.toks.capacity(), room.bytes.capacity()),
+                "the tape grew: {text:?}"
+            );
+        }
         let counted = |make: &dyn Fn() -> Option<mlua::Value>| {
             let (tables, items) = (tables_converted(), values_converted());
             let made = make()?;

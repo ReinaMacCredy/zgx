@@ -89,8 +89,8 @@ pub(crate) struct Watch {
     alive: Cell<bool>,
     /// Shared with the watchdog: the slot and the running call's due time.
     alarm: Arc<Alarm>,
-    /// The VM's memory limit in bytes (0: none): less, for a plugin, what
-    /// its states hold (`meter`).
+    /// The VM's memory limit in bytes (0: none): less, for a metered script,
+    /// what its states hold (`meter`).
     limit: Cell<usize>,
     /// What was live at the last collection.
     live: Cell<usize>,
@@ -470,6 +470,7 @@ thread_local! {
             stride: Cell::new(WASM_FIRST_LOOK),
             first: Cell::new(WASM_FIRST_LOOK),
             looked: Cell::new(None),
+            call_first: Cell::new(WASM_FIRST_LOOK),
         }
     };
 }
@@ -479,15 +480,16 @@ thread_local! {
 /// where they came later, twice as many where they came in under half of
 /// it, from 1 to `WASM_CHECK_EVERY`.
 #[cfg(target_arch = "wasm32")]
-fn pace(now: Instant) {
+fn pace(now: Instant) -> (Option<Instant>, u32) {
     WASM_LOOKS.with(|looks| {
-        let paced = match looks.looked.replace(Some(now)) {
+        let stride = looks.stride.get();
+        let last = looks.looked.replace(Some(now));
+        let paced = match last {
             // No fewer safepoints than the first look waited for, where
             // the thread's looks came slowly (`WasmLooks::first`).
             None => WASM_SECOND_LOOK.min(looks.first.get()),
             Some(last) => {
                 let gap = now.saturating_duration_since(last);
-                let stride = looks.stride.get();
                 if gap > WASM_LOOK_GAP {
                     let scaled = u128::from(stride) * WASM_LOOK_GAP.as_nanos() / gap.as_nanos();
                     let scaled = scaled.max(1) as u32;
@@ -501,7 +503,10 @@ fn pace(now: Instant) {
             }
         };
         looks.stride.set(paced);
-    });
+        // The last look and the stride since, for a stop's account: values
+        // it read anyway, nothing more worked out per look.
+        (last, stride)
+    })
 }
 impl Watchdog {
     /// The process's watchdog.
@@ -761,7 +766,7 @@ fn sleep_for(wait: Duration) {
 
 thread_local! {
     /// Each VM's watch, by its main thread. Few VMs run on a thread (the
-    /// app's and its plugins'), so a list serves.
+    /// root script's and those beside it), so a list serves.
     static WATCHES: RefCell<Vec<(usize, Weak<Watch>)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1072,6 +1077,7 @@ impl Installed {
                     WASM_LOOKS.with(|looks| {
                         let first = looks.first.get().saturating_mul(2).min(WASM_FIRST_LOOK);
                         looks.first.set(first);
+                        looks.call_first.set(first);
                         looks.checks.set(1);
                         looks.stride.set(first);
                         looks.looked.set(None);
@@ -1434,14 +1440,13 @@ unsafe fn check(state: *mut ffi::lua_State, memory_alarm: bool) -> Verdict {
     #[cfg(target_arch = "wasm32")]
     let looked = current.map(|_| {
         let now = Instant::now();
-        pace(now);
-        now
+        (now, pace(now))
     });
     match current {
         // Its first look: the budget starts now (`Deadline::lazy`).
         #[cfg(target_arch = "wasm32")]
         Some(d) if d.lazy() => {
-            let started = looked.map(|now| d.started_at(now));
+            let started = looked.map(|(now, _)| d.started_at(now));
             // Due from its start, as `publish` sets it from a call's: a
             // stop's account (`record_stop`) counts from there, and tells
             // this call's stop from the last's (a lazy budget's due time
@@ -1459,9 +1464,24 @@ unsafe fn check(state: *mut ffi::lua_State, memory_alarm: bool) -> Verdict {
             Verdict::Continue
         }
         #[cfg(target_arch = "wasm32")]
-        Some(d) if looked.is_some_and(|now| d.exceeded_at(now)) => {
+        Some(d) if looked.is_some_and(|(now, _)| d.exceeded_at(now)) => {
             record_stop(&watch.alarm, &d);
-            WASM_LOOKS.with(|looks| looks.checks.set(OUT_OF_TIME));
+            WASM_LOOKS.with(|looks| {
+                // The look that stopped it, not a later one raising it again
+                // (after a `pcall` caught it, every check looks).
+                if looks.checks.get() != OUT_OF_TIME
+                    && let Some((now, (Some(before), stride))) = looked
+                {
+                    WASM_STOP_LOOKS.with(|last| {
+                        last.set(Some(WasmStopLooks {
+                            gap: now.saturating_duration_since(before),
+                            stride,
+                            first: looks.call_first.get(),
+                        }));
+                    });
+                }
+                looks.checks.set(OUT_OF_TIME);
+            });
             Verdict::OutOfTime
         }
         #[cfg(not(target_arch = "wasm32"))]

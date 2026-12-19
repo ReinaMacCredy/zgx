@@ -18,13 +18,25 @@ impl NodeId {
     pub fn number(self) -> u32 {
         self.index
     }
+    /// A handle for it that outlives it: the slot and the generation in one
+    /// number, which `from_bits` turns back into this node's id, and which
+    /// `Scene::contains` then says is gone once the node is (a slot a later
+    /// node reuses has another generation).
+    #[doc(hidden)]
+    pub fn to_bits(self) -> u64 {
+        (u64::from(self.generation) << 32) | u64::from(self.index)
+    }
+    /// The id `to_bits` made.
+    #[doc(hidden)]
+    pub fn from_bits(bits: u64) -> Self {
+        Self {
+            index: bits as u32,
+            generation: (bits >> 32) as u32,
+        }
+    }
     /// Its slot: no other node in the scene has it while this one is there.
     pub(crate) fn slot(self) -> usize {
         self.index as usize
-    }
-    /// Both index and generation packed into 64 bits.
-    pub(crate) fn to_bits(self) -> u64 {
-        (u64::from(self.generation) << 32) | u64::from(self.index)
     }
 }
 /// What measuring a container works in, per child, kept for the next one
@@ -59,6 +71,10 @@ const EXPIRED_PASS: u64 = u64::MAX - 1;
 /// The children a column has as it looks at its end alone
 /// (`Scene::children_outgrown`): fewer cost little to lay out whole.
 const COLUMN_KEPT_FROM: usize = 64;
+/// The room a node's children take at its first: a `Vec` of ids starts at
+/// four. As many or fewer are reserved for gain nothing but a chunk of
+/// another size (`reserve_children`).
+pub(crate) const FIRST_CHILD_ROOM: usize = 4;
 /// Layout passes in a row a column lays out whole before it stops looking at
 /// its end alone (`Scene::column_laid_out_whole`): one that isn't streamed
 /// into pays no more than this.
@@ -1416,6 +1432,112 @@ impl Default for QuadStyle {
         }
     }
 }
+/// A border width (logical) on whole device pixels at `scale`, as
+/// Chrome lays out and paints border widths: one under a device pixel but
+/// above none is one, any other floored to whole ones (1.5 is 1 at 1x, 3
+/// at 2x). None, negative or not finite, it stays as it is.
+#[doc(hidden)]
+pub fn device_border_width(width: f32, scale: f32) -> f32 {
+    if width.is_nan() || width <= 0. || !width.is_finite() || scale <= 0. {
+        return width;
+    }
+    let device = width * scale;
+    // (A thousandth's slack for f32's rounding: 1.5 at 2x is 3, not
+    // 2.9999998.)
+    let whole = if device < 1. {
+        1.
+    } else {
+        (device + 1e-3).floor()
+    };
+    whole / scale
+}
+/// An outline on whole device pixels at `scale`, as Chrome holds one
+/// (`OutlineInfo`): its width as a border's (`device_border_width`), its
+/// offset under a device pixel one, any other cut toward none
+/// (`ConvertOutlineOffset`). Not finite, or no scale, as it is.
+fn device_outline(outline: Outline, scale: f32) -> Outline {
+    let offset = outline.offset * scale;
+    if !offset.is_finite() || scale <= 0. {
+        return outline;
+    }
+    // (A thousandth's slack for f32's rounding, as `device_border_width`'s.)
+    let whole = match offset.abs() {
+        0. => 0.,
+        under if under < 1. => offset.signum(),
+        over => (over + 1e-3).floor().copysign(offset),
+    };
+    Outline {
+        width: device_border_width(outline.width, scale),
+        offset: whole / scale,
+        ..outline
+    }
+}
+/// A box's border as it was given, where its kind holds it rounded to
+/// device pixels (`ColdMaps::authored_borders`): its width all round, and
+/// its decoration (per-side widths) with the one rounded from it at
+/// `scale`, which the same decoration given again at that scale takes
+/// rather than rounding anew; and its outline (`device_outline`).
+#[derive(Clone)]
+struct AuthoredBorder {
+    width: f32,
+    scale: f32,
+    outline: Option<Outline>,
+    decoration: Option<(
+        Arc<crate::decoration::Decoration>,
+        Arc<crate::decoration::Decoration>,
+    )>,
+}
+/// `quad`'s border widths, as given, on whole device pixels at `scale`
+/// (`device_border_width`): what it was given, if that differs, for the
+/// next scale to round again. `kept`: what the box was given before, whose
+/// rounded decoration serves if the decoration is the same one.
+fn round_border(
+    quad: &mut QuadStyle,
+    scale: f32,
+    kept: Option<&AuthoredBorder>,
+) -> Option<AuthoredBorder> {
+    let width = quad.border_width;
+    quad.border_width = device_border_width(width, scale);
+    let mut decoration = None;
+    if let Some(given) = &quad.decoration
+        && let Some(sides) = given.border_widths
+    {
+        let at = |width| device_border_width(width, scale);
+        let rounded = Insets {
+            top: at(sides.top),
+            right: at(sides.right),
+            bottom: at(sides.bottom),
+            left: at(sides.left),
+        };
+        if rounded != sides {
+            let made = match kept.filter(|kept| kept.scale == scale) {
+                Some(AuthoredBorder {
+                    decoration: Some((was, made)),
+                    ..
+                }) if Arc::ptr_eq(was, given) => made.clone(),
+                _ => Arc::new(crate::decoration::Decoration {
+                    border_widths: Some(rounded),
+                    ..(**given).clone()
+                }),
+            };
+            decoration = Some((given.clone(), made.clone()));
+            quad.decoration = Some(made);
+        }
+    }
+    let outline = quad.outline;
+    if let Some(given) = outline {
+        quad.outline = Some(device_outline(given, scale));
+    }
+    (quad.border_width.to_bits() != width.to_bits()
+        || decoration.is_some()
+        || quad.outline != outline)
+        .then_some(AuthoredBorder {
+            width,
+            scale,
+            outline,
+            decoration,
+        })
+}
 impl QuadStyle {
     /// Its border's widths (top, right, bottom, left): per side from the
     /// decoration, or `border_width` all round.
@@ -1538,7 +1660,7 @@ pub enum NodeKind {
     /// Plain text.
     Text {
         /// The text.
-        text: Arc<str>,
+        text: crate::TextStr,
         /// Its colour.
         color: Color,
         /// Its font size, in logical points.
@@ -1689,7 +1811,12 @@ pub struct Style {
     pub fade_overflow: bool,
     /// Lay its edges on whole points: a box placed by percentages or ratios
     /// (a split pane) keeps crisp borders at every size. Its size follows
-    /// its rounded edges, so boxes that share an edge still meet.
+    /// its rounded edges, so boxes that share an edge still meet. While its
+    /// size is changing, what it holds is laid out at that size rounded,
+    /// which only goes one way as the size does (the distance between rounded
+    /// edges doesn't: text would wrap and unwrap in a box only narrowing).
+    /// Held still for [`SNAP_SETTLE`], it's laid out at the size between its
+    /// edges.
     pub snap: bool,
     /// The smallest width it lays out at.
     pub min_width: Option<f32>,
@@ -1959,6 +2086,24 @@ const HIT_INSIDE: u8 = 2;
 /// Its `bounds` lie off the device pixel grid (`Scene::off_grid`): only
 /// these a snapping walk rounds (`snapped_bounds`).
 const OFF_GRID: u8 = 4;
+/// A replaced box's own drawing (`Scene::set_drawing`). 8: 4 is the render
+/// lane's `OFF_GRID` (#2354). Each bit is set and cleared on its own (`|=`,
+/// `& !`), never the whole byte written.
+const DRAWING: u8 = 8;
+/// Translucent and watched for overlap (`Isolation::Watched`).
+const WATCHED: u8 = 16;
+/// Translucent and queued to be looked at for overlap (`Isolation::Queued`).
+const QUEUED: u8 = 32;
+/// A layer (`isolated`) for its opacity, or for its colour filter over a
+/// blend, not isolated (`Isolation::Grouped`).
+const GROUPED: u8 = 64;
+/// `boxed`: a scroll view (`set_scroll_fits`), as large as what it holds
+/// where nothing sizes it, as a CSS scroll container (`scroll_natural`),
+/// and its content (`fitting_bits`).
+const SCROLL_FITS: u8 = 128;
+/// `Scene::ended`'s room: the nodes whose opacity came to or left an end
+/// in one frame, as many as a flush looks at one by one.
+const ENDED: usize = 16;
 /// Whether `new` differs from `old` in colour alone (`PAINT_ONLY`): a rect's
 /// colour, a text's colour, a box's fill or border colour (with no
 /// decoration, whose rasters are kept apart).
@@ -2106,6 +2251,7 @@ struct Node {
     /// measured under (`Scene::reads_available`): `READS_KNOWN` once worked
     /// out, cleared with its layout.
     reads: std::cell::Cell<u8>,
+    /// A layer: isolated, or grouped for its opacity (`Node::isolation`).
     isolated: bool,
     /// Scale, rotation and skew, and its zoom; a node with either paints as
     /// a layer. Boxed: few nodes have one, and every node's size costs each
@@ -2144,9 +2290,12 @@ struct Node {
     /// `HIT_INSIDE`: an image or SVG compose mounted drawn in its box (an
     /// icon, `Scene::mark_drawn_in_box`), so hit within it and proved as any
     /// box is. Unmarked (a raw `append`, or a kind set since), a picture may
-    /// be hit past its box, so no proof under it holds. One byte: a node is
-    /// no larger than a bool made it.
-    /// `OFF_GRID`: its `bounds` lie off the device pixel grid.
+    /// be hit past its box, so no proof under it holds. `DRAWING`: a replaced
+    /// box's own drawing (an icon's artwork, `Scene::set_drawing`): absolute
+    /// and unsized, it fills its box. One byte: a node is no larger than a
+    /// bool made it.
+    /// `OFF_GRID`: its `bounds` lie off the device pixel grid, or its
+    /// translation places it (`Scene::set_placed_by_translation`).
     boxed: u8,
     /// Its lines run right to left (`Scene::set_direction`, its own or its
     /// parent's): `style` is then laid out mirrored (`laid_out_style`).
@@ -2189,9 +2338,25 @@ struct PlainLook {
     /// past the one after it, a look finds the nodes among every node.
     read: u64,
 }
+/// What a node's mask is made from at the flush, for its box's size
+/// (`place_mask_gradients`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MadeMask {
+    /// `set_mask_gradient`'s.
+    Gradient(crate::decoration::Gradient),
+    /// `set_clip_path`'s.
+    Clip(crate::decoration::CssClipPath),
+}
+/// A scroll view's question of its content, the answer, and the axes the
+/// answer sized (1 width, 2 height): `ColdMaps::scroll_naturals`.
+type ScrollNatural = (Constraints, (f32, f32), u8);
 /// What few scenes have, by node; each entry goes with its node.
 #[derive(Default)]
 struct ColdMaps {
+    /// The border widths boxes were given (`border_width`, per side), of
+    /// those whose kind holds them rounded to device pixels instead
+    /// (`Scene::device_border`): what the next pixel scale rounds again.
+    authored_borders: NodeMap<AuthoredBorder>,
     /// Absolute nodes moved by an inset alone since the last layout
     /// (`move_by_insets`), arranged at the next (`lay_out_moved`).
     moved: Vec<NodeId>,
@@ -2211,6 +2376,12 @@ struct ColdMaps {
     /// (`sync_cold`): removed nodes' entries are let go as it grows, and
     /// never name another node (`NodeId` is generational).
     outside_fade: NodeMap<OutsideFade>,
+    /// Blended nodes (`set_blend`), which `bound_blends` looks up from;
+    /// those gone or no longer blended are let go there.
+    blended: Vec<NodeId>,
+    /// The colour-filtered nodes `bound_blends` made groups for a blended
+    /// node under them.
+    blend_bounds: Vec<NodeId>,
     /// Nodes that stick in their scroll view (`set_sticky`).
     sticky: NodeMap<Sticky>,
     /// Nodes whose translation rests on whole device pixels
@@ -2221,6 +2392,17 @@ struct ColdMaps {
     /// at the next frame (`snap_once`: a finished animation's box). A node
     /// gone is let go of as the pass runs: its id can't come back.
     snapping: rustc_hash::FxHashMap<NodeId, bool>,
+    /// Nodes whose translation places them (`set_placed_by_translation`),
+    /// each counted `OFF_GRID` while there is a pixel scale. Empty in most
+    /// scenes, where that costs a length check. Nodes gone are let go as it
+    /// doubles, and never name another node (`NodeId` is generational).
+    placed: rustc_hash::FxHashSet<NodeId>,
+    /// Scroll views whose answers took what they hold as their size along
+    /// an axis nothing else sized (`scroll_natural`): the question asked
+    /// of the content, its answer, and the axes taken (1 width, 2 height).
+    /// Their viewport, laid out alone, checks its content still answers so
+    /// (`scroll_natural_moved`).
+    scroll_naturals: NodeMap<Vec<ScrollNatural>>,
     /// Columns streamed into (`KEPT_COLUMN`).
     column_memos: NodeMap<ColumnMemo>,
     /// What columns resumed at their end keep aside while they are arranged
@@ -2256,22 +2438,28 @@ struct ColdMaps {
     image_slices: NodeMap<crate::image::ImageSlice>,
     /// Outlines drawn dashed or dotted (`set_outline_style`).
     outline_styles: NodeMap<crate::decoration::BorderStyle>,
+    /// Boxes with continuous corners (`set_corner_curve`): no circular one.
+    corner_curves: NodeMap<crate::decoration::CornerCurve>,
+    /// Boxes with corners of their own: radii per corner, or rounded with a
+    /// style's border width per side (`has_corner_radii`).
+    corner_radii: NodeMap<PerCorner>,
     /// Outlines' inner rings (`set_outline_inner`).
     outline_inners: NodeMap<(f32, Color)>,
     /// Boxes whose width their content doesn't size (`set_contained`).
     contained: NodeMap<Contained>,
     /// Text filled with a gradient (`set_text_gradient`).
     text_gradients: NodeMap<TextGradient>,
-    /// Gradient masks (`set_mask_gradient`), each with the size its mask
-    /// image was last made at.
-    mask_gradients: NodeMap<(crate::decoration::Gradient, (f32, f32))>,
+    /// Masks made at the flush for their boxes (`set_mask_gradient`,
+    /// `set_clip_path`), each with the size (and a clip's scale) its image
+    /// was last made at.
+    mask_gradients: NodeMap<(MadeMask, (f32, f32, f32))>,
     /// The languages nodes say their text is in (`set_language`), for what
     /// they hold.
     languages: NodeMap<Arc<str>>,
     /// Counts changes to `languages` (`language_revision`).
     language_revision: u64,
-    /// Drop shadows (`set_drop_shadow`).
-    drop_shadows: NodeMap<DropShadow>,
+    /// Drop shadows (`set_drop_shadow`), each as drawn and as given.
+    drop_shadows: NodeMap<select::CastShadow>,
     /// Nodes whose layer shaders read what's behind them: as a backdrop
     /// blur, what they show depends on that. (Here, cold: few scenes have
     /// any, and the scene's own layout is what every frame's walk reads.)
@@ -2334,6 +2522,9 @@ impl HitTarget {
         own
     }
 }
+/// A box with radii of its own per corner (`Scene::has_corner_radii`). Its
+/// own type, not `()`, as `Flat`.
+struct PerCorner;
 /// A node whose children lay out in its place. Its own type, not `()`: a
 /// second user of `NodeMap<()>`'s insert stops it inlining into the label
 /// queue's, on every mount.
@@ -2352,6 +2543,66 @@ struct Sticky {
     /// The translation this last gave it: any other is a new `own`.
     placed: f32,
 }
+/// `Node::isolation()`: whether it paints as a group into a layer of its own,
+/// and, translucent, whether its opacity has to. Opacity groups, as CSS's
+/// does: what a translucent node holds composites as one picture, so where
+/// its parts overlap the one under doesn't show through the one over it.
+/// Where nothing it paints overlaps, opacity applied to each part is the
+/// same picture, with no layer: so only overlap makes one (`Grouped`).
+/// Whether it is a layer, the walks read from `Node::isolated`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Isolation {
+    /// Opaque (or at opacity 0, painting nothing) and not isolated:
+    /// nothing to group.
+    None = 0,
+    /// Translucent, nothing it paints overlapping when last looked at:
+    /// each part takes its opacity. A change inside it queues it.
+    Watched = 2,
+    /// Translucent, something inside it changed since it was looked at:
+    /// `Scene::regroup` looks again as the next flush starts.
+    Queued = 3,
+    /// Translucent over overlapping content, or holding a blended node: a
+    /// group, as `Isolated` is, until it is opaque (or invisible) again.
+    /// Or colour-filtered over a blended node (`bound_blends`), while it is.
+    Grouped = 4,
+    /// Isolated by `Scene::set_isolated`.
+    Isolated = 5,
+}
+impl Node {
+    /// What it is of `Isolation`: `isolated` and `boxed`'s
+    /// `WATCHED`, `QUEUED` and `GROUPED` bits, in the bytes a node had (a field added
+    /// grows every node).
+    #[inline(always)]
+    fn isolation(&self) -> Isolation {
+        match (self.isolated, self.boxed & (WATCHED | QUEUED | GROUPED)) {
+            (true, GROUPED) => Isolation::Grouped,
+            (true, _) => Isolation::Isolated,
+            (false, WATCHED) => Isolation::Watched,
+            (false, QUEUED) => Isolation::Queued,
+            (false, _) => Isolation::None,
+        }
+    }
+    /// Sets what it is of `Isolation`.
+    #[inline(always)]
+    fn set_isolation(&mut self, now: Isolation) {
+        self.isolated = now.layer();
+        self.boxed = self.boxed & !(WATCHED | QUEUED | GROUPED)
+            | match now {
+                Isolation::Watched => WATCHED,
+                Isolation::Queued => QUEUED,
+                Isolation::Grouped => GROUPED,
+                Isolation::None | Isolation::Isolated => 0,
+            };
+    }
+}
+impl Isolation {
+    /// Whether it paints as a layer, isolated or grouped.
+    #[inline(always)]
+    fn layer(self) -> bool {
+        self as u8 >= Isolation::Grouped as u8
+    }
+}
 /// `Node::special`: a contents node.
 const CONTENTS: u8 = 1;
 /// `Node::special`: a zoomed node.
@@ -2364,9 +2615,19 @@ const COLD: u8 = 4;
 /// `ColdMaps::column_memos`: `measure_special` looks there before it lays
 /// out whole (`Scene::column_end`).
 const KEPT_COLUMN: u8 = 8;
+/// `Node::special`: it lays out as few nodes do, by `measure_fitting`: a
+/// scroll view as large as what it holds and its content (`SCROLL_FITS`),
+/// or a row or column a child of which grows and clips or stops at a
+/// maximum (`may_defer`), laid out last (`line_deferring`). Set as such a
+/// child comes or takes such a style, never cleared: a stale one costs a
+/// look at the line's children. No style's concern, nor what lays out
+/// alone: `measure_special` sends it to `measure_fitting`, so the measure
+/// of every other node is the one it was.
+const FITS: u8 = 16;
 /// `Scene::contents_count`'s unit for a node with any `special` bit.
 const SPECIAL_UNIT: u64 = 1 << 32;
-/// `Node::special`'s bits (`CONTENTS`, `ZOOMED`, `COLD`), as an enum rather than a
+/// `Node::special`'s bits (`CONTENTS`, `ZOOMED`, `COLD`, `KEPT_COLUMN`,
+/// `FITS`), as an enum rather than a
 /// `u8`: its unused values are a niche, as a `bool`'s are, so `Node` lays
 /// its byte fields out as it did with `contents: bool` (a field moved puts
 /// `invalidate_layout`'s two-byte store off its alignment).
@@ -2389,6 +2650,22 @@ enum Special {
     KeptColdContents = 13,
     KeptColdZoomed = 14,
     KeptColdBoth = 15,
+    Fits = 16,
+    FitsContents = 17,
+    FitsZoomed = 18,
+    FitsBoth = 19,
+    FitsCold = 20,
+    FitsColdContents = 21,
+    FitsColdZoomed = 22,
+    FitsColdBoth = 23,
+    FitsKept = 24,
+    FitsKeptContents = 25,
+    FitsKeptZoomed = 26,
+    FitsKeptBoth = 27,
+    FitsKeptCold = 28,
+    FitsKeptColdContents = 29,
+    FitsKeptColdZoomed = 30,
+    FitsKeptColdBoth = 31,
 }
 impl Special {
     /// Whether it has any bit: the one test a node without any pays.
@@ -2396,12 +2673,18 @@ impl Special {
     fn any(self) -> bool {
         self != Special::None
     }
-    /// Whether it has a bit `contents_count` counts: all but `KEPT_COLUMN`,
-    /// no style's concern, which leaves a scene streaming into a column to
-    /// the styles' path it had.
+    /// Whether it has a bit `contents_count` counts: all but `KEPT_COLUMN`
+    /// and `FITS`, no style's concern, which leaves a scene streaming into
+    /// a column, or with scroll views, to the styles' path it had.
     #[inline(always)]
     fn counted(self) -> bool {
-        self as u8 & !KEPT_COLUMN != 0
+        self as u8 & !(KEPT_COLUMN | FITS) != 0
+    }
+    /// Whether it has a bit but `FITS`: what keeps a node from laying out
+    /// alone, which `FITS` does as any node does.
+    #[inline(always)]
+    fn any_but_fits(self) -> bool {
+        self as u8 & !FITS != 0
     }
     /// Whether it lays out specially, contents or zoomed: asked past `any`.
     #[inline(always)]
@@ -2435,7 +2718,23 @@ impl Special {
             12 => Special::KeptCold,
             13 => Special::KeptColdContents,
             14 => Special::KeptColdZoomed,
-            _ => Special::KeptColdBoth,
+            15 => Special::KeptColdBoth,
+            16 => Special::Fits,
+            17 => Special::FitsContents,
+            18 => Special::FitsZoomed,
+            19 => Special::FitsBoth,
+            20 => Special::FitsCold,
+            21 => Special::FitsColdContents,
+            22 => Special::FitsColdZoomed,
+            23 => Special::FitsColdBoth,
+            24 => Special::FitsKept,
+            25 => Special::FitsKeptContents,
+            26 => Special::FitsKeptZoomed,
+            27 => Special::FitsKeptBoth,
+            28 => Special::FitsKeptCold,
+            29 => Special::FitsKeptColdContents,
+            30 => Special::FitsKeptColdZoomed,
+            _ => Special::FitsKeptColdBoth,
         }
     }
 }
@@ -2566,6 +2865,9 @@ struct TextSizes([Option<TextSize>; 3]);
 /// size.
 type TextSize = (Option<f32>, u32, f32, (f32, f32));
 impl TextSizes {
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
     fn find(&self, limit: Option<f32>, revision: u32) -> Option<(f32, f32)> {
         self.0
             .iter()
@@ -2687,6 +2989,11 @@ struct HitMemo {
     key: (u32, u32, u64, u64),
     hits: Vec<NodeId>,
 }
+/// How long a `snap` box's size holds still before it's taken to have stopped:
+/// longer than a slow hand leaves between moves (an eighth of a second, and
+/// frames between them), or it would settle and move again by turns.
+#[doc(hidden)]
+pub const SNAP_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 struct Measurement {
     constraints: Constraints,
     size: (f32, f32),
@@ -2746,14 +3053,45 @@ impl From<&Measurement> for ProbeSize {
         }
     }
 }
+/// A replaced box's own drawing (`Scene::set_drawing`: an icon's artwork),
+/// sized on neither axis, fills the room it is placed in (`placed`, as its
+/// box measures its absolute children, or as the containing block above
+/// does for one under a `relative` ancestor): `placed` with that room forced.
+/// Sized by its own style, it keeps that. Any other absolute child (an
+/// app's badge) is placed as ever. Out of line, and taking and giving
+/// `placed` by value: the common case keeps its constraints in registers.
+#[cold]
+#[inline(never)]
+fn drawing_fill(style: &Style, placed: Constraints) -> Constraints {
+    let sized = style.width.is_some()
+        || style.height.is_some()
+        || style.width_percent.is_some()
+        || style.height_percent.is_some();
+    match sized {
+        true => placed,
+        false => Constraints {
+            force_width: placed.width,
+            force_height: placed.height,
+            ..placed
+        },
+    }
+}
 /// `Scene::relevant` for `node`, whose `reads_bits` are `bits`.
 #[inline(always)]
 fn relevant_to(node: &Node, bits: u8, mut constraints: Constraints) -> Constraints {
-    relevant_to_in_place(node, bits, &mut constraints);
+    relevant_to_as::<false>(node, bits, &mut constraints);
     constraints
 }
 #[inline(always)]
 fn relevant_to_in_place(node: &Node, bits: u8, constraints: &mut Constraints) {
+    relevant_to_as::<true>(node, bits, constraints);
+}
+/// `relevant_to_in_place`. `IN_MEMORY`: `constraints` are (`measured`'s), so
+/// a scroll content's call (`fitting_room`) costs nothing past its branch;
+/// by value (`relevant_to`), the room is worked out in line, which keeps
+/// them in registers.
+#[inline(always)]
+fn relevant_to_as<const IN_MEMORY: bool>(node: &Node, bits: u8, constraints: &mut Constraints) {
     if bits & OWN_PERCENT_WIDTH == 0 {
         constraints.percent_width = None;
     }
@@ -2762,8 +3100,19 @@ fn relevant_to_in_place(node: &Node, bits: u8, constraints: &mut Constraints) {
     }
     // Scroll content is as large as its content along an axis nothing
     // sizes it on: the viewport's room does not fit it (it scrolls),
-    // so nothing in it shrinks or wraps to the viewport there.
+    // so nothing in it shrinks or wraps to the viewport there. A scroll's
+    // that fits what it holds (`SCROLL_FITS`) takes that room as its basis
+    // instead where it reads it (`fitting_bits`), which it fills at least
+    // (`scroll_content_style`), as a CSS scroll container lays its content
+    // out in all of its box; measured with none (`scroll_natural`), it is
+    // its content's size alone.
     if node.scroll_copy {
+        if node.boxed & SCROLL_FITS != 0 {
+            match IN_MEMORY {
+                true => fitting_room(node, bits, constraints),
+                false => fitting_room_in_line(node, bits, constraints),
+            }
+        }
         if node.style.width.is_none() && node.style.width_percent.is_none() {
             constraints.width = None;
         }
@@ -2778,28 +3127,58 @@ fn relevant_to_in_place(node: &Node, bits: u8, constraints: &mut Constraints) {
         constraints.height = constraints.force_height;
     }
 }
-/// Put `evicted` (most recent first) ahead of `sizes`' older entries, each
-/// constraint kept once, at most `PROBE_SIZES`.
-fn keep_sizes(sizes: &mut Vec<ProbeSize>, mut evicted: Vec<ProbeSize>) {
-    if evicted.is_empty() {
-        return;
-    }
-    // A constraint evicted is rarely among the sizes already (it was kept
-    // whole until now): looked for, and only then taken out.
-    if evicted
-        .iter()
-        .any(|m| sizes.iter().any(|kept| kept.constraints == m.constraints))
+/// `relevant_to_in_place` for the content of a scroll view that fits what it
+/// holds: along an axis nothing sizes it on, its viewport's room is its
+/// basis where it reads one (`fitting_bits`).
+#[cold]
+#[inline(never)]
+fn fitting_room(node: &Node, bits: u8, constraints: &mut Constraints) {
+    fitting_room_in_line(node, bits, constraints);
+}
+/// `fitting_room`, in its caller.
+#[inline(always)]
+fn fitting_room_in_line(node: &Node, bits: u8, constraints: &mut Constraints) {
+    if node.style.width.is_none()
+        && node.style.width_percent.is_none()
+        && bits & OWN_PERCENT_WIDTH != 0
     {
-        sizes.retain(|kept| !evicted.iter().any(|m| m.constraints == kept.constraints));
+        constraints.percent_width = constraints.percent_width.or(constraints.width);
     }
-    // The oldest past the few kept go first, so only the rest move.
-    if evicted.len() >= PROBE_SIZES {
-        evicted.truncate(PROBE_SIZES);
-        *sizes = evicted;
-        return;
+    if node.style.height.is_none()
+        && node.style.height_percent.is_none()
+        && bits & OWN_PERCENT_HEIGHT != 0
+    {
+        constraints.percent_height = constraints.percent_height.or(constraints.height);
     }
-    sizes.truncate(PROBE_SIZES - evicted.len());
-    sizes.splice(0..0, evicted);
+}
+/// Push `size`, evicted, onto `sizes`, whose entries from `from` on were
+/// evicted before it (`keep_sizes` then puts them first). An older entry
+/// with its constraint goes, and the oldest go to keep at most
+/// `PROBE_SIZES`, those the end would drop (older entries are each kept
+/// once): the list never grows past it, and nothing is allocated.
+#[inline(never)]
+fn evict_size(sizes: &mut Vec<ProbeSize>, from: &mut usize, size: ProbeSize) {
+    if let Some(at) = sizes[..*from]
+        .iter()
+        .position(|kept| kept.constraints == size.constraints)
+    {
+        sizes.remove(at);
+        *from -= 1;
+    }
+    if sizes.len() >= PROBE_SIZES && *from > 0 {
+        *from -= 1;
+        sizes.remove(*from);
+    }
+    sizes.push(size);
+}
+/// The sizes evicted (`evict_size`), from `from` on, put ahead of the
+/// older ones, at most `PROBE_SIZES`.
+fn keep_sizes(sizes: &mut Vec<ProbeSize>, from: usize) {
+    if from < sizes.len() {
+        sizes.truncate(from + PROBE_SIZES);
+        let evicted = sizes.len() - from;
+        sizes.rotate_right(evicted);
+    }
 }
 /// A size flex distribution gives, on a 1/256 point grid: sharing out the
 /// room in floats drifts (644.00073 where 644 fits), and the drift would
@@ -2811,6 +3190,13 @@ fn flexed(size: f32) -> f32 {
         size
     }
 }
+/// Whether a row's or column's child with `style` may be measured after
+/// the others, its size what they leave (`line_deferring`): it grows, and
+/// clips or stops at a maximum.
+#[inline]
+fn may_defer(style: &Style) -> bool {
+    style.flex_grow > 0. && (style.clip || style.max_width.is_some() || style.max_height.is_some())
+}
 /// Whether a node clips its content on either axis, which makes it a
 /// scroll container to CSS: its automatic minimum is 0.
 pub(crate) fn clips(style: &Style) -> bool {
@@ -2819,6 +3205,35 @@ pub(crate) fn clips(style: &Style) -> bool {
             .layout_options
             .as_deref()
             .is_some_and(|o| o.clip_x == Some(true) || o.clip_y == Some(true))
+}
+/// Whether `kind` is a box with radii of its own per corner. (A rounded box
+/// a style gives a border width per side has corners of its own too: compose
+/// says so, `set_kind_known`.)
+#[inline(always)]
+fn per_corner(kind: &NodeKind) -> bool {
+    match kind {
+        NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad
+            .decoration
+            .as_ref()
+            .is_some_and(|detail| detail.corners.is_some()),
+        _ => false,
+    }
+}
+/// Whether `kind` is a box with a border or an outline, which a pixel
+/// scale puts on device pixels (`Scene::round_appended`).
+#[inline(always)]
+fn bordered(kind: &NodeKind) -> bool {
+    match kind {
+        NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => {
+            quad.border_width > 0.
+                || quad.outline.is_some()
+                || quad
+                    .decoration
+                    .as_ref()
+                    .is_some_and(|detail| detail.border_widths.is_some())
+        }
+        _ => false,
+    }
 }
 /// Whether a node is text that ends in an ellipsis where it overflows:
 /// CSS's `text-overflow: ellipsis`, which needs `overflow: hidden`, so it
@@ -2829,6 +3244,20 @@ fn truncates(node: &Node) -> bool {
         NodeKind::Text { .. } => node.style.text_options.overflow == Ellipsis,
         NodeKind::RichText { text } => text.options().overflow == Ellipsis,
         _ => false,
+    }
+}
+impl Scene {
+    /// Whether `id` is text that ends in an ellipsis, or the paragraph
+    /// holding it (`rich_text().truncate()`: an overlay over its rich text
+    /// alone): CSS's `text-overflow: ellipsis`, which clips (`overflow:
+    /// hidden`), so its automatic minimum is 0.
+    pub(crate) fn cuts_text(&self, id: NodeId) -> bool {
+        let node = self.node(id);
+        truncates(node)
+            || matches!(node.kind, NodeKind::Container(Layout::Overlay))
+                && matches!(self.children_raw(node).as_slice(), [only]
+                    if matches!(self.node(*only).kind, NodeKind::RichText { .. })
+                        && truncates(self.node(*only)))
     }
 }
 use crate::text_layout::min_content_lines;
@@ -3107,10 +3536,12 @@ fn stale() -> ! {
 }
 /// Whether a text's stated size is the one shaping measured
 /// (`Scene::state_text_size`): its height exactly, its width to within a
-/// 256th of a point, what summing a grid's cell advances in EM leaves.
+/// 256th of a point, what summing a grid's cell advances in EM leaves, and
+/// a 64th more: shaping's is rounded up to one (`text_layout::layout_width`),
+/// a grid's stated size not.
 #[cfg(debug_assertions)]
 fn stated_size_agrees(stated: (f32, f32), measured: (f32, f32)) -> bool {
-    (stated.0 - measured.0).abs() <= 1. / 256. && stated.1 == measured.1
+    (stated.0 - measured.0).abs() <= 1. / 64. + 1. / 256. && stated.1 == measured.1
 }
 /// A context's bits, to compare a kept one with one worked out again.
 #[cfg(test)]
@@ -3407,7 +3838,7 @@ impl PaintItem<'_> {
     }
 }
 type FontMeasurer =
-    dyn Fn(&std::sync::Arc<str>, f32, Option<f32>, &crate::text_layout::FontStyle) -> (f32, f32);
+    dyn Fn(&crate::TextStr, f32, Option<f32>, &crate::text_layout::FontStyle) -> (f32, f32);
 /// Text services installed on a scene that has none of its host's
 /// (`Scene::set_default_text_services`): false, installing nothing, once
 /// they are gone.
@@ -3423,14 +3854,9 @@ thread_local! {
 }
 /// A plain text's size, and the width up to which its lines break as they
 /// do at the limit given (`Scene::set_font_text_reach_measurer`).
-type FontReach = dyn Fn(
-    &std::sync::Arc<str>,
-    f32,
-    Option<f32>,
-    &crate::text_layout::FontStyle,
-) -> ((f32, f32), f32);
-type FontMinContent =
-    dyn Fn(&std::sync::Arc<str>, f32, &crate::text_layout::FontStyle) -> (f32, f32);
+type FontReach =
+    dyn Fn(&crate::TextStr, f32, Option<f32>, &crate::text_layout::FontStyle) -> ((f32, f32), f32);
+type FontMinContent = dyn Fn(&crate::TextStr, f32, &crate::text_layout::FontStyle) -> (f32, f32);
 type RichMinContent = dyn Fn(&crate::rich_text::RichText) -> (f32, f32);
 /// A node `Scene::walk` visits.
 #[derive(Clone, Copy, Debug)]
@@ -3525,7 +3951,30 @@ pub struct Scene {
     overflow_fades: Vec<(NodeId, [f32; 4])>,
     /// Nodes the platform paints (native views): their box is their ink.
     platform_nodes: Vec<NodeId>,
+    /// Nodes isolated (`Isolation::Isolated`): layers, with any of which
+    /// the invalidation walks mark their ancestors. Groups have their list.
     isolation_count: usize,
+    /// Translucent nodes something inside changed under since they were
+    /// looked at for overlap (`Isolation::Queued`): `regroup` looks again.
+    regroup: Vec<NodeId>,
+    /// Translucent nodes nothing they paint overlapped when looked at
+    /// (`Isolation::Watched`), with their own ink and box then: `rewatch` looks
+    /// at each as a flush starts for a change under it.
+    watched: Vec<(NodeId, Option<Rect>, Rect)>,
+    /// `overlaps_within`'s nodes to look in and inks, kept for the next.
+    overlap_stack: Vec<NodeId>,
+    overlap_inks: Vec<Rect>,
+    /// Translucent nodes over overlapping content (`Isolation::Grouped`):
+    /// layers the invalidation walks don't mark, `mark_groups` does.
+    grouped: Vec<NodeId>,
+    /// The first `ENDED` nodes whose opacity came to or left an end, 0 or
+    /// 1, since the last flush (by `ended_count`, past which that flush
+    /// looks at every changed node): `settle_opacities`.
+    ended: [NodeId; ENDED],
+    ended_count: usize,
+    /// Any of `ended`, `regroup`, `watched` or `grouped` holds something:
+    /// the flush's one test for all of them (`groups_changed`).
+    grouping: bool,
     /// A paint walk since the last `take_painted_fades` passed a node that
     /// fades its edges (set where the walk works its mask out anyway).
     painted_fades: std::cell::Cell<bool>,
@@ -3538,6 +3987,11 @@ pub struct Scene {
     /// Nodes that ever had one, a content blur or a mask (`Node::promoted`).
     promoted_count: usize,
     text_measurer: Option<Box<dyn TextMeasurer>>,
+    /// Each `snap` box's size as given, and when it last changed while it's
+    /// taken to be moving.
+    snap_sizes: std::collections::HashMap<NodeId, ((f32, f32), Option<crate::time::Instant>)>,
+    /// The `snap` box being placed, its edges found: one placing it again goes on.
+    snap_placing: Option<NodeId>,
     text_shaper: Option<std::rc::Rc<dyn crate::text_layout::TextShaper>>,
     font_shaper: Option<std::rc::Rc<dyn crate::text_layout::FontTextShaper>>,
     font_measurer: Option<Box<FontMeasurer>>,
@@ -3574,10 +4028,12 @@ pub struct Scene {
     recycled_placements: Vec<Vec<ChildPlacement>>,
     content_revision: u64,
     /// The deepest stack and the item count of the last paint walk
-    /// (`layer_items_within`), a whole one's and a damaged one's apart: the
-    /// next of its kind starts at those sizes (a fade's few strips after a
-    /// whole repaint allocate for their few items, not the window's).
-    walk_hints: std::cell::Cell<[(usize, usize); 2]>,
+    /// (`layer_items_within`), a whole one's, a damaged one's and one around
+    /// what moves (`layer_items_around`) apart: the next of its kind starts
+    /// at those sizes (a fade's few strips after a whole repaint allocate
+    /// for their few items, not the window's; a scrolled frame makes a walk
+    /// around its content, of few items, before its own, of many).
+    walk_hints: [std::cell::Cell<(usize, usize)>; 3],
     /// Dirty fixed-size containers whose ancestors stayed clean.
     layout_roots: Vec<NodeId>,
     /// A walk stopped at a child of a row or column (`stops_alone`), to
@@ -3601,6 +4057,11 @@ pub struct Scene {
     /// the one its text is in. Kept out of the cold maps so that a text in
     /// a scene with none pays one test for it (`set_font`).
     languages: bool,
+    /// A font set is adjusted before it is kept (`set_font_adjusted`): a
+    /// node says a language (`languages`), or the pixel scale rounds a
+    /// normal line otherwise (`LineHeight::normal_at`). One test in
+    /// `set_font` for both, and only for a font that changed.
+    adjusts_fonts: bool,
     /// Two counts in one word, each a single test: below `SPECIAL_UNIT`,
     /// the nodes whose children's changes and styles need looking at
     /// (contents nodes, zoomed ones and parents painting raised children in
@@ -3608,6 +4069,13 @@ pub struct Scene {
     /// `special` bit, `COLD` too (`has_special_nodes`). A scene with only
     /// cold styles (a text shadow, a grid template) keeps the first at 0.
     contents_count: u64,
+    /// How many boxes have radii of their own per corner (the cold
+    /// `corner_radii`'s), so asking whether any do is one load.
+    corner_boxes: u32,
+    /// Whether `set_kind_known` has more to do than set a kind: boxes with
+    /// radii of their own (`corner_boxes`), or a pixel scale to put borders
+    /// on (`set_box_kind`). One load, as `corner_boxes` alone was.
+    kinds_watched: bool,
     /// Absolute nodes whose containing block is an ancestor above their
     /// parent: their parents leave them out, and `place_escaped` positions
     /// them once the block is laid out. May hold duplicates and stale ids.
@@ -3622,8 +4090,8 @@ pub struct Scene {
     #[cfg(test)]
     pub(crate) read_bits_calls: std::cell::Cell<u64>,
     /// Hit tests walked (not answered from `HitMemo`), for tests of how often
-    /// hover is looked for.
-    #[cfg(test)]
+    /// hover is looked for (`hit_walks`): tests and debug builds count.
+    #[cfg(any(test, debug_assertions))]
     pub(crate) hit_walks: std::cell::Cell<u64>,
     /// While a mount defers its text inputs' layout: the observer running
     /// now, whose geometry reads (`bounds` and the boxes made from it) are
@@ -3701,6 +4169,9 @@ pub struct Scene {
     /// Tests: inks asked for (`ink`), cached or worked out.
     #[cfg(test)]
     pub(crate) inks_asked: std::cell::Cell<u64>,
+    /// Tests: nodes the plain damage walk looked at (`damage_subtree_in`).
+    #[cfg(test)]
+    pub(crate) damage_visits: u64,
     /// The last point hit tested, the revisions it was hit at and what it
     /// hit (`hit_test_all`): a pointer move's dispatch and its cursor ask the
     /// same, and most moves between frames ask where nothing changed.
@@ -3708,6 +4179,10 @@ pub struct Scene {
     /// Nodes the hit walk visited (`hit_nodes_walked`), debug builds alone.
     #[cfg(debug_assertions)]
     hit_walked: std::cell::Cell<u64>,
+    /// Nodes layout and the paint walk visited (`nodes_walked`), debug
+    /// builds alone.
+    #[cfg(debug_assertions)]
+    walked: std::cell::Cell<u64>,
     cursor_styles: usize,
     /// Scroll content translated since the last flush: its exact transform before
     /// the first move, and how often it moved again (see `resolve_moves`).
@@ -3776,6 +4251,9 @@ pub struct Scene {
     /// paths address.
     asked: std::cell::OnceCell<Box<AskedFor>>,
     recording: std::cell::Cell<bool>,
+    /// A renderer reads `text_recolors`: until one does, a colour set notes
+    /// nothing.
+    recolors_read: std::cell::Cell<bool>,
 }
 /// A visual line of text, for assistive technology (`Scene::text_lines`).
 #[derive(Clone, Debug, PartialEq)]
@@ -3788,6 +4266,11 @@ pub struct TextLine {
     /// its end's included: a grapheme's left and right edges (right to
     /// left, they decrease).
     pub carets: Vec<f32>,
+    /// Each grapheme's trailing edge, where the shaper gives it
+    /// (`LineCarets::ends`): the next caret but where the direction changes
+    /// after the grapheme. Empty: each grapheme ends at the next caret.
+    #[doc(hidden)]
+    pub ends: Vec<f32>,
     /// It runs right to left.
     pub rtl: bool,
 }
@@ -3925,17 +4408,31 @@ impl Scene {
             repaints: Vec::new(),
             asked: std::cell::OnceCell::new(),
             recording: std::cell::Cell::new(false),
+            recolors_read: std::cell::Cell::new(false),
             repaints_from: 1,
             repaint_flushes: 0,
             repaints_read: std::cell::Cell::new(false),
             repaints_unread: REPAINTS_UNREAD,
             isolation_count: 0,
+            regroup: Vec::new(),
+            watched: Vec::new(),
+            overlap_stack: Vec::new(),
+            overlap_inks: Vec::new(),
+            grouped: Vec::new(),
+            ended: [NodeId {
+                index: 0,
+                generation: 0,
+            }; ENDED],
+            ended_count: 0,
+            grouping: false,
             painted_fades: std::cell::Cell::new(false),
             transformed: 0,
             filtered: std::cell::Cell::new(0),
             promoted_count: 0,
             text_measurer: None,
             text_shaper: None,
+            snap_sizes: Default::default(),
+            snap_placing: None,
             font_shaper: None,
             font_measurer: None,
             font_reach: None,
@@ -3963,7 +4460,10 @@ impl Scene {
             overfull: Vec::new(),
             relative_count: 0,
             languages: false,
+            adjusts_fonts: false,
             contents_count: 0,
+            corner_boxes: 0,
+            kinds_watched: false,
             escaped: Vec::new(),
             #[cfg(test)]
             measure_calls: 0,
@@ -4002,10 +4502,14 @@ impl Scene {
             #[cfg(test)]
             inks_asked: Default::default(),
             #[cfg(test)]
+            damage_visits: 0,
+            #[cfg(any(test, debug_assertions))]
             hit_walks: Default::default(),
             hit_memo: Default::default(),
             #[cfg(debug_assertions)]
             hit_walked: Default::default(),
+            #[cfg(debug_assertions)]
+            walked: Default::default(),
             cursor_styles: 0,
             contents_styles: Default::default(),
             hidden_when_empty: Default::default(),
@@ -4367,6 +4871,18 @@ impl Scene {
             !self.slots[id.index as usize].dead,
             "layout or paint reached a removed node"
         );
+        #[cfg(debug_assertions)]
+        self.walked.set(self.walked.get() + 1);
+    }
+    /// How many nodes layout (measuring and placing) and the paint walk
+    /// have visited so far: a test's measure of their work. Debug builds
+    /// count; a release build says 0.
+    #[doc(hidden)]
+    pub fn nodes_walked(&self) -> u64 {
+        #[cfg(debug_assertions)]
+        return self.walked.get();
+        #[cfg(not(debug_assertions))]
+        0
     }
     /// Always false: a scene keeps its root.
     pub fn is_empty(&self) -> bool {
@@ -4723,6 +5239,27 @@ impl Scene {
     /// `layout_bounds`, read by the frame's own work: noted by no mount.
     pub(crate) fn layout_box(&self, id: NodeId) -> Rect {
         self.node(id).bounds
+    }
+    /// The translation that puts `id`, translated by `t`, on whole device
+    /// pixels where it then lies (`device_pixel`), as Blink snaps a caret's
+    /// rect: paint snaps its layout box (`snapped_bounds`) and adds its own
+    /// and its ancestors' translations after, so `t` makes up the rest. From
+    /// the layout as it stands; `t` itself without a pixel scale.
+    pub(crate) fn translation_on_pixels(&self, id: NodeId, t: Transform) -> Transform {
+        let scale = self.pixel_scale;
+        if scale <= 0. {
+            return t;
+        }
+        let node = self.node(id);
+        let (laid, own) = (node.bounds, node.transform);
+        let painted = snap_box(laid, scale);
+        // Its ancestors' translations.
+        let shown = self.world_bounds(id);
+        let (ax, ay) = (shown.x - laid.x - own.x, shown.y - laid.y - own.y);
+        Transform {
+            x: device_pixel(laid.x + ax + t.x, scale) - painted.x - ax,
+            y: device_pixel(laid.y + ay + t.y, scale) - painted.y - ay,
+        }
     }
     /// A read of `id`'s geometry by the observer a mount runs now, if one
     /// is (`geometry_reader`).
@@ -5417,7 +5954,105 @@ impl Scene {
         if mode != BlendMode::Normal && !std::mem::replace(&mut node.promoted, true) {
             self.promoted_count += 1;
         }
+        if mode != BlendMode::Normal {
+            self.blend_inside(id);
+        }
         self.invalidate(id, COMPOSITE);
+    }
+    /// `id` blends from now on: each translucent node watched for overlap
+    /// above it, up to the nearest layer, is looked at again as the next
+    /// flush starts (`regroup`), as a blended node in it groups it; and
+    /// the flush looks up from it for a colour filter (`bound_blends`).
+    #[cold]
+    #[inline(never)]
+    fn blend_inside(&mut self, id: NodeId) {
+        let blended = &mut self.cold.get_or_insert_default().blended;
+        if !blended.contains(&id) {
+            blended.push(id);
+        }
+        let mut current = self.node(id).parent;
+        while let Some(at) = current {
+            let node = self.node(at);
+            if node.isolation() == Isolation::Watched {
+                self.node_mut(at).set_isolation(Isolation::Queued);
+                self.regroup.push(at);
+                self.grouping = true;
+            }
+            let node = self.node(at);
+            if node.isolated || node.transformed() || node.effect_layer() {
+                break;
+            }
+            current = node.parent;
+        }
+    }
+    /// As a flush starts, its opacities settled: each blended node's
+    /// nearest colour-filtered ancestor (`Effects::color_matrix`) below any
+    /// layer is made a group, as CSS's filter isolates: the blend mixes
+    /// with what the group holds, and the filter takes the group's colours.
+    /// A group made here no longer wanted goes (a translucent one is looked
+    /// at again for overlap). Whether any group came or went.
+    #[cold]
+    #[inline(never)]
+    fn bound_blends(&mut self) -> bool {
+        let Some(cold) = &mut self.cold else {
+            return false;
+        };
+        let mut blended = std::mem::take(&mut cold.blended);
+        let bound = std::mem::take(&mut cold.blend_bounds);
+        blended.retain(|&id| self.contains(id) && self.node(id).blend != BlendMode::Normal);
+        let mut wanted = Vec::new();
+        for &id in &blended {
+            let mut current = self.node(id).parent;
+            while let Some(at) = current {
+                let node = self.node(at);
+                if at != self.root && node.effects.color_matrix().is_some() {
+                    if !wanted.contains(&at) {
+                        wanted.push(at);
+                    }
+                    break;
+                }
+                if node.isolated || node.transformed() || node.effect_layer() {
+                    break;
+                }
+                current = node.parent;
+            }
+        }
+        let mut changed = false;
+        for &at in &wanted {
+            if self.is_layer(at) {
+                continue;
+            }
+            self.damage_subtree(at);
+            self.node_mut(at).set_isolation(Isolation::Grouped);
+            self.grouped.push(at);
+            self.invalidate(at, PAINT);
+            self.mark_layers_above(at);
+            changed = true;
+        }
+        for &at in &bound {
+            if wanted.contains(&at)
+                || !self.contains(at)
+                || self.node(at).isolation() != Isolation::Grouped
+            {
+                continue;
+            }
+            let now = match translucent(self.node(at).effects.opacity) {
+                true => Isolation::Queued,
+                false => Isolation::None,
+            };
+            self.damage_subtree(at);
+            self.node_mut(at).set_isolation(now);
+            if now == Isolation::Queued {
+                self.regroup.push(at);
+            }
+            self.invalidate(at, PAINT);
+            changed = true;
+        }
+        self.grouping |= changed;
+        let cold = self.cold.get_or_insert_default();
+        cold.blended = blended;
+        cold.blend_bounds = wanted;
+        changed
     }
     /// Whether any node composites through a layer shader: a renderer that
     /// draws none (the software raster) hands such a window to the GPU's.
@@ -5614,21 +6249,7 @@ impl Scene {
                 0 => self.world(*id).0,
                 _ => self.transformed_world_bounds(*id),
             };
-            let radii = match &self.node(*id).kind {
-                NodeKind::Panel { quad, .. } | NodeKind::Quad(quad) => {
-                    let corners = (quad.decoration.as_ref())
-                        .and_then(|decoration| decoration.corners)
-                        .unwrap_or(crate::decoration::Corners::all(quad.radius));
-                    [
-                        corners.top_left,
-                        corners.top_right,
-                        corners.bottom_right,
-                        corners.bottom_left,
-                    ]
-                    .map(|radius| radius.min(bounds.width.min(bounds.height) / 2.))
-                }
-                _ => [0.; 4],
-            };
+            let radii = crate::native_view::corner_radii(&self.node(*id).kind, bounds);
             out.push((bounds, radii));
         }
     }
@@ -5906,7 +6527,7 @@ impl Scene {
         }
         // Text that ends in an ellipsis clips what it cannot show, so a
         // truncated label shrinks past its longest word, as on the web.
-        if truncates(laid) {
+        if self.cuts_text(laid_out_as) {
             return 0.;
         }
         let specified = style.width;
@@ -6258,6 +6879,26 @@ impl Scene {
         if (self.node(id).boxed & REPLACED != 0) != replaced {
             let node = self.node_mut(id);
             node.boxed = node.boxed & !REPLACED | if replaced { REPLACED } else { 0 };
+            self.invalidate_layout(id);
+        }
+    }
+    /// Mark `id`, an absolute child of a replaced box (`set_replaced`), as
+    /// that box's own drawing (an icon's artwork): with no size of its own,
+    /// it fills the room inside the box's padding and border, in the same
+    /// layout pass, at the start of that room, whether its box places it or
+    /// a `relative` block above does (`drawing_fill`, `drawing_room`). Nothing
+    /// else under the box is (an app's badge in an image keeps its own size
+    /// and place).
+    pub(crate) fn set_drawing(&mut self, id: NodeId) {
+        if self.node(id).boxed & DRAWING == 0 {
+            self.node_mut(id).boxed |= DRAWING;
+            // Its box measured where special nodes are (`measure_special`,
+            // `measure_drawn_box`): no container's loop asks its children
+            // whether they draw.
+            if let Some(parent) = self.node(id).parent {
+                self.set_special(parent, COLD, true);
+                self.invalidate_layout(parent);
+            }
             self.invalidate_layout(id);
         }
     }
@@ -6623,6 +7264,17 @@ impl Scene {
         #[cfg(not(debug_assertions))]
         0
     }
+    /// How many hit tests walked the scene so far, rather than answer from
+    /// the last one's hits: a probe's measure of how often a window looks
+    /// for what is under the pointer. Debug builds count; a release build
+    /// says 0.
+    #[doc(hidden)]
+    pub fn hit_walks(&self) -> u64 {
+        #[cfg(any(test, debug_assertions))]
+        return self.hit_walks.get();
+        #[cfg(not(any(test, debug_assertions)))]
+        0
+    }
     /// Front-to-back hit targets, including containers; call after flushing layout.
     /// The point maps through each transformed ancestor's inverse, so nodes
     /// are hit where they are drawn; a singular transform hits nothing.
@@ -6654,7 +7306,7 @@ impl Scene {
         f(&memo)
     }
     fn hit_test_all_walked(&self, x: f32, y: f32) -> Vec<NodeId> {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.hit_walks.set(self.hit_walks.get() + 1);
         // Before the others, which compile as they did: a scene with
         // targets walks apart (`hit_test_targets`).
@@ -7516,7 +8168,7 @@ impl Scene {
         let held = self.tree_node(parent);
         let stands = flow_kept
             && held.measurement.is_some()
-            && !held.special.any()
+            && !held.special.any_but_fits()
             && self.isolation_count + self.promoted_count == 0;
         if !stands {
             self.invalidate_layout(parent);
@@ -7604,8 +8256,8 @@ impl Scene {
         if node.font == *font && node.align_logical == logical {
             return;
         }
-        if self.languages {
-            return self.set_font_in_language(id, font.clone(), logical);
+        if self.adjusts_fonts {
+            return self.set_font_adjusted(id, font.clone(), logical);
         }
         self.store_font(id, font.clone(), logical);
     }
@@ -7628,11 +8280,12 @@ impl Scene {
             return;
         }
         // The language its text is in, where it or what holds it says one
-        // (`language_features`): looked at only for a font that changed (a
-        // text that took one compares unequal until it has taken it again).
-        // Most text is in no scene that says a language.
-        if self.languages {
-            return self.set_font_in_language(id, font, logical);
+        // (`language_features`), and a normal line at the pixel scale
+        // (`LineHeight::normal_at`): looked at only for a font that changed
+        // (a text that took one compares unequal until it has taken it
+        // again). Most text is in a scene that says no language, at 1x.
+        if self.adjusts_fonts {
+            return self.set_font_adjusted(id, font, logical);
         }
         self.store_font(id, font, logical);
     }
@@ -7650,17 +8303,32 @@ impl Scene {
         self.invalidate(id, PAINT);
         self.invalidate_layout(id);
     }
-    /// `set_font` in a scene where a node says a language: `font` given
-    /// the one its text is in (`language_features`) first.
+    /// `set_font` in a scene that adjusts fonts (`adjusts_fonts`): `font`
+    /// given the language its text is in (`language_features`), where a
+    /// node says one, and a normal line the pixel scale's
+    /// (`LineHeight::normal_at`): its font's metrics round at the device's
+    /// pixels, as Chrome's do there (12 px of Geist is 15.5 points at 2x,
+    /// not 16).
     #[cold]
     #[inline(never)]
-    fn set_font_in_language(
+    fn set_font_adjusted(
         &mut self,
         id: NodeId,
         mut font: crate::text_layout::FontStyle,
         logical: Option<crate::text_layout::TextAlign>,
     ) {
-        font.features = self.language_features(id, &font.features);
+        if font.line_height.is_normal() {
+            font.line_height = crate::text_layout::LineHeight::normal_at(self.pixel_scale);
+        }
+        // On macOS every text keeps the scale: its fallback faces are asked
+        // for at its size on the device (`FontStyle::device_scale`).
+        #[cfg(target_os = "macos")]
+        {
+            font.device_scale = crate::text_layout::DeviceScale::of(self.pixel_scale);
+        }
+        if self.languages {
+            font.features = self.language_features(id, &font.features);
+        }
         if self.node(id).font == font && self.node(id).align_logical == logical {
             return;
         }
@@ -7710,6 +8378,39 @@ impl Scene {
             },
             |shaper| shaper(rich, width),
         )
+    }
+    /// Install where ranges of a rich paragraph lie (a link's words), from
+    /// the lines its measurer lays out and a renderer draws, so they are
+    /// found without shaping it again (`rich_text_selection`).
+    #[doc(hidden)]
+    pub fn set_rich_text_selection(
+        &mut self,
+        selection: impl Fn(
+            &crate::rich_text::RichText,
+            Option<f32>,
+            &[std::ops::Range<usize>],
+        ) -> Vec<Vec<Rect>>
+        + 'static,
+    ) {
+        self.rich_measurer.install_selection(Box::new(selection));
+    }
+    /// Where each of `ranges` of `rich`, wrapped at `width`, lies: from the
+    /// lines laid out for it, if its host says (`set_rich_text_selection`),
+    /// else shaped for the purpose (`shape_rich_text`).
+    pub(crate) fn rich_text_selection(
+        &self,
+        rich: &crate::rich_text::RichText,
+        width: Option<f32>,
+        ranges: &[std::ops::Range<usize>],
+    ) -> Vec<Vec<Rect>> {
+        if let Some(found) = self.rich_measurer.selection(rich, width, ranges) {
+            return found;
+        }
+        let layout = self.shape_rich_text(rich, width);
+        ranges
+            .iter()
+            .map(|range| layout.selection(range.clone()))
+            .collect()
     }
     /// Make `install` the text services of every scene on this thread whose
     /// host installed none (no font measurer), at its next layout: a
@@ -7777,7 +8478,7 @@ impl Scene {
     pub fn set_font_text_reach_measurer(
         &mut self,
         measure: impl Fn(
-            &std::sync::Arc<str>,
+            &crate::TextStr,
             f32,
             Option<f32>,
             &crate::text_layout::FontStyle,
@@ -7801,7 +8502,7 @@ impl Scene {
     pub fn set_font_text_measurer(
         &mut self,
         measure: impl Fn(
-            &std::sync::Arc<str>,
+            &crate::TextStr,
             f32,
             Option<f32>,
             &crate::text_layout::FontStyle,
@@ -7827,8 +8528,7 @@ impl Scene {
     /// opportunity to break one), worked out without that copy.
     pub fn set_font_min_content_measurer(
         &mut self,
-        measure: impl Fn(&std::sync::Arc<str>, f32, &crate::text_layout::FontStyle) -> (f32, f32)
-        + 'static,
+        measure: impl Fn(&crate::TextStr, f32, &crate::text_layout::FontStyle) -> (f32, f32) + 'static,
     ) {
         self.font_min_content = Some(Box::new(measure));
         self.text_shaper_revision = self.text_shaper_revision.wrapping_add(1);
@@ -7908,7 +8608,34 @@ impl Scene {
     /// shows under). `None` for a node with no text, or one masked (a
     /// password). Shapes the text: ask only when a reader does.
     pub fn text_lines(&self, id: NodeId) -> Option<Vec<TextLine>> {
-        let mut lines = self.laid_out_lines(id)?;
+        self.placed_lines(id, false)
+    }
+    /// `text_lines` of masked text node `id` (a password) over the bullets
+    /// a reader is told it as, one a character (`U+2022`), each where it
+    /// shows, as AppKit tells where a secure field's characters are. `None`
+    /// for a node not masked, or whose characters aren't each a grapheme
+    /// (each its own caret).
+    #[doc(hidden)]
+    pub fn masked_text_lines(&self, id: NodeId) -> Option<Vec<TextLine>> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let NodeKind::Text { text, .. } = self.kind(id) else {
+            return None;
+        };
+        if !self.font(id).masked || text.graphemes(true).count() != text.chars().count() {
+            return None;
+        }
+        let bullet = |byte: usize| Some(text.get(..byte)?.chars().count() * '\u{2022}'.len_utf8());
+        self.placed_lines(id, true)?
+            .into_iter()
+            .map(|mut line| {
+                line.range = bullet(line.range.start)?..bullet(line.range.end)?;
+                Some(line)
+            })
+            .collect()
+    }
+    /// `text_lines`, of a masked node too where `masked`.
+    fn placed_lines(&self, id: NodeId, masked: bool) -> Option<Vec<TextLine>> {
+        let mut lines = self.laid_out_lines(id, masked)?;
         // One walk of its ancestors for all of it: every caret of the node
         // maps through the same matrix.
         let placement = (self.transformed > 0 && self.contains(id))
@@ -7919,7 +8646,7 @@ impl Scene {
                 // Each caret where it shows across the line's middle; the
                 // line's box around its mapped corners.
                 let middle = line.rect.y + line.rect.height / 2.;
-                for caret in &mut line.carets {
+                for caret in line.carets.iter_mut().chain(&mut line.ends) {
                     *caret = placement.matrix.point(*caret, middle).0;
                 }
                 line.rect = placement.matrix.bounds(line.rect);
@@ -7929,13 +8656,15 @@ impl Scene {
     }
     /// `text_lines` in the space `id` is laid out in (its bounds,
     /// translated), before any transform or zoom.
-    fn laid_out_lines(&self, id: NodeId) -> Option<Vec<TextLine>> {
+    /// Of a masked node (shaped as bullets, each keeping its character's
+    /// bytes) too where `masked`.
+    fn laid_out_lines(&self, id: NodeId, masked: bool) -> Option<Vec<TextLine>> {
         use crate::text_layout::{TextAffinity, TextPosition};
         use unicode_segmentation::UnicodeSegmentation;
         let bounds = self.bounds(id);
-        let text: Arc<str> = match self.kind(id) {
-            NodeKind::Text { text, .. } if !self.font(id).masked => text.clone(),
-            NodeKind::RichText { text } => text.text_arc(),
+        let text: crate::TextStr = match self.kind(id) {
+            NodeKind::Text { text, .. } if masked || !self.font(id).masked => text.clone(),
+            NodeKind::RichText { text } => text.text_arc().into(),
             _ => return None,
         };
         let layout = self.shape_node_text(id, bounds.width)?;
@@ -7947,6 +8676,7 @@ impl Scene {
                     .map(|line| {
                         let carets: Vec<f32> =
                             line.carets.into_iter().map(|x| bounds.x + x).collect();
+                        let ends = line.ends.into_iter().map(|x| bounds.x + x).collect();
                         let (left, right) = carets
                             .iter()
                             .fold((f32::MAX, f32::MIN), |(l, r), x| (l.min(*x), r.max(*x)));
@@ -7960,6 +8690,7 @@ impl Scene {
                                 line.height,
                             ),
                             carets,
+                            ends,
                         }
                     })
                     .collect(),
@@ -8001,6 +8732,7 @@ impl Scene {
                 range: range.clone(),
                 rect: Rect::new(left, bounds.y + top.y, (right - left).max(0.), top.height),
                 carets,
+                ends: Vec::new(),
             });
             // On past the line's break, or where it wrapped.
             let next = if text[range.end..].starts_with("\r\n") {
@@ -8033,11 +8765,11 @@ impl Scene {
                     .find(|run| run.range.contains(&at))
                     .or(text.runs().first())
                     .map_or(16., |run| run.font_size);
-                (text.text_arc(), size)
+                (text.text_arc().into(), size)
             }
             _ => return None,
         };
-        let lines = self.laid_out_lines(id)?;
+        let lines = self.laid_out_lines(id, false)?;
         let line = lines
             .iter()
             .find(|line| line.range.start <= at && at <= line.range.end)?;
@@ -8074,9 +8806,9 @@ impl Scene {
         if !self.contains(id) {
             return Vec::new();
         }
-        let text = match self.kind(id) {
+        let text: crate::TextStr = match self.kind(id) {
             NodeKind::Text { text, .. } => text.clone(),
-            NodeKind::RichText { text } => text.text_arc(),
+            NodeKind::RichText { text } => text.text_arc().into(),
             _ => return Vec::new(),
         };
         let floor = |at: usize| {
@@ -8131,7 +8863,7 @@ impl Scene {
     ) -> Box<dyn crate::text_layout::TextLayout> {
         if let Some(shaper) = &self.font_shaper {
             shaper.shape(text, size, width, font)
-        } else if font.line_height != crate::text_layout::LineHeight::NORMAL
+        } else if !font.line_height.is_normal()
             || font.letter_spacing != crate::text_layout::LetterSpacing::ZERO
             || !matches!(
                 font.align,
@@ -8159,7 +8891,7 @@ impl Scene {
             // aligned (its rows moved as the font says) at its own line height.
             Some(shaper)
                 if font.letter_spacing != crate::text_layout::LetterSpacing::ZERO
-                    || font.line_height == crate::text_layout::LineHeight::NORMAL =>
+                    || font.line_height.is_normal() =>
             {
                 Box::new(crate::text_layout::FallbackTextLayout::spaced(
                     shaper, text, size, width, font,
@@ -8183,7 +8915,7 @@ impl Scene {
         let font = font.clone();
         if let Some(shaper) = self.font_shaper.clone() {
             std::rc::Rc::new(move |text, width| shaper.shape(text, size, width, &font))
-        } else if font.line_height != crate::text_layout::LineHeight::NORMAL
+        } else if !font.line_height.is_normal()
             || font.letter_spacing != crate::text_layout::LetterSpacing::ZERO
         {
             match self.text_shaper.clone() {
@@ -8229,7 +8961,7 @@ impl Scene {
     ) -> (f32, f32) {
         if let Some(shaper) = &self.font_shaper {
             shaper.shape(text, size, width, font).size()
-        } else if font.line_height != crate::text_layout::LineHeight::NORMAL
+        } else if !font.line_height.is_normal()
             || font.letter_spacing != crate::text_layout::LetterSpacing::ZERO
         {
             self.measure_text_with_metrics(text, size, width, font)
@@ -8289,13 +9021,138 @@ impl Scene {
             node.dirty |= CHANGED | PAINT_MIXED;
             return;
         }
-        self.set_kind(id, kind);
+        // A text for a text (compose's only call): no box's corners kept
+        // or let go.
+        debug_assert!(!per_corner(&self.node(id).kind) && !per_corner(&kind));
+        self.set_node_kind_noted(id, kind);
     }
     /// Change what `id` is or paints, invalidating only what the change
     /// affects.
+    #[inline]
     pub fn set_kind(&mut self, id: NodeId, kind: NodeKind) {
+        // A text's colour change is noted while a renderer reads them
+        // (`text_recolors`). Here, not in `set_kind_known`: compose sets a
+        // text by `set_text_kind`, and its every other kind pays nothing.
+        if matches!(kind, NodeKind::Text { .. }) && self.recolors_read.get() {
+            return self.set_kind_noting(id, kind);
+        }
+        // Asked where the kind is made: of a text, nothing.
+        let corners = per_corner(&kind);
+        self.set_kind_known(id, kind, corners);
+    }
+    /// `set_kind` where the caller knows whether `kind` is a box with radii
+    /// of its own per corner (`corners`), as compose does from its style:
+    /// the kind isn't asked again. A kind equal to the node's own changes
+    /// nothing, so `corners` can be anything for it.
+    #[inline]
+    pub(crate) fn set_kind_known(&mut self, id: NodeId, kind: NodeKind, corners: bool) {
+        // (Compose says so of more: a rounded box its style gives a border
+        // width per side.)
+        debug_assert!(corners >= per_corner(&kind) || self.node(id).kind == kind);
+        // Corners and borders are asked after alone, where there are any
+        // or a pixel scale is set (`kinds_watched`).
+        if corners || self.kinds_watched {
+            self.set_kind_watched(id, kind, corners);
+        } else {
+            self.set_node_kind(id, kind);
+        }
+    }
+    /// `set_kind_known` where corners or a pixel scale are to be seen to.
+    #[inline(never)]
+    fn set_kind_watched(&mut self, id: NodeId, kind: NodeKind, corners: bool) {
+        // A box's border on device pixels, with a pixel scale set
+        // (`set_box_kind`). (Of a text, nothing: compose's text goes by
+        // `set_text_kind`.)
+        if self.pixel_scale > 0. && matches!(kind, NodeKind::Quad(_) | NodeKind::Panel { .. }) {
+            self.set_box_kind(id, kind);
+        } else {
+            self.set_node_kind(id, kind);
+        }
+        // Kept or let go here, out of `set_node_kind`, whose text path
+        // (`set_text_kind`) then runs as before.
+        if corners {
+            self.set_corner_radii(id, true);
+        } else if self.has_corner_radii() {
+            self.set_corner_radii(id, false);
+        }
+    }
+    /// `kinds_watched`, after the corners or pixel scale changed.
+    fn watch_kinds(&mut self) {
+        self.kinds_watched = self.corner_boxes != 0 || self.pixel_scale > 0.;
+    }
+    /// Box `id`'s border (`quad`'s) on device pixels at the pixel scale
+    /// (`round_border`), and what it was given kept for the next scale
+    /// (`ColdMaps::authored_borders`).
+    #[inline(never)]
+    fn device_border(&mut self, id: NodeId, quad: &mut QuadStyle) {
+        let kept = self
+            .cold
+            .as_ref()
+            .and_then(|cold| cold.authored_borders.get(&id));
+        match round_border(quad, self.pixel_scale, kept) {
+            Some(given) => {
+                let maps = self.cold.get_or_insert_default();
+                maps.authored_borders.insert(id, given);
+                self.set_special(id, COLD, true);
+            }
+            None => {
+                if let Some(maps) = &mut self.cold
+                    && maps.authored_borders.remove(&id).is_some()
+                {
+                    self.sync_cold(id);
+                }
+            }
+        }
+    }
+    /// How many boxes' given borders it keeps (`ColdMaps::authored_borders`).
+    #[cfg(test)]
+    pub(crate) fn authored_borders_len(&self) -> usize {
+        self.cold
+            .as_ref()
+            .map_or(0, |cold| cold.authored_borders.len())
+    }
+    /// `set_node_kind` for a box with a pixel scale set: its border on
+    /// device pixels, as Chrome rounds widths computing style, so layout and
+    /// paint read them so, before the unchanged-kind check.
+    #[inline(never)]
+    fn set_box_kind(&mut self, id: NodeId, mut kind: NodeKind) {
+        if let NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } = &mut kind {
+            self.device_border(id, quad);
+        }
+        self.set_node_kind(id, kind);
+    }
+    /// A node just appended (`append`) where corners or a pixel scale are
+    /// to be seen to (`kinds_watched`).
+    #[inline(never)]
+    fn appended_watched(&mut self, id: NodeId, corners: bool) {
+        if corners {
+            self.set_corner_radii(id, true);
+        }
+        if self.pixel_scale > 0. && bordered(&self.node(id).kind) {
+            self.round_appended(id);
+        }
+    }
+    /// A box just appended, its border on device pixels at the pixel scale
+    /// (`device_border`).
+    fn round_appended(&mut self, id: NodeId) {
+        let mut kind = std::mem::replace(
+            &mut self.node_mut(id).kind,
+            NodeKind::Container(Layout::Overlay),
+        );
+        if let NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } = &mut kind {
+            self.device_border(id, quad);
+        }
+        self.node_mut(id).kind = kind;
+    }
+    /// `set_kind` but for the boxes with corners of their own it keeps
+    /// (`set_kind_known`).
+    #[inline(never)]
+    fn set_node_kind(&mut self, id: NodeId, kind: NodeKind) {
         if self.node(id).kind == kind {
             return;
+        }
+        if let (NodeKind::Text { .. }, NodeKind::Text { .. }) = (&self.node(id).kind, &kind) {
+            return self.set_text_over_text(id, kind);
         }
         // Renderer caches are keyed by node and kind; only a different kind or
         // a replaced texture-backed resource can leave one stale. Text and
@@ -8373,6 +9230,78 @@ impl Scene {
             self.invalidate_layout(id);
         }
     }
+    /// `set_node_kind` of a text for another (an unequal one): what it does
+    /// for them, its text compared once for the layout and the colour it
+    /// asks, where each asked it again.
+    #[inline(never)]
+    fn set_text_over_text(&mut self, id: NodeId, kind: NodeKind) {
+        let (
+            NodeKind::Text {
+                text: a,
+                font_size: x,
+                ..
+            },
+            NodeKind::Text {
+                text: b,
+                font_size: y,
+                ..
+            },
+        ) = (&self.node(id).kind, &kind)
+        else {
+            unreachable!("a text for a text");
+        };
+        // The same text at its size: its colour alone changed, its layout
+        // not (`paints_only`).
+        let same = x == y && a == b;
+        self.damage_subtree(id);
+        let node = self.node_mut(id);
+        node.kind = kind;
+        node.boxed &= !HIT_INSIDE;
+        self.invalidate(id, if same { PAINT | PAINT_ONLY } else { PAINT });
+        if !same {
+            self.invalidate_layout(id);
+        }
+    }
+    /// `set_node_kind` for a text (`set_text_kind`): while a renderer reads
+    /// them (`text_recolors`), its colour change is noted
+    /// (`set_node_kind_noting`). Until one does, a flag's test.
+    #[inline]
+    fn set_node_kind_noted(&mut self, id: NodeId, kind: NodeKind) {
+        if self.recolors_read.get() {
+            self.set_node_kind_noting(id, kind);
+        } else {
+            self.set_node_kind(id, kind);
+        }
+    }
+    /// `set_node_kind_noted` while a renderer reads text recolours.
+    #[inline(never)]
+    fn set_node_kind_noting(&mut self, id: NodeId, kind: NodeKind) {
+        let recolor = self.recolors(id, &kind);
+        self.set_node_kind(id, kind);
+        if recolor {
+            self.note_text_recolor(id);
+        }
+    }
+    /// `set_kind` of a text while a renderer reads text recolours.
+    #[inline(never)]
+    fn set_kind_noting(&mut self, id: NodeId, kind: NodeKind) {
+        let recolor = self.recolors(id, &kind);
+        self.set_kind_known(id, kind, false);
+        if recolor {
+            self.note_text_recolor(id);
+        }
+    }
+    /// Whether `kind` is `id`'s text in another colour: the same text at
+    /// the same size (`paints_only`).
+    fn recolors(&self, id: NodeId, kind: &NodeKind) -> bool {
+        matches!(
+            (&self.node(id).kind, kind),
+            (
+                NodeKind::Text { text: a, color: c, font_size: x },
+                NodeKind::Text { text: b, color: d, font_size: y },
+            ) if c != d && x == y && a == b
+        )
+    }
     /// `set_kind` for a text node becoming another text (a canvas's line,
     /// `CanvasLabels::show`), damaged under its parent's `context`, which a
     /// run of its siblings changed one after another shares: worked out by
@@ -8390,7 +9319,7 @@ impl Scene {
     pub(crate) fn set_text_kind_sharing(
         &mut self,
         id: NodeId,
-        text: Arc<str>,
+        text: crate::TextStr,
         color: Color,
         font_size: f32,
         context: &mut Option<DamageContext>,
@@ -8436,6 +9365,9 @@ impl Scene {
         self.invalidate(id, if same_box { PAINT | PAINT_ONLY } else { PAINT });
         if !same_box {
             self.invalidate_layout(id);
+        } else if self.recolors_read.get() {
+            // Its colour alone changed, as `set_kind` notes.
+            self.note_text_recolor(id);
         }
     }
     /// Show `image`, a GPU view's next frame (`crate::gpu_view`), where `id`
@@ -8477,15 +9409,62 @@ impl Scene {
         node.kind = NodeKind::Image(image);
         crate::gpu_view::count_plane_frame();
     }
+    /// Room for `count` more children of `parent`, as many as mounting is
+    /// about to append (`compose::mount_element`): one allocation of the
+    /// size they take, not one each time the list doubles. A list that will
+    /// be long grows as ever, so that its outgrowing is seen (`append_as`).
+    /// No more than the first room (`FIRST_CHILD_ROOM`), it takes none.
+    pub(crate) fn reserve_children(&mut self, parent: NodeId, count: usize) {
+        let held = self.node_mut(parent);
+        let children = held.children.get_mut();
+        if count > FIRST_CHILD_ROOM && children.len() + count < COLUMN_KEPT_FROM {
+            // Room taken before its first child: `append_as` won't grow it.
+            let first = children.capacity() == 0;
+            children.reserve_exact(count);
+            if first && translucent_bits(held.effects.opacity) {
+                self.child_added(parent);
+            }
+        }
+    }
+    /// Room for `nodes` more nodes made together (a long list's rows), past
+    /// the freed slots they take first: the slots grow once, rather than
+    /// doubling as they come and moving every node each time.
+    pub(crate) fn reserve_nodes(&mut self, nodes: usize) {
+        let more = nodes.saturating_sub(self.free.len());
+        if more > 0 {
+            self.slots.reserve(more);
+        }
+    }
     /// Append a node of `kind` with `style` as `parent`'s last child.
+    #[inline]
     pub fn append(&mut self, parent: NodeId, kind: NodeKind, style: Style) -> NodeId {
+        // Asked where the kind is made: of a container or a text, nothing.
+        let corners = per_corner(&kind);
+        let id = self.append_node(parent, kind, style);
+        // Its corners, and its border on device pixels with a pixel scale
+        // set (`kinds_watched`).
+        if corners || self.kinds_watched {
+            self.appended_watched(id, corners);
+        }
+        id
+    }
+    /// `append` but for the radii it keeps (`set_corner_radii`).
+    #[inline(never)]
+    fn append_node(&mut self, parent: NodeId, kind: NodeKind, style: Style) -> NodeId {
         self.append_as::<false>(parent, kind, style)
     }
     /// `append` into `parent`, a box of a fixed size (a canvas's labels'
     /// group): what it holds changes neither its size nor its place, so the
     /// walk stops at it (`invalidate_children_layout`).
     pub(crate) fn append_held(&mut self, parent: NodeId, kind: NodeKind, style: Style) -> NodeId {
-        self.append_as::<true>(parent, kind, style)
+        let corners = per_corner(&kind);
+        let id = self.append_as::<true>(parent, kind, style);
+        // Its corners, and its border on device pixels with a pixel scale
+        // set (`kinds_watched`).
+        if corners || self.kinds_watched {
+            self.appended_watched(id, corners);
+        }
+        id
     }
     #[inline(always)]
     fn append_as<const HELD: bool>(
@@ -8495,26 +9474,26 @@ impl Scene {
         mut style: Style,
     ) -> NodeId {
         self.content_revision = self.content_revision.wrapping_add(1);
-        if let Some(options) = &style.layout_options {
-            let normalized = (**options).normalized();
-            if normalized != **options {
-                style.layout_options = Some(Arc::new(normalized));
-            }
+        if let Some(options) = &style.layout_options
+            && !options.is_normalized()
+        {
+            style.layout_options = Some(Arc::new((**options).normalized()));
         }
-        self.node(parent);
+        // It runs as its parent does until it says otherwise (and the
+        // parent must be live).
+        let rtl = self.node(parent).rtl;
         self.relative_count += usize::from(style.relative);
         let overflow_fade = style.fade_overflow;
-        // It runs as its parent does until it says otherwise.
-        let rtl = self.node(parent).rtl;
         let way = Way {
             own: rtl,
             parent: rtl,
         };
         let given = (!laid_out_as_given(&style, way)).then(|| style.clone());
-        let style = match given {
-            Some(_) => laid_out_style(style, way),
-            None => style,
-        };
+        // Reassigned only when it changes: a `match` taking it back moved
+        // every node's style once more.
+        if given.is_some() {
+            style = laid_out_style(style, way);
+        }
         let node = Node {
             cursor: None,
             parent: Some(parent),
@@ -8574,7 +9553,8 @@ impl Scene {
                 generation: self.new_slot_generation,
             }
         };
-        let siblings = self.node_mut(parent).children.get_mut();
+        let held = self.node_mut(parent);
+        let siblings = held.children.get_mut();
         // On the test `push` makes anyway, and no other where there is room: a
         // long list outgrowing it, which it only does as it doubles. (A short
         // one outgrows it often: every list's first child.) Three pushes, each
@@ -8585,7 +9565,15 @@ impl Scene {
                 self.children_outgrown(parent);
                 self.node_mut(parent).children.get_mut().push(id);
             } else {
+                // A first child (a list empty and never grown, as a leaf's
+                // is) goes this way: its parent may be translucent, and
+                // was looked at for nothing (`opacity_at_an_end`). Its
+                // opacity read past the push, on this way alone.
+                let first = siblings.is_empty();
                 siblings.push(id);
+                if first && translucent_bits(held.effects.opacity) {
+                    self.child_added(parent);
+                }
             }
         } else {
             siblings.push(id);
@@ -8613,6 +9601,74 @@ impl Scene {
     pub(crate) fn remove_held(&mut self, id: NodeId) {
         self.remove_as::<false, true>(id, 0);
     }
+    /// Take `id` and its subtree out of the tree, keeping them: damaged where
+    /// they painted, and with no parent until [`Scene::attach`] gives them
+    /// one (`compose::portable`, a subtree moved rather than built again).
+    /// Nothing reaches a detached subtree; panics for the root.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn detach(&mut self, id: NodeId) {
+        self.settle_children();
+        self.content_revision = self.content_revision.wrapping_add(1);
+        assert_ne!(id, self.root, "cannot detach scene root");
+        self.damage_subtree(id);
+        let parent = self.node(id).parent.unwrap();
+        self.finish_pending_children();
+        self.node_mut(parent)
+            .children
+            .get_mut()
+            .retain(|child| *child != id);
+        self.node_mut(id).parent = None;
+        self.invalidate_layout(parent);
+        if self.kept_any.get() {
+            self.children_moved(parent);
+        }
+        self.children_changed(parent);
+    }
+    /// Give `id`, a subtree [`Scene::detach`] took out, `parent` as its last
+    /// child: laid out and painted again there.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn attach(&mut self, id: NodeId, parent: NodeId) {
+        self.settle_children();
+        self.finish_pending_children();
+        self.content_revision = self.content_revision.wrapping_add(1);
+        debug_assert!(self.node(id).parent.is_none(), "attach of an attached node");
+        self.node_mut(id).parent = Some(parent);
+        self.node_mut(parent).children.get_mut().push(id);
+        self.mark_subtree_moved(id);
+        self.invalidate_layout(parent);
+        self.children_changed(parent);
+    }
+    /// Whether `id` is live and reached from the root, not in a subtree
+    /// [`Scene::detach`] took out.
+    pub(crate) fn attached(&self, id: NodeId) -> bool {
+        let mut at = id;
+        while self.contains(at) {
+            if at == self.root {
+                return true;
+            }
+            match self.node(at).parent {
+                Some(parent) => at = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+    /// Every node of `id`'s subtree laid out and painted again, as nodes new
+    /// to their place are (`attach`).
+    fn mark_subtree_moved(&mut self, id: NodeId) {
+        let mut stack = vec![id];
+        while let Some(at) = stack.pop() {
+            let node = self.node_mut(at);
+            node.dirty |= LAYOUT | PAINT;
+            node.arrange_dirty = true;
+            node.ink.set(None);
+            node.bounds_valid.set(0);
+            self.dirty.push(at);
+            stack.extend_from_slice(self.children(at));
+        }
+    }
     /// `append_held`, for a caller off the hot path (a canvas's text cut
     /// by a clip or wrapped): `append_held` keeps its one caller, a
     /// canvas's plain line, and is inlined there.
@@ -8624,7 +9680,14 @@ impl Scene {
         kind: NodeKind,
         style: Style,
     ) -> NodeId {
-        self.append_as::<true>(parent, kind, style)
+        let corners = per_corner(&kind);
+        let id = self.append_as::<true>(parent, kind, style);
+        // Its corners, and its border on device pixels with a pixel scale
+        // set (`kinds_watched`).
+        if corners || self.kinds_watched {
+            self.appended_watched(id, corners);
+        }
+        id
     }
     /// `remove_held`, for a caller off the hot path, as `append_held_aside`.
     #[cold]
@@ -8859,7 +9922,7 @@ impl Scene {
         self.cursor_styles -= usize::from(node.cursor.is_some());
         self.relative_count -= usize::from(node.style.relative);
         if node.isolated {
-            self.isolation_count -= 1;
+            self.recount(node.isolation(), Isolation::None);
         }
         if node.special.any() {
             if node.contents() {
@@ -8973,7 +10036,12 @@ impl Scene {
     }
     /// Change a text node's text. Panics if `id` isn't a text node.
     pub fn set_text(&mut self, id: NodeId, value: impl Into<Arc<str>>) {
-        let value = value.into();
+        self.set_text_str(id, value.into().into());
+    }
+    /// [`Scene::set_text`] of text as a node holds it.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_text_str(&mut self, id: NodeId, value: crate::TextStr) {
         let node = self.node(id);
         let NodeKind::Text { text, .. } = &node.kind else {
             panic!("set_text requires a text node")
@@ -9005,7 +10073,7 @@ impl Scene {
     /// lays out again, its new size kept for layout to find.
     #[cold]
     #[inline(never)]
-    fn set_text_same_length(&mut self, id: NodeId, value: Arc<str>) {
+    fn set_text_same_length(&mut self, id: NodeId, value: crate::TextStr) {
         let measured = self.unwrapped_resize(id, &value);
         self.damage_subtree(id);
         let node = self.node_mut(id);
@@ -9032,7 +10100,7 @@ impl Scene {
     /// relayout. `None`: it wraps, or was never measured.
     #[cold]
     #[inline(never)]
-    fn unwrapped_resize(&self, id: NodeId, text: &Arc<str>) -> Option<(bool, (f32, f32))> {
+    fn unwrapped_resize(&self, id: NodeId, text: &crate::TextStr) -> Option<(bool, (f32, f32))> {
         let node = self.node(id);
         let style = &node.style;
         if style.text_wrap || style.text_options != Default::default() {
@@ -9143,14 +10211,25 @@ impl Scene {
                 || cold.image_rendering.contains_key(&id)
                 || cold.image_slices.contains_key(&id)
                 || cold.outline_styles.contains_key(&id)
+                || cold.corner_curves.contains_key(&id)
+                || cold.corner_radii.contains_key(&id)
                 || cold.outline_inners.contains_key(&id)
                 || cold.contained.contains_key(&id)
                 || cold.mask_gradients.contains_key(&id)
                 || cold.text_gradients.contains_key(&id)
                 || cold.languages.contains_key(&id)
                 || cold.drop_shadows.contains_key(&id)
-        }) || self.has_own_text_shadows(id);
+                || cold.authored_borders.contains_key(&id)
+        }) || self.has_own_text_shadows(id)
+            || self.holds_drawing(id);
         self.set_special(id, COLD, cold);
+    }
+    /// Whether replaced box `id` holds its own drawing (`set_drawing`),
+    /// which keeps its `COLD` bit for `measure_drawn_box`.
+    fn holds_drawing(&self, id: NodeId) -> bool {
+        self.children_raw(self.tree_node(id))
+            .iter()
+            .any(|child| self.tree_node(*child).boxed & DRAWING != 0)
     }
     /// Paint and hit `id` by `z` among its siblings, higher over lower, equal
     /// in document order (0: as written). Only among its siblings: it doesn't
@@ -9262,10 +10341,6 @@ impl Scene {
     pub fn numeric_step(&self, id: NodeId) -> Option<f64> {
         self.cold.as_ref()?.steps.get(&id).copied()
     }
-    /// Whether any node says a language (`set_language`).
-    fn has_languages(&self) -> bool {
-        self.languages
-    }
     /// `features`, a text's of node `id`, with the language its text is in:
     /// their own where they say one (a span's `lang`), else the nearest of
     /// `id` and its ancestors' (`set_language`), marked inherited to be
@@ -9287,37 +10362,57 @@ impl Scene {
         });
         features.with_inherited_han(han)
     }
-    /// `rich`, paragraph `id`'s, its runs taking the language their text is
-    /// in (`language_features`), where any node says one. (Runs as a
-    /// paragraph builds them carry no inherited language: one a language
-    /// gave is taken away with it, `retake_languages`.)
+    /// `rich`, paragraph `id`'s, its runs' fonts adjusted as a text's are
+    /// (`set_font_adjusted`): taking the language their text is in
+    /// (`language_features`), where any node says one, and a normal line the
+    /// pixel scale's (`LineHeight::normal_at`). (Runs as a paragraph builds
+    /// them carry neither: what a language or a scale gave is taken away
+    /// with it, `retake_languages`, `set_pixel_scale`.)
     pub(crate) fn rich_with_languages(
         &self,
         id: NodeId,
         rich: std::sync::Arc<crate::rich_text::RichText>,
     ) -> std::sync::Arc<crate::rich_text::RichText> {
-        if !self.has_languages() {
+        if !self.adjusts_fonts {
             return rich;
         }
-        self.relayered(id, &rich).map_or(rich, std::sync::Arc::new)
+        self.relayered(id, &rich, self.languages)
+            .map_or(rich, std::sync::Arc::new)
     }
-    /// `rich` with its runs' languages taken again, if any changed.
+    /// `rich` with its runs' fonts adjusted again (`rich_with_languages`),
+    /// if any changed: their languages taken again where `languages` (in a
+    /// scene that says one, or after one changed: what it gave is taken
+    /// away).
     #[cold]
     #[inline(never)]
     fn relayered(
         &self,
         id: NodeId,
         rich: &crate::rich_text::RichText,
+        languages: bool,
     ) -> Option<crate::rich_text::RichText> {
+        let line = crate::text_layout::LineHeight::normal_at(self.pixel_scale);
         let mut changed = false;
         let runs: Vec<_> = rich
             .runs()
             .iter()
             .map(|run| {
-                let features = self.language_features(id, &run.font.features);
-                changed |= features != run.font.features;
                 let mut run = run.clone();
-                run.font.features = features;
+                if languages {
+                    let features = self.language_features(id, &run.font.features);
+                    changed |= features != run.font.features;
+                    run.font.features = features;
+                }
+                if run.font.line_height.is_normal() {
+                    changed |= run.font.line_height != line;
+                    run.font.line_height = line;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let device = crate::text_layout::DeviceScale::of(self.pixel_scale);
+                    changed |= run.font.device_scale != device;
+                    run.font.device_scale = device;
+                }
                 run
             })
             .collect();
@@ -9346,7 +10441,7 @@ impl Scene {
                     }
                 }
                 NodeKind::RichText { text } => {
-                    if let Some(rich) = self.relayered(node, text) {
+                    if let Some(rich) = self.relayered(node, text, true) {
                         self.set_kind(
                             node,
                             NodeKind::RichText {
@@ -9377,6 +10472,7 @@ impl Scene {
         };
         maps.language_revision += 1;
         self.languages = !maps.languages.is_empty();
+        self.adjusts_fonts = self.languages || rounds_lines(self.pixel_scale);
         self.sync_cold(id);
         self.retake_languages(id);
     }
@@ -9433,7 +10529,7 @@ impl Scene {
             * match align {
                 TextAlign::Center => 0.5,
                 TextAlign::Right | TextAlign::End => 1.,
-                TextAlign::Start | TextAlign::Left => 0.,
+                TextAlign::Start | TextAlign::Left | TextAlign::Justify => 0.,
             };
         (wrap, inset)
     }
@@ -9541,15 +10637,16 @@ impl Scene {
                 text, font_size, ..
             } => {
                 if node.style.text_options != Default::default() {
-                    let runs = if text.is_empty() {
-                        Vec::new()
+                    // The runs' room made once, in place: a `Vec` was copied.
+                    let runs: Arc<[crate::rich_text::TextRun]> = if text.is_empty() {
+                        Arc::from([])
                     } else {
-                        vec![crate::rich_text::TextRun {
+                        Arc::from([crate::rich_text::TextRun {
                             range: 0..text.len(),
                             font: node.font.clone(),
                             font_size: *font_size,
                             ..Default::default()
-                        }]
+                        }])
                     };
                     let rich = crate::rich_text::RichText::new(text.clone(), runs)
                         .unwrap()
@@ -9618,29 +10715,75 @@ impl Scene {
             .as_ref()
             .is_some_and(|cold| !cold.size_calcs.is_empty())
     }
-    /// Gradient masks' images (`set_mask_gradient`) and gradient text's
-    /// (`set_text_gradient`) made again for nodes laid out at another size
-    /// since: the gradient is the box's.
+    /// A clip path's mask (`set_clip_path`) for node `id`, `size` points at
+    /// `scale`: its shape against the box's borders, padding and corners.
+    /// Where none is kept, a mask of nothing, not none.
+    fn clip_mask(
+        &self,
+        id: NodeId,
+        clip: &crate::decoration::CssClipPath,
+        size: (f32, f32),
+        scale: f32,
+    ) -> Option<ImageMask> {
+        let (borders, corners) = match &self.node(id).kind {
+            NodeKind::Quad(q) | NodeKind::Panel { quad: q, .. } => (
+                q.border_sides(),
+                q.decoration
+                    .as_ref()
+                    .and_then(|d| d.corners)
+                    .unwrap_or(crate::decoration::Corners::all(q.radius)),
+            ),
+            _ => (Insets::default(), crate::decoration::Corners::all(0.)),
+        };
+        let padding = self.padding(id);
+        let mask = clip.mask(size, borders, padding, corners, scale);
+        mask.or_else(|| {
+            let image = crate::image::ImageData::new(1, 1, vec![0; 4]).ok()?;
+            Some(ImageMask {
+                image: Arc::new(image),
+                offset: (0., 0.),
+                size: (1., 1.),
+            })
+        })
+    }
+    /// Gradient masks' images (`set_mask_gradient`) and clip paths'
+    /// (`set_clip_path`), and gradient text's (`set_text_gradient`), made
+    /// again for nodes laid out at another size since (a clip's, at another
+    /// scale too): the gradient is the box's.
     #[cold]
     #[inline(never)]
     fn place_mask_gradients(&mut self) {
         let Some(maps) = &mut self.cold else { return };
         let mut masks = std::mem::take(&mut maps.mask_gradients);
-        for (id, (gradient, made)) in &mut masks {
+        let scale = if self.pixel_scale > 0. {
+            self.pixel_scale
+        } else {
+            1.
+        };
+        for (id, (of, made)) in &mut masks {
             if !self.contains(*id) {
                 continue;
             }
             let bounds = self.world_bounds(*id);
             let size = (bounds.width, bounds.height);
-            if *made == size {
+            let key = match of {
+                MadeMask::Gradient(_) => (size.0, size.1, 0.),
+                MadeMask::Clip(_) => (size.0, size.1, scale),
+            };
+            if *made == key {
                 continue;
             }
-            *made = size;
-            let mask = gradient.image(size.0, size.1).map(|image| ImageMask {
-                image: Arc::new(image),
-                offset: (0., 0.),
-                size,
-            });
+            *made = key;
+            let mask = match of {
+                MadeMask::Gradient(gradient) => {
+                    gradient.image(size.0, size.1).map(|image| ImageMask {
+                        image: Arc::new(image),
+                        offset: (0., 0.),
+                        size,
+                    })
+                }
+                MadeMask::Clip(clip) => self.clip_mask(*id, clip, size, scale),
+            };
             self.set_mask(*id, mask);
         }
         if let Some(maps) = &mut self.cold {
@@ -9754,7 +10897,9 @@ impl Scene {
         }
     }
     /// How far below its place `id` holds to stay `top` below its scroll
-    /// view's top, its box staying inside its parent's content box.
+    /// view's top, inside the view's padding (which scrolls with its
+    /// content, as Chrome holds it inside a scroll container's), its box
+    /// staying inside its parent's content box.
     fn sticky_offset(&self, id: NodeId, top: f32) -> f32 {
         let Some(content) = self.ancestors(id).find(|node| self.node(*node).scroll_copy) else {
             return 0.;
@@ -9771,7 +10916,13 @@ impl Scene {
         let room = inside.y + inside.height - padding - own.y - own.height - style.margin.bottom;
         let scrolled = -self.node(content).transform.y;
         let natural = own.y - self.node(content).bounds.y;
-        (scrolled + top - natural).min(room).max(0.)
+        let content_style = self.style(content);
+        let inside_padding = content_style
+            .padding_edges
+            .map_or(content_style.padding, |edges| edges.top);
+        (scrolled + top + inside_padding - natural)
+            .min(room)
+            .max(0.)
     }
     /// `id`'s `z` (0 unless raised).
     pub fn z(&self, id: NodeId) -> i32 {
@@ -9820,6 +10971,40 @@ impl Scene {
         }
         self.sync_cold(parent);
     }
+    /// Whether box `id` has radii of its own per corner, kept for
+    /// `has_corner_radii`.
+    #[cold]
+    #[inline(never)]
+    fn set_corner_radii(&mut self, id: NodeId, has: bool) {
+        let maps = self.cold.get_or_insert_default();
+        match has {
+            true => {
+                if maps.corner_radii.insert(id, PerCorner).is_none() {
+                    self.corner_boxes += 1;
+                }
+            }
+            false => {
+                if maps.corner_radii.remove(&id).is_some() {
+                    self.corner_boxes -= 1;
+                }
+            }
+        }
+        self.watch_kinds();
+        self.sync_cold(id);
+    }
+    /// Whether any box has corners of its own: radii per corner (a
+    /// decoration's `corners`), which alone can reach past a box's middle,
+    /// or rounded with a style's border width per side (where two differ,
+    /// its inner corners are ellipses). A renderer asks the others nothing.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn has_corner_radii(&self) -> bool {
+        debug_assert_eq!(
+            self.corner_boxes as usize,
+            self.cold.as_ref().map_or(0, |cold| cold.corner_radii.len())
+        );
+        self.corner_boxes != 0
+    }
     /// `id` gone: what the side maps held of it.
     #[cold]
     #[inline(never)]
@@ -9842,6 +11027,13 @@ impl Scene {
             maps.image_rendering.remove(&id);
             maps.image_slices.remove(&id);
             maps.outline_styles.remove(&id);
+            maps.corner_curves.remove(&id);
+            maps.authored_borders.remove(&id);
+            if maps.corner_radii.remove(&id).is_some() {
+                self.corner_boxes -= 1;
+                // (`watch_kinds`, beside the maps borrowed.)
+                self.kinds_watched = self.corner_boxes != 0 || self.pixel_scale > 0.;
+            }
             maps.outline_inners.remove(&id);
             maps.steps.remove(&id);
             maps.contained.remove(&id);
@@ -9850,6 +11042,7 @@ impl Scene {
             if maps.languages.remove(&id).is_some() {
                 maps.language_revision += 1;
                 self.languages = !maps.languages.is_empty();
+                self.adjusts_fonts = self.languages || rounds_lines(self.pixel_scale);
             }
             if maps.drop_shadows.remove(&id).is_some() {
                 self.filtered.set(self.filtered.get() - 1);
@@ -10201,11 +11394,9 @@ impl Scene {
                     .layout_options
                     .as_ref()
                     .is_some_and(|old| Arc::ptr_eq(old, options))
+                && !options.is_normalized()
             {
-                let normalized = (**options).normalized();
-                if normalized != **options {
-                    style.layout_options = Some(Arc::new(normalized));
-                }
+                style.layout_options = Some(Arc::new((**options).normalized()));
             }
             let special = self.node(id).special;
             if self.contents_count > 0 && special.any() && special.laid_out() {
@@ -10404,10 +11595,21 @@ impl Scene {
             && self.children_raw(self.node(id)).is_empty();
         #[cfg(test)]
         let leaf = leaf && !self.leaf_moves_off;
-        match leaf {
-            true => self.damage_moved_leaf(id, from, to, &mut context),
-            false => self.damage_subtree_with(id, &mut context),
-        }
+        // A long list of children (a column moving behind a clip) has its
+        // rows in view walked (`damage_column_with`): looked for off a
+        // leaf's path, which most moves take.
+        let column = match leaf {
+            true => {
+                self.damage_moved_leaf(id, from, to, &mut context);
+                false
+            }
+            false => {
+                // `id`, looked up above: `tree_node`.
+                let column = self.children_raw(self.tree_node(id)).len() >= SEARCHED_CHILDREN;
+                self.damage_moved_subtree(id, column, &mut context);
+                column
+            }
+        };
         self.move_context = None;
         self.node_mut(id).transform = to;
         if leaf {
@@ -10416,7 +11618,7 @@ impl Scene {
             self.unmoved = self.unmoved.wrapping_add(1);
         } else {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
-            self.damage_subtree_with(id, &mut context);
+            self.damage_moved_subtree(id, column, &mut context);
         }
         self.invalidate(id, COMPOSITE);
         // Moving a child (and marking it and its ancestors to repaint)
@@ -10597,14 +11799,16 @@ impl Scene {
         if self.node(id).effects == effects {
             return;
         }
-        if (self.node(id).effects.opacity <= 0.) != (effects.opacity <= 0.) {
-            self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        // Shown or hidden, translucent or not: only where either is at an end.
+        let old = self.node(id).effects.opacity;
+        if either_at_an_end(old, effects.opacity) {
+            self.opacity_at_an_end(id, old, effects.opacity);
         }
-        let old_blur = self.node(id).effects.blur_radius > 0.0;
-        if !old_blur && effects.blur_radius > 0.0 {
+        let old_blur = blurs(self.node(id).effects.blur_radius);
+        if !old_blur && blurs(effects.blur_radius) {
             self.blur_nodes.push(id);
         }
-        if old_blur && effects.blur_radius == 0.0 {
+        if old_blur && !blurs(effects.blur_radius) {
             self.blur_nodes.retain(|entry| *entry != id);
         }
         // A content blur's spread damages under the old effects, then the new.
@@ -10682,19 +11886,362 @@ impl Scene {
         self.invalidate(id, COMPOSITE);
         self.keep_context(parent, context);
     }
+    /// `id`'s opacity is to be `opacity` from `old`, either at an end, 0
+    /// or 1 (`at_an_end`): shown or hidden, its geometry changes;
+    /// translucent or no longer, it is noted for the next flush to look at
+    /// (`settle_opacities`). Stores alone: a call here, however rare, cost
+    /// every write around it reloads and spills.
+    #[inline(always)]
+    fn opacity_at_an_end(&mut self, id: NodeId, old: f32, opacity: f32) {
+        if (old <= 0.) != (opacity <= 0.) {
+            self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        }
+        // A node that never held anything has nothing to overlap: a child
+        // appended looks at it (`child_added`).
+        if translucent(old) != translucent(opacity) && !never_held(self.node(id)) {
+            self.ended[self.ended_count % ENDED] = id;
+            self.ended_count += 1;
+            self.grouping = true;
+        }
+    }
+    /// As a flush starts, each node whose opacity came to or left an end
+    /// since the last (`opacity_at_an_end`) is translucent or not as its
+    /// opacity is now (`translucent_changed`). Past `ENDED` of them, every
+    /// changed node is looked at: each such write changed it.
+    #[inline(never)]
+    fn settle_opacities(&mut self) {
+        let count = std::mem::take(&mut self.ended_count);
+        if count <= ENDED {
+            let ended = self.ended;
+            for &id in &ended[..count] {
+                self.settle_opacity(id);
+            }
+            return;
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        for &id in &dirty {
+            self.settle_opacity(id);
+        }
+        // Those it ungrouped were invalidated meanwhile.
+        let added = std::mem::replace(&mut self.dirty, dirty);
+        self.dirty.extend(added);
+    }
+    fn settle_opacity(&mut self, id: NodeId) {
+        if self.contains(id) {
+            let translucent = translucent(self.node(id).effects.opacity);
+            self.translucent_changed(id, translucent);
+        }
+    }
+    /// `id` is translucent (`translucent`) or opaque or invisible, as a
+    /// flush starts: turned translucent, it is looked at for overlap
+    /// (`regroup`); no longer, a group it made for its opacity goes, the
+    /// same pixels without it.
+    #[cold]
+    #[inline(never)]
+    fn translucent_changed(&mut self, id: NodeId, translucent: bool) {
+        // The root paints as no layer of its own.
+        if id == self.root {
+            return;
+        }
+        let node = self.node(id);
+        let was = node.isolation();
+        let now = match (was, translucent) {
+            // Holding nothing, nothing overlaps (`child_added`).
+            (Isolation::None, true) if never_held(node) => return,
+            (Isolation::None, true) => Isolation::Queued,
+            (Isolation::Watched | Isolation::Queued | Isolation::Grouped, false) => Isolation::None,
+            _ => return,
+        };
+        // (None of these is counted: `recount`.)
+        self.node_mut(id).set_isolation(now);
+        match (was, now) {
+            (_, Isolation::Queued) => self.regroup.push(id),
+            (Isolation::Grouped, _) => self.invalidate(id, PAINT),
+            _ => {}
+        }
+    }
+    /// A first child was appended to translucent `parent`, which held
+    /// nothing so was looked at for nothing: it is looked at for overlap as
+    /// the next flush starts.
+    #[cold]
+    #[inline(never)]
+    fn child_added(&mut self, parent: NodeId) {
+        if parent != self.root && self.node(parent).isolation() == Isolation::None {
+            self.node_mut(parent).set_isolation(Isolation::Queued);
+            self.regroup.push(parent);
+            self.grouping = true;
+        }
+    }
+    /// Looks again at each translucent node something inside changed under
+    /// (`Isolation::Queued`), its layout done: a group where what it paints
+    /// overlaps, each part taking its opacity where nothing does. A group
+    /// stays one until it is opaque (or invisible) again: either paints it right, and a
+    /// layer coming and going as its parts move would repaint it each time.
+    #[inline(never)]
+    fn regroup(&mut self) {
+        let mut stack = std::mem::take(&mut self.overlap_stack);
+        let mut inks = std::mem::take(&mut self.overlap_inks);
+        while let Some(id) = self.regroup.pop() {
+            if !self.contains(id) || self.node(id).isolation() != Isolation::Queued {
+                continue;
+            }
+            if never_held(self.node(id)) {
+                // It holds nothing, as it never has: a first child queues it.
+                self.node_mut(id).set_isolation(Isolation::None);
+            } else if self.overlaps_within(id, &mut stack, &mut inks) {
+                self.damage_subtree(id);
+                self.node_mut(id).set_isolation(Isolation::Grouped);
+                self.grouped.push(id);
+                self.invalidate(id, PAINT);
+                // Past `mark_groups`: layers holding it repaint now.
+                self.mark_layers_above(id);
+            } else {
+                self.node_mut(id).set_isolation(Isolation::Watched);
+                let own = self.own_overlap_ink(id);
+                let bounds = self.node(id).bounds;
+                self.watched.push((id, own, bounds));
+            }
+        }
+        self.overlap_stack = stack;
+        self.overlap_inks = inks;
+    }
+    /// `id` became a group as a flush starts, after `mark_groups`: each
+    /// layer holding it (isolated, grouped or promoted) paints it anew.
+    fn mark_layers_above(&mut self, id: NodeId) {
+        let mut current = self.node(id).parent;
+        while let Some(at) = current {
+            let node = self.node_mut(at);
+            if node.isolated || node.promoted {
+                node.layer_revision = node.layer_revision.wrapping_add(1);
+            }
+            current = node.parent;
+        }
+    }
+    /// What `id` paints of its own, as the look for overlap takes it
+    /// (`overlaps_within`), and as a watched node's is compared
+    /// (`still_watched`): a box filling nothing paints none (a clear box
+    /// filled where it is then changes it), and, as `ink` takes them, a
+    /// box's own paint (its shadows) isn't cut by its clip, a text's is.
+    fn own_overlap_ink(&self, id: NodeId) -> Option<Rect> {
+        let node = self.node(id);
+        match &node.kind {
+            NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } if quad.paints_nothing() => None,
+            NodeKind::Quad(_) | NodeKind::Panel { .. } => self.own_ink_apart(id),
+            _ => self
+                .own_ink_apart(id)
+                .and_then(|ink| clipped_bounds(Some(ink), node.bounds, &node.style)),
+        }
+    }
+    /// Whether anything `id` paints overlaps anything else it paints, as far
+    /// as their inks tell: its own box against each child's ink, the
+    /// children's against each other's, and so on down; a layer inside it
+    /// paints as one. Inks are bounds, so overlap may be found where shapes
+    /// only come near: a group then, which paints them right all the same.
+    /// A blended node in it (`set_blend`) is overlap too: it mixes with what
+    /// the group holds, not with what lies under `id`.
+    fn overlaps_within(&self, id: NodeId, stack: &mut Vec<NodeId>, inks: &mut Vec<Rect>) -> bool {
+        stack.clear();
+        stack.push(id);
+        while let Some(at) = stack.pop() {
+            let node = self.node(at);
+            let children = self.children_raw(node);
+            if children.is_empty() {
+                continue;
+            }
+            inks.clear();
+            inks.extend(self.own_overlap_ink(at));
+            for &child in children {
+                let Some(ink) = self
+                    .ink_alone(child)
+                    .and_then(|ink| clipped_bounds(Some(ink), node.bounds, &node.style))
+                else {
+                    continue;
+                };
+                inks.push(ink);
+                let held = self.tree_node(child);
+                // A blended node mixes with what the group holds under it,
+                // as CSS's opacity isolates: a group, or it would mix with
+                // what lies under the node.
+                if held.blend != BlendMode::Normal {
+                    return true;
+                }
+                if !(held.isolated || held.transformed() || held.effect_layer()) {
+                    stack.push(child);
+                }
+            }
+            if any_overlap(inks) {
+                return true;
+            }
+        }
+        false
+    }
+    /// As a flush starts, its layout done, each translucent node nothing
+    /// it painted overlapped (`Isolation::Watched`) is looked at again
+    /// (`regroup`) where something under it changed: a child's cached ink
+    /// cleared, as an invalidation walk clears it up from any change below
+    /// (the look worked each out), or its own ink other than it was. Its
+    /// own fade or move clears its own alone: no look. Its own cached ink
+    /// still there (as painting works it out), nothing under it or of it
+    /// changed: a walk up from any change clears it. Before anything in
+    /// the flush asks for inks again.
+    #[cold]
+    #[inline(never)]
+    fn rewatch(&mut self) {
+        let mut at = 0;
+        while let Some(&(id, _, bounds)) = self.watched.get(at) {
+            if self.watched_unchanged(id, bounds) || self.still_watched(at) {
+                at += 1;
+                continue;
+            }
+            self.watched.swap_remove(at);
+        }
+    }
+    /// Whether watched `id`, looked at in `bounds`, is still watched with
+    /// nothing under it or of it changed: its own cached ink still there (a
+    /// walk up from any change under it or of it clears it), or, laid out
+    /// again in place (which clears it too: a box nothing paints has it
+    /// cleared each flush and never asked for again), its children's inks
+    /// there and its own paint as it was. Looked at with no call.
+    #[inline(always)]
+    fn watched_unchanged(&self, id: NodeId, bounds: Rect) -> bool {
+        self.slots.get(id.index as usize).is_some_and(|slot| {
+            slot.generation == id.generation
+                && slot.node.as_ref().is_some_and(|node| {
+                    node.isolation() == Isolation::Watched
+                        && (node.bounds_valid.get() & INK_VALID != 0
+                            || node.dirty & (PAINT | PAINTED) == 0
+                                && same_box(node.bounds, bounds)
+                                && self.children_raw(node).iter().all(|&child| {
+                                    self.tree_node(child).bounds_valid.get() & INK_VALID != 0
+                                }))
+                })
+        })
+    }
+    /// `rewatch` for the watched node at `at` that `watched_unchanged`
+    /// can't tell is as it was: whether it stays watched, nothing under it
+    /// changed and its own ink as it was (its box kept for the next look);
+    /// queued for `regroup` if it changed.
+    #[cold]
+    #[inline(never)]
+    fn still_watched(&mut self, at: usize) -> bool {
+        let (id, own, _) = self.watched[at];
+        if !self.contains(id) || self.node(id).isolation() != Isolation::Watched {
+            return false;
+        }
+        let node = self.node(id);
+        let held = self
+            .children_raw(node)
+            .iter()
+            .all(|&child| self.tree_node(child).bounds_valid.get() & INK_VALID != 0);
+        if held && self.own_overlap_ink(id) == own {
+            self.watched[at].2 = self.node(id).bounds;
+            return true;
+        }
+        self.node_mut(id).set_isolation(Isolation::Queued);
+        self.regroup.push(id);
+        false
+    }
+    /// Moves `id`'s count from `from` to `to`: isolated nodes are counted
+    /// (`isolation_count`); watched and grouped ones have their lists.
+    #[inline(never)]
+    fn recount(&mut self, from: Isolation, to: Isolation) {
+        if from == Isolation::Isolated {
+            self.isolation_count -= 1;
+        }
+        if to == Isolation::Isolated {
+            self.isolation_count += 1;
+        }
+    }
+    /// As a flush starts, after `rewatch`: each group's layer changes
+    /// (`layer_revision`) where what it paints did, its own paint or place
+    /// (its marks), or anything under it, which clears a child's cached ink
+    /// as for `rewatch` (`groups_settled` works them out again, for the
+    /// next change to clear). A group isn't counted in `isolation_count`,
+    /// so an app whose only layers are groups keeps main's walks, marking
+    /// none.
+    #[inline(never)]
+    fn mark_groups(&mut self) {
+        let mut grouped = std::mem::take(&mut self.grouped);
+        grouped.retain(|&id| self.contains(id) && self.node(id).isolation() == Isolation::Grouped);
+        for &id in &grouped {
+            let node = self.node(id);
+            let changed = node.dirty & (LAYOUT | PAINT | PAINTED) != 0
+                || self
+                    .children_raw(node)
+                    .iter()
+                    .any(|&child| self.tree_node(child).bounds_valid.get() & INK_VALID == 0);
+            if changed {
+                let node = self.node_mut(id);
+                node.layer_revision = node.layer_revision.wrapping_add(1);
+            }
+        }
+        self.grouped = grouped;
+    }
+    /// What changed noted (`opacity_at_an_end`, `child_added`, `rewatch`,
+    /// `mark_groups`), as a flush starts, its layout done: before anything
+    /// asks for inks, which would hide what cleared them.
+    /// Whether anything is then left to settle (`groups_settled`): a node
+    /// queued, or a group. Watched nodes alone, nothing.
+    #[inline(never)]
+    fn groups_changed(&mut self) -> bool {
+        if self.ended_count != 0 {
+            self.settle_opacities();
+        }
+        // Nearly always all unchanged: looked at here with no call, so
+        // nothing is saved and restored around one.
+        if !self
+            .watched
+            .iter()
+            .all(|&(id, _, bounds)| self.watched_unchanged(id, bounds))
+        {
+            self.rewatch();
+        }
+        if !self.grouped.is_empty() {
+            self.mark_groups();
+            return true;
+        }
+        if !self.regroup.is_empty() {
+            return true;
+        }
+        self.grouping = !self.watched.is_empty();
+        false
+    }
+    /// After `groups_changed` and the drop shadows' inks: what's queued is
+    /// looked at (`regroup`), and each group's children's inks worked out
+    /// for the next change under it to clear.
+    #[inline(never)]
+    fn groups_settled(&mut self) {
+        if !self.regroup.is_empty() {
+            self.regroup();
+        }
+        for &id in &self.grouped {
+            let node = self.node(id);
+            for &child in self.children_raw(node) {
+                if self.tree_node(child).bounds_valid.get() & INK_VALID == 0 {
+                    self.ink_alone(child);
+                }
+            }
+        }
+        self.grouping = self.ended_count != 0
+            || !self.regroup.is_empty()
+            || !self.watched.is_empty()
+            || !self.grouped.is_empty();
+    }
     /// Bookkeeping before a node's effects change, ahead of its old damage.
     // Keep bookkeeping in each entry even when its application body is shared,
     // so the public setter does not gain calls from the style specialization.
     #[inline(always)]
     fn effects_changing(&mut self, id: NodeId, effects: &Effects) {
-        if (self.node(id).effects.opacity <= 0.) != (effects.opacity <= 0.) {
-            self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        // Shown or hidden, translucent or not: only where either is at an end.
+        let old = self.node(id).effects.opacity;
+        if either_at_an_end(old, effects.opacity) {
+            self.opacity_at_an_end(id, old, effects.opacity);
         }
-        let old_blur = self.node(id).effects.blur_radius > 0.0;
-        if !old_blur && effects.blur_radius > 0.0 {
+        let old_blur = blurs(self.node(id).effects.blur_radius);
+        if !old_blur && blurs(effects.blur_radius) {
             self.blur_nodes.push(id);
         }
-        if old_blur && effects.blur_radius == 0.0 {
+        if old_blur && !blurs(effects.blur_radius) {
             self.blur_nodes.retain(|entry| *entry != id);
         }
     }
@@ -10838,7 +12385,7 @@ impl Scene {
                 parent.alternates.is_empty()
                     && parent.sizes.is_empty()
                     && parent.measurement.is_some()
-                    && !parent.special.any()
+                    && !parent.special.any_but_fits()
                     && (parent.reads.get() & (READS_KNOWN | READS_KEPT) != 0
                         || (self.relative_count != 0
                             && parent.style.absolute
@@ -11017,6 +12564,7 @@ impl Scene {
         stop: NodeId,
     ) {
         let layers = self.isolation_count + self.promoted_count > 0;
+        let alone_pending = self.alone_pending;
         let mut current = id;
         let mut first = true;
         let mut marked = 0u64;
@@ -11031,6 +12579,16 @@ impl Scene {
             } else {
                 self.tree_node_mut(current)
             };
+            // Past `id`, an ancestor a walk this pass marked as this one
+            // would: it marked every node above it as well, so this walk
+            // ends here (a row mounted walks the same ancestors once per
+            // node). Not while a walk stopped below its ancestors to lay one
+            // out alone: this one goes past that node.
+            if !first && !alone_pending && Self::walk_marked(node, keep_reads) {
+                #[cfg(debug_assertions)]
+                self.check_marked_above(current);
+                return;
+            }
             // The node it starts from as well, where that is the stop: its
             // children changed, its own size did not
             // (`invalidate_children_layout`).
@@ -11104,6 +12662,38 @@ impl Scene {
             }
         }
     }
+    /// Whether `node` holds what a walk marking it would leave: its layout
+    /// marked and queued, its bounds unknown and, unless the walk keeps them
+    /// (`keep_reads`), what its layout read and its text sizes cleared. Not
+    /// one a walk stopped at to lay it out alone (`READS_KEPT`), whose
+    /// ancestors it left unmarked.
+    #[inline(always)]
+    fn walk_marked(node: &Node, keep_reads: bool) -> bool {
+        node.dirty & LAYOUT != 0
+            && node.queued
+            && node.bounds_valid.get() == 0
+            && match keep_reads {
+                true => node.reads.get() & READS_KEPT == 0,
+                false => node.reads.get() == 0 && node.text_size.get().is_empty(),
+            }
+    }
+    /// A walk ending at `id`, marked already (`walk_marked`): every node
+    /// above it, up to the boundary that walk stopped at, is marked too.
+    #[cfg(debug_assertions)]
+    fn check_marked_above(&self, id: NodeId) {
+        let mut at = Some(id);
+        while let Some(current) = at {
+            let node = self.node(current);
+            debug_assert!(
+                node.dirty & LAYOUT != 0 && node.queued,
+                "a walk ended at {id:?}, marked, but {current:?} above it isn't"
+            );
+            if Self::is_layout_boundary(node) {
+                break;
+            }
+            at = node.parent;
+        }
+    }
     /// Whether the walk up from a change stops at `id`, a child of a plain
     /// row or column, to lay it out alone (`relayout_alone`): laid out
     /// before, in the flow, its parent's layout plain (no grid, wrap or
@@ -11123,7 +12713,7 @@ impl Scene {
         if !node.alternates.is_empty()
             || !node.sizes.is_empty()
             || node.measurement.is_none()
-            || node.special.any()
+            || node.special.any_but_fits()
         {
             return false;
         }
@@ -11153,7 +12743,7 @@ impl Scene {
                     ..
                 }
         ) && parent.advanced_layout.is_none()
-            && (!parent.special.any() || parent.special == Special::Kept)
+            && (!parent.special.any_but_fits() || parent.special == Special::Kept)
             && parent.measurement.is_some()
             && parent.alternates.is_empty()
             && parent.sizes.is_empty()
@@ -11250,7 +12840,9 @@ impl Scene {
         // its own size answers as it did. Asked only under a row or column
         // that shrank (`shrank`).
         let floor = flexed.is_none() && !self.shrank.is_empty() && self.shrank_bit(parent);
-        let stands = (held || flexed.is_none())
+        // Or grown to its maximum, its line's one flexible child: what it
+        // holds decides nothing of its size (`sole_flexed`).
+        let stands = (held || flexed.is_none_or(|size| self.held_at_maximum(id, parent, size)))
             && self.reads_bits(id) == kept_reads
             && self.measure_full(id, asked) == was
             && !(floor && self.floor_dropped_alone(id));
@@ -11261,6 +12853,51 @@ impl Scene {
             node.sizes.clear();
         }
         stands
+    }
+    /// Whether `id`, laid out at `size` along the axis of `parent` (a plain
+    /// row or column), is held there at its maximum as the line's one
+    /// flexible child in a line of fixed length that never shrank its
+    /// children: grown to that maximum, it stays there whatever it holds,
+    /// as long as the others are as they were (`sole_flexed`).
+    #[cold]
+    #[inline(never)]
+    fn held_at_maximum(&self, id: NodeId, parent: NodeId, size: f32) -> bool {
+        let line = self.tree_node(parent);
+        let Some(asked) = line.measurement.as_ref().map(|m| m.constraints) else {
+            return false;
+        };
+        let horizontal = matches!(
+            line.kind,
+            NodeKind::Container(Layout::Row)
+                | NodeKind::Panel {
+                    layout: Layout::Row,
+                    ..
+                }
+        );
+        let s = &line.style;
+        let fixed = match horizontal {
+            true => asked
+                .force_width
+                .or(s.width)
+                .or_else(|| percentage(s.width_percent, asked.percent_width)),
+            false => asked
+                .force_height
+                .or(s.height)
+                .or_else(|| percentage(s.height_percent, asked.percent_height)),
+        };
+        let style = &self.tree_node(id).style;
+        let max = match horizontal {
+            true => style.max_width,
+            false => style.max_height,
+        };
+        fixed.is_some()
+            && style.flex_grow > 0.
+            && max == Some(size)
+            && !self.shrank_bit(parent)
+            && self.children_raw(line).iter().all(|child| {
+                let s = &self.tree_node(*child).style;
+                *child == id || s.absolute || (s.flex_grow <= 0. && s.flex_shrink <= 0.)
+            })
     }
     /// The children walks stopped at (`stops_alone`), before any other
     /// layout this pass: each measured again (`relayout_alone`) and, if it
@@ -11389,6 +13026,9 @@ impl Scene {
         matches!(node.kind, NodeKind::Container(_) | NodeKind::Panel { .. })
             && node.parent.is_some()
             && node.style.layout_options.is_none()
+            // (Placed again from its parent: its edges come from where it was
+            // given, not where they fell.)
+            && !node.style.snap
             // A row or column shrinks it along its axis alone: at its size
             // on both, it was not shrunk.
             && (node.style.flex_shrink == 0.
@@ -11788,6 +13428,9 @@ impl Scene {
             false => rect.map(quantized),
         }
     }
+    /// Out of line: `flush` takes it at a dozen places, each a rare path
+    /// that its loop over dirty nodes would otherwise carry.
+    #[inline(never)]
     fn add_damage(&mut self, rect: Rect) {
         self.add_damage_as::<false>(rect);
     }
@@ -11967,6 +13610,27 @@ impl Scene {
             self.add_damage(clip);
         }
     }
+    /// Repaint where `id` was when it was `height` tall, its top where it is
+    /// now, as wide as it is: a list's view made shorter, what it showed
+    /// below its new edge. Under a transformed or filtered node it shows
+    /// elsewhere: the viewport.
+    pub(crate) fn damage_left(&mut self, id: NodeId, height: f32) {
+        if self.transformed + self.filtered.get() > 0 {
+            return self.add_damage(self.viewport);
+        }
+        let now = self.world_bounds(id);
+        let was = Rect::new(now.x, now.y, now.width, height.max(now.height));
+        if let Some(was) = was.intersection(self.viewport) {
+            self.add_damage(was);
+        }
+    }
+    /// Repaint what `id` and its descendants paint, where they are: what
+    /// stays still under or over scroll content as it moves (a code block's
+    /// pinned marks as its lines scroll sideways), which a copy of the
+    /// content's pixels would take with it.
+    pub(crate) fn damage_still(&mut self, id: NodeId) {
+        self.damage_subtree(id);
+    }
     /// `world`'s clip alone (`.2`): what `id` paints within, from its own
     /// and its ancestors' clips, each at its box translated by its own and
     /// its ancestors' translations, summed from it upwards.
@@ -12105,6 +13769,41 @@ impl Scene {
             self.damage_subtree_in::<false>(id, transform, clip, 0);
         }
     }
+    /// A moved node's walk (`move_damaged`): `column`, it holds a long list
+    /// of children.
+    #[inline(always)]
+    fn damage_moved_subtree(
+        &mut self,
+        id: NodeId,
+        column: bool,
+        context: &mut Option<DamageContext>,
+    ) {
+        match column {
+            true => self.damage_column_with(id, context),
+            false => self.damage_subtree_with(id, context),
+        }
+    }
+    /// `damage_subtree_with` for a node moved with a long list of children
+    /// (`move_damaged`): its rows in view walked (`damage_subtree_in_view`)
+    /// where nothing is transformed or filtered.
+    #[cold]
+    #[inline(never)]
+    fn damage_column_with(&mut self, id: NodeId, context: &mut Option<DamageContext>) {
+        if self.transformed + self.filtered.get() > 0 {
+            return self.damage_subtree_with(id, context);
+        }
+        // As `damage_subtree_with`.
+        let node = self.node(id);
+        let unplaced = node.measurement.is_none() && node.bounds == Rect::default();
+        if !own_visible(&node.style) || unplaced || self.damage_is_full() {
+            return;
+        }
+        let parent = node.parent;
+        let context = *context.get_or_insert_with(|| self.damage_context(parent));
+        if let Some((transform, clip)) = context {
+            self.damage_subtree_in_view(id, transform, clip);
+        }
+    }
     #[cold]
     #[inline(never)]
     fn damage_pending_subtree(&mut self, id: NodeId, context: &mut Option<DamageContext>) {
@@ -12166,6 +13865,10 @@ impl Scene {
         if self.reference_walks {
             return self.damage_subtree_in_reference::<CHECK>(id, parent, parent_clip);
         }
+        #[cfg(test)]
+        {
+            self.damage_visits += 1;
+        }
         let node = match CHECK {
             true => self.tree_node(id),
             false => self.node(id),
@@ -12202,6 +13905,85 @@ impl Scene {
                 self.damage_subtree_in::<true>(child, transform, clip, level + 1)
             });
         }
+    }
+    /// `damage_subtree_in::<false>` for a walk's first node holding a long
+    /// list of children (`SEARCHED_CHILDREN`; a column moved behind a
+    /// clip): what a child paints lies in its ink (`Node::ink`), so one
+    /// whose ink misses its clip damages nothing, nor anything it holds,
+    /// as the paint walks skip it: the rows in view walked, not all of
+    /// them. Every other node's walk is `damage_subtree_in`'s.
+    #[cold]
+    #[inline(never)]
+    fn damage_subtree_in_view(&mut self, id: NodeId, parent: Transform, parent_clip: Option<Rect>) {
+        #[cfg(test)]
+        if self.reference_walks {
+            return self.damage_subtree_in_reference::<false>(id, parent, parent_clip);
+        }
+        #[cfg(test)]
+        {
+            self.damage_visits += 1;
+        }
+        // As `damage_subtree_in` damages its first node.
+        let node = self.node(id);
+        let transform = Transform {
+            x: parent.x + node.transform.x,
+            y: parent.y + node.transform.y,
+        };
+        let bounds = node.bounds.translated(transform);
+        let clip = if clip_axes(&node.style) != (false, false) {
+            clipped_bounds(parent_clip, bounds, &node.style)
+        } else {
+            parent_clip
+        };
+        let own = match paints_past_clip_of(node) {
+            true => parent_clip,
+            false => clip,
+        };
+        let painted = self.painted_of(id, node, bounds, node.effects.blur_radius);
+        self.damage_within(painted, own);
+        let children = match clip {
+            Some(reach) => self.damaged_children(id, transform, reach),
+            None => 0..self.children_raw(self.node(id)).len(),
+        };
+        for index in children {
+            // `id`, looked up above: in the scene.
+            let child = self.children_raw(self.node(id))[index];
+            if clip.is_some_and(|reach| self.ink_kept_misses(child, transform, reach)) {
+                continue;
+            }
+            crate::deep(1, || {
+                self.damage_subtree_in::<true>(child, transform, clip, 1)
+            });
+        }
+    }
+    /// Whether `child`'s ink, kept from the paint walks, misses `reach` at
+    /// `transform` (its parent's). Read, never worked out: a damage walk
+    /// runs in the middle of a change, and a kept ink says nothing under
+    /// it changed since (`watched_unchanged`). Not kept: it may meet it.
+    #[inline(always)]
+    fn ink_kept_misses(&self, child: NodeId, transform: Transform, reach: Rect) -> bool {
+        // A child the tree led to: `tree_node`.
+        let held = self.tree_node(child);
+        held.bounds_valid.get() & INK_VALID != 0
+            && !(held.ink.get()).is_some_and(|ink| ink.translated(transform).intersects(reach))
+    }
+    /// Of `id`'s children (`SEARCHED_CHILDREN` or more), as positions in
+    /// its list, those a damage walk at `transform` (its ancestors'
+    /// translation and its own) looks at within `reach`: where they run
+    /// down in order, those `searched` finds; all of them otherwise.
+    #[inline(always)]
+    fn damaged_children(
+        &self,
+        id: NodeId,
+        transform: Transform,
+        reach: Rect,
+    ) -> std::ops::Range<usize> {
+        let node = self.tree_node(id);
+        let all = self.children_raw(node);
+        let found = self.searched(id, node, all, transform, reach);
+        // A run of `all`: where it starts in it.
+        let first = (found.as_ptr() as usize - all.as_ptr() as usize) / size_of::<NodeId>();
+        first..first + found.len()
     }
     /// `damage_subtree_in` where local transforms exist (see `descend`).
     #[inline(never)]
@@ -12817,6 +14599,18 @@ impl Scene {
     }
     /// Pixels this node itself can touch, matching what damage covers.
     fn own_ink(&self, id: NodeId) -> Option<Rect> {
+        self.own_ink_with::<true>(id)
+    }
+    /// `own_ink` for overlap (`overlaps_within`, `rewatch`): out of line,
+    /// and a text's selection highlights left out, so `ink` keeps
+    /// `own_ink` and all it calls inlined as its own.
+    #[inline(never)]
+    fn own_ink_apart(&self, id: NodeId) -> Option<Rect> {
+        self.own_ink_with::<false>(id)
+    }
+    /// `own_ink`, a text's selection highlights with it or not
+    /// (`HIGHLIGHTS`).
+    fn own_ink_with<const HIGHLIGHTS: bool>(&self, id: NodeId) -> Option<Rect> {
         let node = self.node(id);
         let blur = node.effects.blur_radius;
         if matches!(node.kind, NodeKind::Container(_))
@@ -12830,9 +14624,10 @@ impl Scene {
             NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } => quad.paint_bounds(bounds),
             NodeKind::Image(image) => image.paint_bounds(bounds),
             NodeKind::Svg(svg) => svg.paint_bounds(bounds),
-            NodeKind::Text { .. } | NodeKind::RichText { .. } => {
+            NodeKind::Text { .. } | NodeKind::RichText { .. } if HIGHLIGHTS => {
                 self.highlight_ink(id, bounds, self.text_ink(id, bounds))
             }
+            NodeKind::Text { .. } | NodeKind::RichText { .. } => self.text_ink(id, bounds),
             _ => bounds,
         })
     }
@@ -12879,21 +14674,21 @@ impl Scene {
                 same.then_some(size)
             });
         // Measured here, the size serves this node's next damage too: a box
-        // of fixed size is not measured by layout.
+        // of fixed size is not measured by layout. A box of no area is not
+        // measured (`paints_no_text`).
         let remember = |size: (f32, f32)| {
-            if cached.is_none() {
-                TextSizes::remember(&node.text_size, limit, revision, size);
-            }
+            TextSizes::remember(&node.text_size, limit, revision, size);
             size
         };
         // ASCII holds none: a reply streaming in is checked a word at a
         // time, not a character at a time.
         #[inline(always)]
-        fn rtl(text: &str, flags: &std::cell::Cell<u8>) -> bool {
+        fn rtl<T: AsRef<str> + ?Sized>(text: &T, flags: &std::cell::Cell<u8>) -> bool {
             let validity = flags.get();
             if validity & NON_RTL != 0 {
                 return false;
             }
+            let text = text.as_ref();
             let rtl = !text.is_ascii()
                 && text.chars().any(|c| {
                 matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
@@ -12913,10 +14708,18 @@ impl Scene {
                 {
                     return bounds;
                 }
-                let size = remember(cached.unwrap_or_else(|| match &self.font_measurer {
-                    Some(measure) => measure(text, *font_size, limit, &node.font),
-                    None => self.measure_text_with_font(text, *font_size, limit, &node.font),
-                }));
+                let size = match cached {
+                    Some(size) => size,
+                    None if (bounds.width <= 0. || bounds.height <= 0.)
+                        && self.paints_no_text(id) =>
+                    {
+                        return bounds;
+                    }
+                    None => remember(match &self.font_measurer {
+                        Some(measure) => measure(text, *font_size, limit, &node.font),
+                        None => self.measure_text_with_font(text, *font_size, limit, &node.font),
+                    }),
+                };
                 let line = node.font.line_height.resolve(*font_size);
                 (size, *font_size, line, node.font.align)
             }
@@ -12927,9 +14730,15 @@ impl Scene {
                 {
                     return bounds;
                 }
-                let size = remember(
-                    cached.unwrap_or_else(|| self.rich_measurer.measure_mounted(text, limit)),
-                );
+                let size = match cached {
+                    Some(size) => size,
+                    None if (bounds.width <= 0. || bounds.height <= 0.)
+                        && self.paints_no_text(id) =>
+                    {
+                        return bounds;
+                    }
+                    None => remember(self.rich_measurer.measure_mounted(text, limit)),
+                };
                 let font_size = text
                     .runs()
                     .iter()
@@ -12954,7 +14763,9 @@ impl Scene {
             return bounds;
         }
         let x = match align {
-            crate::text_layout::TextAlign::Start | crate::text_layout::TextAlign::Left => bounds.x,
+            crate::text_layout::TextAlign::Start
+            | crate::text_layout::TextAlign::Left
+            | crate::text_layout::TextAlign::Justify => bounds.x,
             crate::text_layout::TextAlign::Center => bounds.x + (bounds.width - width) / 2.,
             crate::text_layout::TextAlign::Right | crate::text_layout::TextAlign::End => {
                 bounds.x + bounds.width - width
@@ -12963,6 +14774,20 @@ impl Scene {
         // Italic and antialiased edges reach past advances and line boxes.
         let pad = (font_size * 0.3).max(2.);
         Rect::new(x - pad, bounds.y - pad, width + 2. * pad, height + 2. * pad)
+    }
+    /// Whether text box `id`, its box of no area, paints no text: a
+    /// renderer cuts a text to its box (outside a layer, and where no shadow
+    /// reaches past it), and a box of no area cuts all of it. Its ink is not
+    /// measured then: a new row's texts, measured but not yet placed (their
+    /// boxes the default), were each broken at a width of 0 as its old place
+    /// was damaged. Asked only where its ink would be measured and its box
+    /// has no area (tested inline): out of line, it costs a text whose size
+    /// is kept, or whose box has area, nothing.
+    #[inline(never)]
+    fn paints_no_text(&self, id: NodeId) -> bool {
+        let node = self.node(id);
+        !(node.isolated || node.transformed() || node.effect_layer())
+            && !(self.has_text_shadows() && !self.text_shadows(id).is_empty())
     }
     /// Whether anything `id` holds is displayed: a child neither
     /// `display: none` nor invisible, looking into a contents child (which
@@ -13147,6 +14972,136 @@ impl Scene {
     /// the nearest `relative` ancestor above the parent, the search
     /// stopping at an `absolute` one (which contains its own absolute
     /// descendants). `None`: its parent places it, as it does any child.
+    /// The room a replaced box's own drawing (`set_drawing`) has where a
+    /// containing block above its box places it: its box's, inside its
+    /// padding and border (`drawing_fill`). Out of line: only drawings ask.
+    #[cold]
+    #[inline(never)]
+    fn drawing_room(&self, replaced: NodeId, drawing: NodeId) -> Constraints {
+        let (bounds, content) = (self.node(replaced).bounds, self.content_insets(replaced));
+        let (width, height) = (
+            (bounds.width - content.left - content.right).max(0.),
+            (bounds.height - content.top - content.bottom).max(0.),
+        );
+        drawing_fill(
+            &self.node(drawing).style,
+            Constraints {
+                width: Some(width),
+                height: Some(height),
+                percent_width: Some(width),
+                percent_height: Some(height),
+                ..Constraints::default()
+            },
+        )
+    }
+    /// `measure_drawn_box`'s box with its drawing set aside: an empty box
+    /// its style or room sizes, sized and its result stored as
+    /// `measure_sized_box` does. `None`: its size is worked out otherwise.
+    #[cold]
+    #[inline(never)]
+    fn size_empty_box(&mut self, id: NodeId, constraints: Constraints) -> Option<(f32, f32)> {
+        let node = self.tree_node(id);
+        let style = &node.style;
+        if !matches!(node.kind, NodeKind::Container(_) | NodeKind::Panel { .. })
+            || node.contents()
+            || style.layout_options.is_some()
+            || style.align == Align::Baseline
+        {
+            return None;
+        }
+        let width = constraints
+            .force_width
+            .or(style.width)
+            .or_else(|| percentage(style.width_percent, constraints.percent_width))?;
+        let height = constraints
+            .force_height
+            .or(style.height)
+            .or_else(|| percentage(style.height_percent, constraints.percent_height))?;
+        let size = (
+            dimension(width, style.min_width, style.max_width),
+            dimension(height, style.min_height, style.max_height),
+        );
+        let node = self.tree_node_mut(id);
+        if node.advanced_layout.is_some() {
+            node.advanced_layout = None;
+        }
+        self.store_measurement(id, constraints, size, Vec::new());
+        Some(size)
+    }
+    /// `measure_special` for replaced box `id` holding its own drawing
+    /// (`set_drawing`): the box sized as an empty one when its drawing is
+    /// alone in it (`size_empty_box`), else measured as any box (its `COLD`
+    /// bit set aside, as `measure_flat` does), then its drawing, sized on
+    /// neither axis by its style, measured once to the room inside the box's
+    /// padding and border and placed so (`drawing_fill`). A drawing an
+    /// escaped pass places (under a `relative` block) is given that room
+    /// there (`drawing_room`). `None`: it holds no drawing.
+    #[cold]
+    #[inline(never)]
+    fn measure_drawn_box(&mut self, id: NodeId, constraints: Constraints) -> Option<(f32, f32)> {
+        let drawing = self
+            .children_raw(self.tree_node(id))
+            .iter()
+            .copied()
+            .find(|child| self.tree_node(*child).boxed & DRAWING != 0)?;
+        // Its drawing alone in it (an icon, as compose mounts one): the box
+        // measured as an empty one (its size is its own), so the drawing is
+        // measured once, to its room. Otherwise as any box, the drawing then
+        // measured again to its room.
+        let alone = self.children_raw(self.tree_node(id)).len() == 1;
+        let node = self.tree_node_mut(id);
+        node.special = node.special.with(COLD, false);
+        let own = alone.then(|| std::mem::take(node.children.get_mut()));
+        // An empty box its style or room sizes (an icon's): sized here, as
+        // `measure_sized_box` sizes one (not called: one caller keeps it
+        // inlined in the measure every node takes), with no measure again
+        // of the box.
+        let sized = match own.is_some() {
+            true => self.size_empty_box(id, constraints),
+            false => None,
+        };
+        let size = match sized {
+            Some(size) => size,
+            None => {
+                let mut inner = constraints;
+                self.measured(id, &mut inner, true)
+            }
+        };
+        let node = self.tree_node_mut(id);
+        node.special = node.special.with(COLD, true);
+        if let Some(own) = own {
+            *node.children.get_mut() = own;
+        }
+        let content = self.content_insets(id);
+        let (width, height) = (
+            (size.0 - content.left - content.right).max(0.),
+            (size.1 - content.top - content.bottom).max(0.),
+        );
+        let margin = self.tree_node(drawing).style.margin;
+        let room = drawing_fill(
+            &self.tree_node(drawing).style,
+            Constraints {
+                width: Some((width - margin.left - margin.right).max(0.)),
+                height: Some((height - margin.top - margin.bottom).max(0.)),
+                percent_width: Some(width),
+                percent_height: Some(height),
+                ..Constraints::default()
+            },
+        );
+        let ((w, h), placed) = self.measure_kept(drawing, room);
+        let at = Rect::new(content.left + margin.left, content.top + margin.top, w, h);
+        if let Some(measurement) = &mut self.tree_node_mut(id).measurement {
+            match measurement
+                .children
+                .iter_mut()
+                .find(|(child, ..)| *child == drawing)
+            {
+                Some(placement) => *placement = (drawing, at, placed),
+                None => measurement.children.push((drawing, at, placed)),
+            }
+        }
+        Some(size)
+    }
     fn containing_block(&self, id: NodeId) -> Option<NodeId> {
         if self.relative_count == 0 || !self.node(id).style.absolute {
             return None;
@@ -13212,6 +15167,34 @@ impl Scene {
             || options.is_some_and(|o| percent(o.min_height) || percent(o.max_height));
         (widths, heights)
     }
+    /// Whether scroll content `id` fills its viewport along the way it
+    /// scrolls when it holds less (something in it grows, an auto margin, a
+    /// `justify`), and so reads the viewport's room as a basis there
+    /// (`relevant_to_in_place`): (across a row, down a column).
+    #[cold]
+    #[inline(never)]
+    fn scroll_fills(&self, id: NodeId) -> (bool, bool) {
+        let node = self.node(id);
+        if !node.scroll_copy {
+            return (false, false);
+        }
+        let horizontal = matches!(node.kind, NodeKind::Container(Layout::Row));
+        let auto =
+            |m: Option<crate::layout::Length>| matches!(m, Some(crate::layout::Length::Auto));
+        let fills = node.style.justify != Justify::Start
+            || self.children_raw(node).iter().any(|child| {
+                let s = &self.node(*child).style;
+                !s.absolute
+                    && (s.flex_grow > 0.
+                        || s.layout_options
+                            .as_deref()
+                            .is_some_and(|o| match horizontal {
+                                true => auto(o.margin.left) || auto(o.margin.right),
+                                false => auto(o.margin.top) || auto(o.margin.bottom),
+                            }))
+            });
+        (horizontal && fills, !horizontal && fills)
+    }
     /// `percent_bases`, from the bits cached with what `id` reads.
     #[inline]
     pub(super) fn own_percent_bases(&self, id: NodeId) -> (bool, bool) {
@@ -13233,6 +15216,12 @@ impl Scene {
     fn reads_available(&self, id: NodeId) -> (bool, bool) {
         let bits = self.reads_bits(id);
         (bits & READS_WIDTH != 0, bits & READS_HEIGHT != 0)
+    }
+    /// Whether `id`, stretched across a column to the width it already has,
+    /// lays out as it is: nothing in it is a percentage of that width.
+    #[inline(never)]
+    fn keeps_its_width(&self, id: NodeId) -> bool {
+        !self.percentages_within(id).0
     }
     /// Whether anything in `id`'s subtree sizes itself by a percentage of a
     /// width (or a height) above it: what a definite size given to `id`
@@ -13315,8 +15304,40 @@ impl Scene {
             | if percent_h { PERCENT_HEIGHT } else { 0 }
             | if own_w { OWN_PERCENT_WIDTH } else { 0 }
             | if own_h { OWN_PERCENT_HEIGHT } else { 0 };
+        let bits = match node.boxed & SCROLL_FITS {
+            0 => bits,
+            _ => self.fitting_bits(id, bits),
+        };
         // A row or column's own flex loop may have marked it already.
         node.reads.set(bits);
+        bits
+    }
+    /// `read_bits`' `bits` for a scroll view that fits what it holds, or its
+    /// content: the content reads its viewport's room as its own basis
+    /// (`relevant_to_in_place`) across, along the way it scrolls where it
+    /// fills it (`scroll_fills`), and wherever something in it takes a
+    /// percentage.
+    #[cold]
+    #[inline(never)]
+    fn fitting_bits(&self, id: NodeId, mut bits: u8) -> u8 {
+        let node = self.node(id);
+        if !node.scroll_copy {
+            return bits;
+        }
+        let (fill_w, fill_h) = self.scroll_fills(id);
+        if fill_w {
+            bits |= OWN_PERCENT_WIDTH | PERCENT_WIDTH;
+        }
+        if fill_h {
+            bits |= OWN_PERCENT_HEIGHT | PERCENT_HEIGHT;
+        }
+        let horizontal = matches!(node.kind, NodeKind::Container(Layout::Row));
+        if !horizontal || bits & PERCENT_WIDTH != 0 {
+            bits |= OWN_PERCENT_WIDTH;
+        }
+        if horizontal || bits & PERCENT_HEIGHT != 0 {
+            bits |= OWN_PERCENT_HEIGHT;
+        }
         bits
     }
     /// `id`'s size under `constraints`, for a probe: a kept size serves,
@@ -13622,39 +15643,507 @@ impl Scene {
         // Measuring recurses into the children: one level of the tree more.
         self.measure_depth += 1;
         let size = crate::deep(self.measure_depth, || {
-            self.measure_uncached(id, *constraints)
+            self.measure_uncached::<false>(id, *constraints)
         });
         self.measure_depth -= 1;
         size
     }
+    /// Scroll view `id`'s content measured as large as what it holds: none
+    /// of a viewport's room along the way it scrolls, and across, `id`'s
+    /// own width or height (`explicit_w`, `explicit_h`) where it has one.
+    /// With whether its viewport is in its flow: a horizontal scroll as
+    /// tall as what it holds, whose viewport takes the width `id` was last
+    /// laid out at, which says nothing of what it holds.
+    #[cold]
+    #[inline(never)]
+    fn scroll_natural(
+        &mut self,
+        id: NodeId,
+        explicit_w: Option<f32>,
+        explicit_h: Option<f32>,
+    ) -> Option<((f32, f32), bool)> {
+        let viewport = *self.children_raw(self.tree_node(id)).first()?;
+        let in_flow = !self.tree_node(viewport).style.absolute;
+        let content = *self.children_raw(self.tree_node(viewport)).first()?;
+        if self.tree_node(content).boxed & SCROLL_FITS == 0 {
+            return None;
+        }
+        let insets = self.content_insets(id);
+        let horizontal = matches!(
+            self.tree_node(content).kind,
+            NodeKind::Container(Layout::Row)
+        );
+        // Across, the room its viewport gives it there, as that layout asks
+        // (`relevant_to_in_place`): the same question, so the basis and
+        // the layout are one measure, kept.
+        let constraints = match horizontal {
+            true => Constraints {
+                percent_height: explicit_h.map(|h| (h - insets.top - insets.bottom).max(0.)),
+                ..Constraints::default()
+            },
+            false => Constraints {
+                percent_width: explicit_w.map(|w| (w - insets.left - insets.right).max(0.)),
+                ..Constraints::default()
+            },
+        };
+        let natural = self.measure(content, constraints);
+        let taken = u8::from(explicit_w.is_none()) | u8::from(explicit_h.is_none()) << 1;
+        // Not `get_or_insert_default`: its one copy, inlined in the setters
+        // that make the maps, stays theirs alone.
+        if self.cold.is_none() {
+            self.cold = Some(Box::default());
+        }
+        let Some(cold) = self.cold.as_mut() else {
+            return Some((natural, in_flow));
+        };
+        let asked = cold.scroll_naturals.entry(id).or_default();
+        match asked.iter_mut().find(|(c, ..)| *c == constraints) {
+            Some(entry) => *entry = (constraints, natural, entry.2 | taken),
+            None => asked.push((constraints, natural, taken)),
+        }
+        Some((natural, in_flow))
+    }
+    /// The layout roots that are viewports whose content moved
+    /// (`scroll_natural_moved`), taken out of `layout_roots` and their
+    /// ancestors marked for layout: whether there was one, which lays the
+    /// scene out from its root.
+    #[cold]
+    #[inline(never)]
+    fn scroll_naturals_moved(&mut self) -> bool {
+        let mut roots = std::mem::take(&mut self.layout_roots);
+        let mut moved = false;
+        roots.retain(|&id| {
+            let stays = !self.contains(id)
+                || self.node(id).dirty & LAYOUT == 0
+                || self.node(id).measurement.is_none()
+                || !self.scroll_natural_moved(id);
+            if !stays {
+                moved = true;
+                self.invalidate_layout_to_root(id);
+            }
+            stays
+        });
+        roots.append(&mut self.layout_roots);
+        self.layout_roots = roots;
+        moved && self.node(self.root).dirty & LAYOUT != 0
+    }
+    /// Whether viewport `id`, about to be laid out alone, is a scroll view's whose
+    /// answers took its content's size (`scroll_natural`) and whose content
+    /// now answers otherwise there: then the scroll view's own answers have
+    /// changed, and its ancestors are laid out.
+    #[cold]
+    #[inline(never)]
+    fn scroll_natural_moved(&mut self, id: NodeId) -> bool {
+        let node = self.node(id);
+        let (Some(root), Some(&content)) = (node.parent, self.children_raw(node).first()) else {
+            return false;
+        };
+        if !node.style.absolute || self.tree_node(root).boxed & SCROLL_FITS == 0 {
+            return false;
+        }
+        let Some(asked) = self
+            .cold
+            .as_mut()
+            .and_then(|cold| cold.scroll_naturals.remove(&root))
+        else {
+            return false;
+        };
+        let moved = asked.iter().any(|&(constraints, was, taken)| {
+            let now = self.measure(content, constraints);
+            (taken & 1 != 0 && now.0 != was.0) || (taken & 2 != 0 && now.1 != was.1)
+        });
+        if !moved && let Some(cold) = self.cold.as_mut() {
+            cold.scroll_naturals.insert(root, asked);
+        }
+        moved
+    }
+    /// The children of `id`, a row or column whose length is fixed (its
+    /// `explicit_w` or `explicit_h`, with its padding along it), measured,
+    /// if one grows and clips or stops at a maximum: that one after the
+    /// others (`sole_flexed`), the line's one flexible child taking what
+    /// they leave, whatever its basis. Whether there was one (none
+    /// measured if not: an overlay, a line of no fixed length, or none).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn line_deferring(
+        &mut self,
+        (id, layout, explicit_w, explicit_h): (NodeId, Layout, Option<f32>, Option<f32>),
+        (horizontal_padding, vertical_padding): (f32, f32),
+        ids: &[NodeId],
+        asked: &mut [Constraints],
+        sizes: &mut Vec<(f32, f32)>,
+        kept: &mut Vec<Constraints>,
+        allocated: &mut Vec<bool>,
+    ) -> bool {
+        let horizontal = layout == Layout::Row;
+        let (fixed, padding) = match horizontal {
+            true => (explicit_w, horizontal_padding),
+            false => (explicit_h, vertical_padding),
+        };
+        let Some(length) = fixed.filter(|_| layout != Layout::Overlay) else {
+            return false;
+        };
+        let Some(deferred) = ids
+            .iter()
+            .position(|child| may_defer(&self.tree_node(*child).style))
+        else {
+            return false;
+        };
+        for i in 0..ids.len() {
+            if i == deferred {
+                sizes.push((0., 0.));
+                kept.push(asked[i]);
+                continue;
+            }
+            let (size, under) = self.measure_kept(ids[i], asked[i]);
+            sizes.push(size);
+            kept.push(under);
+        }
+        allocated.clear();
+        allocated.resize(ids.len(), false);
+        let style = &self.tree_node(id).style;
+        let limit = match horizontal {
+            true => dimension(length, style.min_width, style.max_width),
+            false => dimension(length, style.min_height, style.max_height),
+        } - padding;
+        let gap = style.gap;
+        self.sole_flexed(
+            (deferred, horizontal, limit, gap),
+            ids,
+            asked,
+            sizes,
+            kept,
+            allocated,
+        );
+        true
+    }
+    /// Child `i` of a row or column whose length is fixed (`limit`, inside
+    /// its padding), a growing child left unmeasured: if it is the line's
+    /// one flexible child (the others neither grow nor shrink), its size is
+    /// what CSS's flexing gives it whatever its basis, where that is known
+    /// without it: what the others leave if it clips and shrinks too (its
+    /// automatic minimum is 0), or its maximum if they leave more (the
+    /// automatic minimum is no more than that). Measured there alone, its
+    /// content is laid out once, not for a basis as well. Otherwise it is
+    /// measured as every child is, for the flex rounds after.
+    #[cold]
+    #[inline(never)]
+    fn sole_flexed(
+        &mut self,
+        (i, horizontal, limit, gap): (usize, bool, f32, f32),
+        ids: &[NodeId],
+        asked: &mut [Constraints],
+        sizes: &mut [(f32, f32)],
+        kept: &mut [Constraints],
+        allocated: &mut [bool],
+    ) {
+        let main_margin = |s: &Style| match horizontal {
+            true => s.margin.left + s.margin.right,
+            false => s.margin.top + s.margin.bottom,
+        };
+        let style = &self.node(ids[i]).style;
+        let min_elsewhere = style
+            .layout_options
+            .as_deref()
+            .is_some_and(|o| match horizontal {
+                true => o.min_width.is_some(),
+                false => o.min_height.is_some(),
+            });
+        let clipped = clips(style) && style.flex_shrink > 0.;
+        let sole = style.flex_grow > 0.
+            && !min_elsewhere
+            && ids.iter().enumerate().all(|(j, child)| {
+                let s = &self.node(*child).style;
+                j == i || (s.flex_grow <= 0. && s.flex_shrink <= 0.)
+            });
+        let (own_min, max) = match horizontal {
+            true => (style.min_width, style.max_width),
+            false => (style.min_height, style.max_height),
+        };
+        let mut used = main_margin(style) + gap * ids.len().saturating_sub(1) as f32;
+        for (j, child) in ids.iter().enumerate() {
+            if j != i {
+                let size = sizes[j];
+                used += main_margin(&self.node(*child).style)
+                    + if horizontal { size.0 } else { size.1 };
+            }
+        }
+        let wanted = flexed(limit - used);
+        let size = dimension(wanted, own_min.or(Some(0.)), max);
+        // Grown to its maximum: its basis and its automatic minimum (capped
+        // by that maximum) decide nothing.
+        let capped = max.is_some_and(|max| wanted >= max);
+        if !sole || !(capped || (clipped && (size - wanted).abs() <= 0.001)) {
+            (sizes[i], kept[i]) = self.measure_kept(ids[i], asked[i]);
+            return;
+        }
+        match horizontal {
+            true => asked[i].force_width = Some(size),
+            false => asked[i].force_height = Some(size),
+        }
+        allocated[i] = true;
+        (sizes[i], kept[i]) = self.measure_kept(ids[i], asked[i]);
+    }
+    /// `measure_uncached` for a `FITS` node, from `measure_special`: what
+    /// few nodes lay out with (`line_deferring`, `scroll_natural`, its
+    /// content's style within its viewport) in a copy of its own, so that
+    /// `measured`'s, every other node's, has none of it.
+    #[cold]
+    #[inline(never)]
+    fn measure_fitting(&mut self, id: NodeId, constraints: Constraints) -> (f32, f32) {
+        self.measure_uncached::<true>(id, constraints)
+    }
+    /// `measure_advanced` for a `FITS` node: scroll content that fits its
+    /// viewport lays out with its style within the viewport's room
+    /// (`scroll_content_style`), which it holds while taffy reads it, so
+    /// that `measure_advanced` stays every other node's as it is.
+    #[cold]
+    #[inline(never)]
+    fn measure_advanced_fitting(
+        &mut self,
+        id: NodeId,
+        layout: Layout,
+        constraints: Constraints,
+    ) -> (f32, f32) {
+        let node = self.node(id);
+        if !node.scroll_copy || node.boxed & SCROLL_FITS == 0 {
+            return self.measure_advanced(id, layout, constraints);
+        }
+        let mut within = node.style.clone();
+        advanced_layout::scroll_content_style(&mut within, &node.kind, constraints);
+        let own = std::mem::replace(&mut self.node_mut(id).style, within);
+        let size = self.measure_advanced(id, layout, constraints);
+        self.node_mut(id).style = own;
+        size
+    }
+    /// `measure_uncached`'s first round of flex distribution along its
+    /// main axis, out of line: a round that stops no child is the last, and
+    /// one that stops a child goes on in `flex_rounds_clamped`. Its own
+    /// function so that what distribution does changes no measure's hot
+    /// loop (`measured`'s closure), and that loop none of it. `remaining`:
+    /// the room the children leave, over or under (not 0).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn flex_round<const FITTING: bool>(
+        &mut self,
+        (id, horizontal, limit, gaps): (NodeId, bool, f32, f32),
+        remaining: f32,
+        ids: &[NodeId],
+        asked: &mut [Constraints],
+        sizes: &mut [(f32, f32)],
+        kept: &mut [Constraints],
+        allocated: &mut [bool],
+        (bases, frozen): (&mut Vec<f32>, &mut Vec<bool>),
+        (floors, weights): (&mut Vec<Option<f32>>, &mut Vec<f32>),
+    ) {
+        let main = |size: (f32, f32)| if horizontal { size.0 } else { size.1 };
+        let along = |asked: Constraints, size: f32| Constraints {
+            force_width: if horizontal {
+                Some(size)
+            } else {
+                asked.force_width
+            },
+            force_height: if horizontal {
+                asked.force_height
+            } else {
+                Some(size)
+            },
+            ..asked
+        };
+        // No child frozen yet: each weighs its grow, or its shrink times
+        // its base (its size now). A line none of them flexes in ends here.
+        weights.clear();
+        weights.extend(ids.iter().enumerate().map(|(i, child)| {
+            let s = &self.node(*child).style;
+            if remaining > 0.0 {
+                s.flex_grow.max(0.0)
+            } else {
+                s.flex_shrink.max(0.0) * main(sizes[i])
+            }
+        }));
+        let weight: f32 = weights.iter().sum();
+        if weight <= 0.0 {
+            return;
+        }
+        bases.clear();
+        bases.extend(sizes.iter().copied().map(main));
+        frozen.clear();
+        frozen.resize(ids.len(), false);
+        // CSS's automatic minimum (`min-width: auto`): a child
+        // shrinks no further than its min-content size, unless it
+        // clips (a scroll container's is 0) or sets its own.
+        floors.clear();
+        floors.resize(ids.len(), None);
+        // One round: a round that stops no child is the
+        // last, and one that stops a child goes on out of line.
+        'round: {
+            for (i, child) in ids.iter().enumerate() {
+                if weights[i] == 0.0 {
+                    continue;
+                }
+                let wanted = flexed(main(sizes[i]) + remaining * weights[i] / weight);
+                let (own_min, set_elsewhere) = {
+                    let s = &self.node(*child).style;
+                    let options = s.layout_options.as_deref();
+                    if horizontal {
+                        (s.min_width, options.is_some_and(|o| o.min_width.is_some()))
+                    } else {
+                        (
+                            s.min_height,
+                            options.is_some_and(|o| o.min_height.is_some()),
+                        )
+                    }
+                };
+                // A minimum the child sets (in points or as a
+                // percentage) is its own; only an unset one is
+                // automatic.
+                let min = if remaining < 0.0 && own_min.is_none() && !set_elsewhere {
+                    let floor = match floors[i] {
+                        Some(floor) => floor,
+                        None => {
+                            // `measure_fitting`'s takes the cold
+                            // copy: this one keeps one caller.
+                            let floor = match FITTING {
+                                true => self.automatic_minimum::<true>(
+                                    *child, asked[i], horizontal, bases[i],
+                                ),
+                                false => self.automatic_minimum::<false>(
+                                    *child, asked[i], horizontal, bases[i],
+                                ),
+                            };
+                            floors[i] = Some(floor);
+                            floor
+                        }
+                    };
+                    Some(floor)
+                } else {
+                    own_min
+                };
+                let s = &self.node(*child).style;
+                let size = if horizontal {
+                    dimension(wanted, min, s.max_width)
+                } else {
+                    dimension(wanted, min, s.max_height)
+                };
+                if (size - wanted).abs() > 0.001 {
+                    // The others' shares this round are given
+                    // again: out of line, measured once, from
+                    // this child (held there, and marked shrunk,
+                    // as a round that stops it is).
+                    self.flex_rounds_clamped(
+                        FlexRounds {
+                            id,
+                            horizontal,
+                            limit,
+                            gaps,
+                        },
+                        ids,
+                        asked,
+                        sizes,
+                        kept,
+                        allocated,
+                        bases,
+                        frozen,
+                        floors,
+                        weights,
+                        (i, remaining, weight),
+                    );
+                    break 'round;
+                }
+                // Held where it is (a column's text at its
+                // content's height): as laid out, not again.
+                if !allocated[i] && (size - main(sizes[i])).abs() < 0.001 {
+                    continue;
+                }
+                asked[i] = along(asked[i], size);
+                allocated[i] = true;
+                (sizes[i], kept[i]) = self.measure_kept(*child, asked[i]);
+            }
+        }
+    }
+    /// Leaves out of a container's `absolute` children those whose
+    /// containing block is further up, placed by it (`escapes`). Out of
+    /// line, as `place_absolute`.
+    #[inline(never)]
+    fn leave_escaping(&mut self, absolute: &mut Vec<NodeId>) {
+        absolute.retain(|child| !self.escapes(*child));
+    }
+    /// A column's, row's or overlay's absolute children (`absolute`), each
+    /// laid out in its content box (`inner`, inside `padding`) at its
+    /// margins and its place added to `children`. Out of line: most
+    /// containers hold none, and their measures carry none of it. The
+    /// container (`_id`) comes along for a placement that reads its layout
+    /// or style (an alignment): read from it here, they change nothing in
+    /// a measure's hot loop (`measured`'s closure), where passing the
+    /// resolved style kept it in memory (+0.07% of script-update).
+    #[inline(never)]
+    fn place_absolute(
+        &mut self,
+        _id: NodeId,
+        absolute: &[NodeId],
+        padding: Insets,
+        (inner_w, inner_h): (f32, f32),
+        children: &mut Vec<ChildPlacement>,
+    ) {
+        for &child in absolute {
+            let margin = self.tree_node(child).style.margin;
+            let placed = Constraints {
+                width: Some((inner_w - margin.left - margin.right).max(0.0)),
+                height: Some((inner_h - margin.top - margin.bottom).max(0.0)),
+                percent_width: Some(inner_w.max(0.0)),
+                percent_height: Some(inner_h.max(0.0)),
+                ..Constraints::default()
+            };
+            let ((w, h), placed) = self.measure_kept(child, placed);
+            children.push((
+                child,
+                Rect::new(padding.left + margin.left, padding.top + margin.top, w, h),
+                placed,
+            ));
+        }
+    }
     /// `measured`, when nothing kept serves.
-    /// A contents or zoomed node goes to `measure_special`.
-    fn measure_uncached(&mut self, id: NodeId, constraints: Constraints) -> (f32, f32) {
+    /// A contents or zoomed node goes to `measure_special`, a `FITS` one
+    /// to `measure_fitting` (`FITTING`: that copy).
+    fn measure_uncached<const FITTING: bool>(
+        &mut self,
+        id: NodeId,
+        constraints: Constraints,
+    ) -> (f32, f32) {
         // Timed for devtools' layout attribution while they trace.
         let _traced = crate::profile::layout_span(id);
         // Checked by `measured`, its one caller.
         let node = self.tree_node(id);
         // Not `laid_out` here: joined to this test it's a mask on every
         // measure's path. `measure_special` asks.
-        if node.special.any()
+        if !FITTING
+            && node.special.any()
             && let Some(size) = self.measure_special(id, constraints)
         {
             return size;
         }
-        if let Some(size) = self.measure_sized_box(id, constraints) {
+        // (`measure_fitting`'s lays an empty box out as the rest does.)
+        if !FITTING && let Some(size) = self.measure_sized_box(id, constraints) {
             return size;
         }
         let node = self.tree_node(id);
         if let NodeKind::Container(layout) | NodeKind::Panel { layout, .. } = node.kind
             && self.uses_advanced_layout(id)
         {
-            return self.measure_advanced(id, layout, constraints);
+            return match FITTING {
+                true => self.measure_advanced_fitting(id, layout, constraints),
+                false => self.measure_advanced(id, layout, constraints),
+            };
         }
         let node = self.tree_node_mut(id);
         if node.advanced_layout.is_some() {
             node.advanced_layout = None;
         }
-        let style = self.resolved_leaf_style(id, constraints);
+        let style = match FITTING {
+            true => self.fitting_leaf_style(id, constraints),
+            false => self.resolved_leaf_style(id, constraints),
+        };
         let padding = style.padding_edges.unwrap_or(Insets::all(style.padding));
         // A container's layout, and the room its border takes.
         let (layout, border) = match &self.tree_node(id).kind {
@@ -13721,7 +16210,11 @@ impl Scene {
         };
         children.clear();
         let (mut width, mut height) = match layout {
-            None => self.leaf_size(id, &style, available_w),
+            None => match FITTING {
+                // `measure_special` sends no leaf to `measure_fitting`.
+                true => (0., 0.),
+                false => self.leaf_size(id, &style, available_w),
+            },
             // An empty box (a bar, a swatch, a spacer): its padding and size,
             // as the flex pass below works them out with nothing in it.
             Some(layout) if self.children_raw(self.tree_node(id)).is_empty() => {
@@ -13757,9 +16250,8 @@ impl Scene {
                         ids.push(child);
                     }
                 }
-                // Those whose containing block is further up are placed by it.
-                if self.relative_count != 0 {
-                    absolute.retain(|child| !self.escapes(*child));
+                if self.relative_count != 0 && !absolute.is_empty() {
+                    self.leave_escaping(&mut absolute);
                 }
                 let horizontal = layout == Layout::Row;
                 // The axes a child fills (stretch), unless it sizes itself
@@ -13829,14 +16321,29 @@ impl Scene {
                 }));
                 sizes.clear();
                 kept.clear();
-                for i in 0..ids.len() {
-                    let (size, under) = self.measure_kept(ids[i], asked[i]);
-                    sizes.push(size);
-                    kept.push(under);
+                // In a line whose length is fixed, a child that grows and
+                // clips or stops at a maximum is measured after the others
+                // (`line_deferring`).
+                if !FITTING
+                    || !self.line_deferring(
+                        (id, layout, explicit_w, explicit_h),
+                        (horizontal_padding, vertical_padding),
+                        &ids,
+                        &mut asked,
+                        &mut sizes,
+                        &mut kept,
+                        &mut allocated,
+                    )
+                {
+                    for i in 0..ids.len() {
+                        let (size, under) = self.measure_kept(ids[i], asked[i]);
+                        sizes.push(size);
+                        kept.push(under);
+                    }
+                    // Children whose main size flex distribution decided.
+                    allocated.clear();
+                    allocated.resize(ids.len(), false);
                 }
-                // Children whose main size flex distribution decided.
-                allocated.clear();
-                allocated.resize(ids.len(), false);
                 let main_margin = |s: &Style| {
                     if horizontal {
                         s.margin.left + s.margin.right
@@ -13845,20 +16352,6 @@ impl Scene {
                     }
                 };
                 let main = |size: (f32, f32)| if horizontal { size.0 } else { size.1 };
-                // `asked` with the main size set to `size`, the cross kept.
-                let along = |asked: Constraints, size: f32| Constraints {
-                    force_width: if horizontal {
-                        Some(size)
-                    } else {
-                        asked.force_width
-                    },
-                    force_height: if horizontal {
-                        asked.force_height
-                    } else {
-                        Some(size)
-                    },
-                    ..asked
-                };
                 let gaps = style.gap * ids.len().saturating_sub(1) as f32;
                 let natural_main = sizes
                     .iter()
@@ -13884,124 +16377,23 @@ impl Scene {
                         ) - vertical_padding,
                     )
                 };
+                // Children that fill the line exactly (most: a container
+                // sized by them) leave nothing to distribute.
                 if layout != Layout::Overlay
                     && let Some(limit) = main_limit
+                    && (limit - natural_main).abs() >= 0.001
                 {
-                    bases.clear();
-                    bases.extend(sizes.iter().copied().map(main));
-                    frozen.clear();
-                    frozen.resize(ids.len(), false);
-                    // CSS's automatic minimum (`min-width: auto`): a child
-                    // shrinks no further than its min-content size, unless it
-                    // clips (a scroll container's is 0) or sets its own.
-                    floors.clear();
-                    floors.resize(ids.len(), None);
-                    // One round: a round that stops no child is the
-                    // last, and one that stops a child goes on out of line.
-                    'round: {
-                        let used: f32 = sizes
-                            .iter()
-                            .enumerate()
-                            .map(|(i, size)| {
-                                main(*size) + main_margin(&self.tree_node(ids[i]).style)
-                            })
-                            .sum::<f32>()
-                            + gaps;
-                        let remaining = limit - used;
-                        if remaining.abs() < 0.001 {
-                            break 'round;
-                        }
-                        weights.clear();
-                        weights.extend(ids.iter().enumerate().map(|(i, child)| {
-                            let s = &self.node(*child).style;
-                            if frozen[i] {
-                                0.0
-                            } else if remaining > 0.0 {
-                                s.flex_grow.max(0.0)
-                            } else {
-                                s.flex_shrink.max(0.0) * bases[i]
-                            }
-                        }));
-                        let weight: f32 = weights.iter().sum();
-                        if weight <= 0.0 {
-                            break 'round;
-                        }
-                        for (i, child) in ids.iter().enumerate() {
-                            if weights[i] == 0.0 {
-                                continue;
-                            }
-                            let wanted = flexed(main(sizes[i]) + remaining * weights[i] / weight);
-                            let (own_min, set_elsewhere) = {
-                                let s = &self.node(*child).style;
-                                let options = s.layout_options.as_deref();
-                                if horizontal {
-                                    (s.min_width, options.is_some_and(|o| o.min_width.is_some()))
-                                } else {
-                                    (
-                                        s.min_height,
-                                        options.is_some_and(|o| o.min_height.is_some()),
-                                    )
-                                }
-                            };
-                            // A minimum the child sets (in points or as a
-                            // percentage) is its own; only an unset one is
-                            // automatic.
-                            let min = if remaining < 0.0 && own_min.is_none() && !set_elsewhere {
-                                let floor = match floors[i] {
-                                    Some(floor) => floor,
-                                    None => {
-                                        let floor = self.automatic_minimum::<false>(
-                                            *child, asked[i], horizontal, bases[i],
-                                        );
-                                        floors[i] = Some(floor);
-                                        floor
-                                    }
-                                };
-                                Some(floor)
-                            } else {
-                                own_min
-                            };
-                            let s = &self.node(*child).style;
-                            let size = if horizontal {
-                                dimension(wanted, min, s.max_width)
-                            } else {
-                                dimension(wanted, min, s.max_height)
-                            };
-                            if (size - wanted).abs() > 0.001 {
-                                // The others' shares this round are given
-                                // again: out of line, measured once, from
-                                // this child (held there, and marked shrunk,
-                                // as a round that stops it is).
-                                self.flex_rounds_clamped(
-                                    FlexRounds {
-                                        id,
-                                        horizontal,
-                                        limit,
-                                        gaps,
-                                    },
-                                    &ids,
-                                    &mut asked,
-                                    &mut sizes,
-                                    &mut kept,
-                                    &mut allocated,
-                                    &bases,
-                                    &mut frozen,
-                                    &mut floors,
-                                    &mut weights,
-                                    (i, remaining, weight),
-                                );
-                                break 'round;
-                            }
-                            // Held where it is (a column's text at its
-                            // content's height): as laid out, not again.
-                            if !allocated[i] && (size - main(sizes[i])).abs() < 0.001 {
-                                continue;
-                            }
-                            asked[i] = along(asked[i], size);
-                            allocated[i] = true;
-                            (sizes[i], kept[i]) = self.measure_kept(*child, asked[i]);
-                        }
-                    }
+                    self.flex_round::<FITTING>(
+                        (id, horizontal, limit, gaps),
+                        limit - natural_main,
+                        &ids,
+                        &mut asked,
+                        &mut sizes,
+                        &mut kept,
+                        &mut allocated,
+                        (&mut bases, &mut frozen),
+                        (&mut floors, &mut weights),
+                    );
                 }
                 // A flex item receives a definite main allocation even when
                 // its natural size already consumes exactly the available space.
@@ -14024,7 +16416,17 @@ impl Scene {
                             if !allocated[i] && !percent {
                                 continue;
                             }
-                            asked[i] = along(asked[i], main(sizes[i]));
+                            let size = main(sizes[i]);
+                            asked[i] = match horizontal {
+                                true => Constraints {
+                                    force_width: Some(size),
+                                    ..asked[i]
+                                },
+                                false => Constraints {
+                                    force_height: Some(size),
+                                    ..asked[i]
+                                },
+                            };
                             allocated[i] = true;
                             (sizes[i], kept[i]) = self.measure_kept(*child, asked[i]);
                         }
@@ -14088,9 +16490,21 @@ impl Scene {
                     if !stretch_w && !stretch_h {
                         continue;
                     }
+                    // Already as wide as a column stretches it (its widest
+                    // child, a scroll's content measured as large as it
+                    // is): laid out at that width it is as it is, unless a
+                    // width below it is a percentage, which that resolves.
+                    let width = (inner_w - m.left - m.right).max(0.0);
+                    if stretch_w
+                        && sizes[i].0 == width
+                        && layout == Layout::Column
+                        && self.keeps_its_width(*child)
+                    {
+                        continue;
+                    }
                     asked[i] = Constraints {
                         force_width: match stretch_w {
-                            true => Some((inner_w - m.left - m.right).max(0.0)),
+                            true => Some(width),
                             false => asked[i].force_width,
                         },
                         force_height: match stretch_h {
@@ -14168,21 +16582,8 @@ impl Scene {
                     ));
                     cursor += main(sizes[i]) + main_margin(s) + style.gap + extra_gap;
                 }
-                for &child in &absolute {
-                    let margin = self.tree_node(child).style.margin;
-                    let placed = Constraints {
-                        width: Some((inner_w - margin.left - margin.right).max(0.0)),
-                        height: Some((inner_h - margin.top - margin.bottom).max(0.0)),
-                        percent_width: Some(inner_w.max(0.0)),
-                        percent_height: Some(inner_h.max(0.0)),
-                        ..Constraints::default()
-                    };
-                    let ((w, h), placed) = self.measure_kept(child, placed);
-                    children.push((
-                        child,
-                        Rect::new(padding.left + margin.left, padding.top + margin.top, w, h),
-                        placed,
-                    ));
+                if !absolute.is_empty() {
+                    self.place_absolute(id, &absolute, padding, (inner_w, inner_h), &mut children);
                 }
                 self.scratch.push(Scratch {
                     ids,
@@ -14197,7 +16598,28 @@ impl Scene {
                     weights,
                     margins,
                 });
-                (natural_w, natural_h)
+                // A scroll view nothing sizes along an axis is as large as
+                // what it holds there, as a CSS scroll container is: its
+                // viewport, placed at its size, gave none (out of its flow),
+                // or the width it was last laid out at (a horizontal one as
+                // tall as what it holds).
+                if FITTING
+                    && layout == Layout::Overlay
+                    && style.clip
+                    && (explicit_w.is_none() || explicit_h.is_none())
+                    && self.tree_node(id).boxed & SCROLL_FITS != 0
+                    && let Some((natural, in_flow)) =
+                        self.scroll_natural(id, explicit_w, explicit_h)
+                {
+                    let width = if in_flow {
+                        natural.0
+                    } else {
+                        natural_w.max(natural.0)
+                    };
+                    (width, natural_h.max(natural.1))
+                } else {
+                    (natural_w, natural_h)
+                }
             }
         };
         width = dimension(
@@ -14851,7 +17273,7 @@ impl Scene {
         &self,
         reach: &FontReach,
         id: NodeId,
-        text: &Arc<str>,
+        text: &crate::TextStr,
         font_size: f32,
         limit: Option<f32>,
         revision: u32,
@@ -14876,6 +17298,104 @@ impl Scene {
         TextSizes::remember_reach(sizes, limit, revision, measured);
         measured.0
     }
+    /// Plain text `id`'s size, measured (`leaf_size`), where that takes
+    /// more than its measurer: a min-content probe (no room at all), or
+    /// text with options, measured as rich text. Out of line: measuring's
+    /// hot loop (`measured`'s closure) keeps neither.
+    #[inline(never)]
+    fn text_size_unusual(&self, id: NodeId, style: &Style, limit: Option<f32>) -> (f32, f32) {
+        let NodeKind::Text {
+            text, font_size, ..
+        } = &self.node(id).kind
+        else {
+            unreachable!("plain text alone is measured as plain text")
+        };
+        if limit == Some(0.) && style.text_options == Default::default() {
+            // No room at all is a min-content probe: lines break
+            // at every opportunity, as CSS's min-content does,
+            // and never inside a word.
+            let font = &self.node(id).font;
+            return match (&self.font_min_content, &self.font_measurer) {
+                (Some(measure), _) => measure(text, *font_size, font),
+                (None, Some(measure)) => {
+                    measure(&min_content_lines(text).into(), *font_size, None, font)
+                }
+                (None, None) => {
+                    let lines = min_content_lines(text);
+                    self.measure_text_with_font(&lines, *font_size, None, font)
+                }
+            };
+        }
+        // The runs' room made once, in place: a `Vec` was copied.
+        let runs: Arc<[crate::rich_text::TextRun]> = if text.is_empty() {
+            Arc::from([])
+        } else {
+            Arc::from([crate::rich_text::TextRun {
+                range: 0..text.len(),
+                font: self.node(id).font.clone(),
+                font_size: *font_size,
+                ..Default::default()
+            }])
+        };
+        let rich = crate::rich_text::RichText::new(text.clone(), runs)
+            .unwrap()
+            .with_options(style.text_options);
+        // Text that doesn't wrap, cut to its line (`truncate`: CSS's
+        // `white-space: nowrap; text-overflow: ellipsis`), is as wide as its
+        // line at any room, as CSS sizes it: the cut is drawn, not measured.
+        // A clamp past one line wraps, as CSS's `line-clamp` does.
+        let one_line = style.text_options.line_clamp.is_none_or(|n| n.get() == 1);
+        let limit = limit.filter(|_| style.text_wrap || !one_line);
+        self.rich_options_measured(&rich, limit)
+    }
+    /// Text with options (a clamp, an ellipsis) measured at `limit`. A
+    /// clamp's min-content probe (no room at all) breaks its lines at every
+    /// opportunity, never inside a word, as CSS's min-content does: its
+    /// longest word wide, the words past the clamp too, and its clamp's
+    /// lines tall.
+    fn rich_options_measured(
+        &self,
+        rich: &crate::rich_text::RichText,
+        limit: Option<f32>,
+    ) -> (f32, f32) {
+        let options = rich.options();
+        if limit == Some(0.) && options.line_clamp.is_some() {
+            // As wide as all its lines (a clamp's measure reads its own
+            // and the next), as tall as its clamp's.
+            let lines = rich.min_content_lines();
+            let width = self.rich_measurer.measure_mounted(&lines, None).0;
+            let height = self
+                .rich_measurer
+                .measure_mounted(&lines.with_options(options), None)
+                .1;
+            return (width, height);
+        }
+        self.rich_measurer.measure_mounted(rich, limit)
+    }
+    /// Rich text `id`'s size at `limit`, its kept size missing
+    /// (`leaf_size`): measured, and kept. Out of line, as `text_size_unusual`.
+    #[inline(never)]
+    fn rich_size_measured(&self, id: NodeId, limit: Option<f32>, revision: u32) -> (f32, f32) {
+        let NodeKind::RichText { text } = &self.node(id).kind else {
+            unreachable!("rich text alone is measured as rich text")
+        };
+        let size = if limit == Some(0.) && text.options() == Default::default() {
+            // A min-content probe, as plain text's: lines
+            // break at every opportunity, never inside a word.
+            match &self.rich_min_content {
+                Some(measure) => measure(text),
+                None => self
+                    .rich_measurer
+                    .measure_mounted(&text.min_content_lines(), None),
+            }
+        } else if text.options() == Default::default() {
+            self.rich_measurer.measure_mounted(text, limit)
+        } else {
+            self.rich_options_measured(text, limit)
+        };
+        TextSizes::remember(&self.node(id).text_size, limit, revision, size);
+        size
+    }
     /// A leaf's own size: its text's at `available_w` (when it wraps), its
     /// image's pixels, or none. Reads the kind in place: cloning it took an
     /// atomic count on every measure of text, images and decorated paint.
@@ -14889,50 +17409,21 @@ impl Scene {
                     .flatten();
                 let revision = self.text_shaper_revision;
                 if let Some(size) = self.node(id).text_size.get().find(limit, revision) {
-                    size
-                } else {
-                    let size = if limit == Some(0.) && style.text_options == Default::default() {
-                        // No room at all is a min-content probe: lines break
-                        // at every opportunity, as CSS's min-content does,
-                        // and never inside a word.
-                        let font = &self.node(id).font;
-                        match (&self.font_min_content, &self.font_measurer) {
-                            (Some(measure), _) => measure(text, *font_size, font),
-                            (None, Some(measure)) => {
-                                measure(&min_content_lines(text).into(), *font_size, None, font)
-                            }
-                            (None, None) => {
-                                let lines = min_content_lines(text);
-                                self.measure_text_with_font(&lines, *font_size, None, font)
-                            }
-                        }
-                    } else if style.text_options != Default::default() {
-                        let runs = if text.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![crate::rich_text::TextRun {
-                                range: 0..text.len(),
-                                font: self.node(id).font.clone(),
-                                font_size: *font_size,
-                                ..Default::default()
-                            }]
-                        };
-                        let rich = crate::rich_text::RichText::new(text.clone(), runs)
-                            .unwrap()
-                            .with_options(style.text_options);
-                        self.rich_measurer.measure_mounted(&rich, limit)
-                    } else if let (Some(reach), Some(_)) = (&self.font_reach, limit) {
-                        return self.reach_size(reach, id, text, *font_size, limit, revision);
-                    } else {
-                        let font = &self.node(id).font;
-                        match &self.font_measurer {
-                            Some(measure) => measure(text, *font_size, limit, font),
-                            None => self.measure_text_with_font(text, *font_size, limit, font),
-                        }
-                    };
-                    TextSizes::remember(&self.node(id).text_size, limit, revision, size);
-                    size
+                    return size;
                 }
+                let size = if limit == Some(0.) || style.text_options != Default::default() {
+                    self.text_size_unusual(id, style, limit)
+                } else if let (Some(reach), Some(_)) = (&self.font_reach, limit) {
+                    return self.reach_size(reach, id, text, *font_size, limit, revision);
+                } else {
+                    let font = &self.node(id).font;
+                    match &self.font_measurer {
+                        Some(measure) => measure(text, *font_size, limit, font),
+                        None => self.measure_text_with_font(text, *font_size, limit, font),
+                    }
+                };
+                TextSizes::remember(&self.node(id).text_size, limit, revision, size);
+                size
             }
             NodeKind::RichText { text } => {
                 let limit = (style.text_wrap || text.options() != Default::default())
@@ -14941,23 +17432,9 @@ impl Scene {
                 // Same cache as plain text: colour-only changes keep layout
                 // (see `set_kind`), so they keep this size too.
                 let revision = self.text_shaper_revision;
-                if let Some(size) = self.node(id).text_size.get().find(limit, revision) {
-                    size
-                } else {
-                    let size = if limit == Some(0.) && text.options() == Default::default() {
-                        // A min-content probe, as plain text's: lines
-                        // break at every opportunity, never inside a word.
-                        match &self.rich_min_content {
-                            Some(measure) => measure(text),
-                            None => self
-                                .rich_measurer
-                                .measure_mounted(&text.min_content_lines(), None),
-                        }
-                    } else {
-                        self.rich_measurer.measure_mounted(text, limit)
-                    };
-                    TextSizes::remember(&self.node(id).text_size, limit, revision, size);
-                    size
+                match self.node(id).text_size.get().find(limit, revision) {
+                    Some(size) => size,
+                    None => self.rich_size_measured(id, limit, revision),
                 }
             }
             NodeKind::Rect(_) | NodeKind::Quad(_) | NodeKind::Canvas(_) => (0.0, 0.0),
@@ -15083,6 +17560,13 @@ impl Scene {
     #[cold]
     #[inline(never)]
     fn measure_special(&mut self, id: NodeId, constraints: Constraints) -> Option<(f32, f32)> {
+        // A replaced box holding its own drawing (`set_drawing`): the box as
+        // any is, then its drawing given the room inside it.
+        if self.tree_node(id).boxed & REPLACED != 0
+            && let Some(size) = self.measure_drawn_box(id, constraints)
+        {
+            return Some(size);
+        }
         if self.tree_node(id).special == Special::Kept {
             // Only its end changed; or it lays out whole, as any node.
             let size = self.column_end(id, constraints);
@@ -15101,7 +17585,10 @@ impl Scene {
             return self.measure_flat(id, constraints);
         }
         if !self.tree_node(id).special.laid_out() {
-            return None;
+            let node = self.tree_node(id);
+            let fits = node.special.has(FITS)
+                && matches!(node.kind, NodeKind::Container(_) | NodeKind::Panel { .. });
+            return fits.then(|| self.measure_fitting(id, constraints));
         }
         let node = self.node(id);
         let contents = node.contents() && !self.children_raw(node).is_empty();
@@ -15181,22 +17668,6 @@ impl Scene {
             // Results from before a node changed are stale; of the rest, all of
             // this pass's and the most recent few of earlier ones.
             // Earlier results past the few kept whole keep their sizes.
-            let mut earlier = 0;
-            let mut evicted = Vec::new();
-            node.alternates.retain(|m| {
-                let valid = m.constraints != constraints && (m.pass == pass || !dirty);
-                let whole = m.pass == pass || earlier < MEASUREMENT_ALTERNATES;
-                earlier += usize::from(valid && whole && m.pass != pass);
-                if valid && !whole {
-                    evicted.push(ProbeSize::from(m));
-                }
-                valid && whole
-            });
-            evicted.extend(
-                node.alternates
-                    .drain(PASS_RESULTS.min(node.alternates.len())..)
-                    .map(|m| ProbeSize::from(&m)),
-            );
             if dirty {
                 node.sizes
                     .retain(|m| m.constraints != constraints && m.pass == pass);
@@ -15205,7 +17676,24 @@ impl Scene {
                 // goes, rarely kept (looked for first).
                 node.sizes.retain(|m| m.constraints != constraints);
             }
-            keep_sizes(&mut node.sizes, evicted);
+            let mut earlier = 0;
+            let mut from = node.sizes.len();
+            node.alternates.retain(|m| {
+                let valid = m.constraints != constraints && (m.pass == pass || !dirty);
+                let whole = m.pass == pass || earlier < MEASUREMENT_ALTERNATES;
+                earlier += usize::from(valid && whole && m.pass != pass);
+                if valid && !whole {
+                    evict_size(&mut node.sizes, &mut from, ProbeSize::from(m));
+                }
+                valid && whole
+            });
+            for m in node
+                .alternates
+                .drain(PASS_RESULTS.min(node.alternates.len())..)
+            {
+                evict_size(&mut node.sizes, &mut from, ProbeSize::from(&m));
+            }
+            keep_sizes(&mut node.sizes, from);
         }
         let overfull = node.alternates.len() == MEASUREMENT_ALTERNATES + 1;
         node.arrange_dirty = true;
@@ -15242,10 +17730,12 @@ impl Scene {
         self.visit(id);
         // Checked by the caller: `arrange_from`, or the loop below for a
         // child.
-        let (x, y) = match self.tree_node(id).style.snap {
-            true => self.snap(id, x, y),
-            false => (x, y),
-        };
+        if self.tree_node(id).style.snap && self.snap_placing != Some(id) {
+            let (x, y, given) = self.snap(id, x, y);
+            self.arrange::<CELLS>(id, x, y, report, covered, level, context);
+            self.snap_placed(id, given);
+            return;
+        }
         // What it holds, read at once: laying it out leaves these as they are.
         // Checked just above.
         let node = self.tree_node(id);
@@ -15409,11 +17899,11 @@ impl Scene {
         covered: bool,
         context: &mut Option<DamageContext>,
     ) {
+        // (As `arrange` places one: not from here, which is inlined.)
+        if self.tree_node(id).style.snap {
+            return self.arrange::<true>(id, x, y, report, covered, 0, context);
+        }
         self.visit(id);
-        let (x, y) = match self.tree_node(id).style.snap {
-            true => self.snap(id, x, y),
-            false => (x, y),
-        };
         let node = self.tree_node(id);
         let cache = node.measurement.as_ref().unwrap();
         // A leaf's result places no children: measured as it is now.
@@ -15453,13 +17943,72 @@ impl Scene {
         node.dirty &= !LAYOUT;
         node.arrange_dirty = false;
     }
-    /// A `snap` node placed at `x`, `y`: its edges on whole points, laid
-    /// out again at the size between them if that differs.
-    fn snap(&mut self, id: NodeId, x: f32, y: f32) -> (f32, f32) {
+    /// A `snap` node placed at `x`, `y`: where its edges fall on whole
+    /// points, and its result's size for its caller to place it by, the size
+    /// between them, until `snap_placed` gives back the size returned. Its
+    /// result keeps that size otherwise, for the next time it's placed and
+    /// for what its parent reads. What it holds is laid out at the size
+    /// between its edges, as it rests; while that size is changing, at the
+    /// size rounded, which goes one way as the size does, where the distance
+    /// between two edges rounded apart comes and goes by a point.
+    #[cold]
+    #[inline(never)]
+    fn snap(&mut self, id: NodeId, x: f32, y: f32) -> (f32, f32, Option<(f32, f32)>) {
+        self.snap_placing = Some(id);
         if self.node(id).special.has(ZOOMED) {
-            return self.snap_zoomed(id, x, y);
+            let (x, y) = self.snap_zoomed(id, x, y);
+            return (x, y, None);
         }
-        self.snap_edges(id, x, y)
+        let measurement = self.node(id).measurement.as_ref().unwrap();
+        let (w, h) = measurement.size;
+        let asked = measurement.constraints;
+        let (x0, y0) = (x.round(), y.round());
+        let edges = (
+            ((x + w).round() - x0).max(0.),
+            ((y + h).round() - y0).max(0.),
+        );
+        let moving = match self.snap_sizes.get_mut(&id) {
+            Some(last) if last.0 != (w, h) => {
+                *last = ((w, h), Some(crate::time::Instant::now()));
+                true
+            }
+            Some(last) => last.1.is_some(),
+            None => {
+                self.snap_sizes.insert(id, ((w, h), None));
+                false
+            }
+        };
+        let inner = match moving {
+            true => (w.round().max(0.), h.round().max(0.)),
+            false => edges,
+        };
+        if inner != (w, h) {
+            let constraints = Constraints {
+                force_width: Some(inner.0),
+                force_height: Some(inner.1),
+                ..asked
+            };
+            self.measure_full(id, constraints);
+            let node = self.node_mut(id);
+            let result = node.measurement.as_mut().unwrap();
+            (result.constraints, result.size) = (asked, (w, h));
+            // What it holds can change with its box as it was.
+            node.arrange_dirty = true;
+        }
+        let result = self.node_mut(id).measurement.as_mut().unwrap();
+        let given = std::mem::replace(&mut result.size, edges);
+        (x0, y0, Some(given))
+    }
+    /// `snap`'s caller has placed `id`: its result has the size it was given.
+    #[cold]
+    #[inline(never)]
+    fn snap_placed(&mut self, id: NodeId, given: Option<(f32, f32)>) {
+        self.snap_placing = None;
+        if let Some(given) = given
+            && let Some(result) = self.node_mut(id).measurement.as_mut()
+        {
+            result.size = given;
+        }
     }
     /// `snap` for a zoomed node, which lays out as `snap`
     /// (`restyle_special`): on whole points only if its style asks, and its
@@ -15504,8 +18053,8 @@ impl Scene {
         }
         (x, y)
     }
-    /// `snap`'s edges on whole points, laid out again at the size between
-    /// them if that differs.
+    /// A zoomed node's edges on whole points, laid out again at the size
+    /// between them if that differs.
     fn snap_edges(&mut self, id: NodeId, x: f32, y: f32) -> (f32, f32) {
         let measurement = self.node(id).measurement.as_ref().unwrap();
         let (w, h) = measurement.size;
@@ -15645,6 +18194,12 @@ impl Scene {
                         between(top, bottom, height, m.top, m.bottom)
                     },
                 };
+                // A replaced box's own drawing fills that box, whatever
+                // block is above it (placed at its content's start below).
+                let constraints = match self.node(id).boxed & DRAWING != 0 {
+                    true => self.drawing_room(parent, id),
+                    false => constraints,
+                };
                 let (w, h) = self.measure_full(id, constraints);
                 let start = self.node(parent).bounds;
                 let content = self.content_insets(parent);
@@ -15692,6 +18247,12 @@ impl Scene {
     pub(crate) fn layout_passes(&self) -> u64 {
         self.layout_pass
     }
+    /// Whether `prepare_layout` has any layout to do.
+    pub(crate) fn layout_stale(&self) -> bool {
+        self.node(self.root).dirty & LAYOUT != 0
+            || !self.layout_roots.is_empty()
+            || self.alone_pending
+    }
     /// Updates geometry for hit testing without consuming pending paint damage.
     /// The next `flush` reports this work and all damage accumulated by layout.
     #[inline(never)]
@@ -15729,6 +18290,15 @@ impl Scene {
             }
             false => full,
         };
+        // Scroll views' viewports whose content no longer answers as their
+        // scroll view's size took it: laid out with their ancestors.
+        let full = full
+            || (!self.layout_roots.is_empty()
+                && self
+                    .cold
+                    .as_ref()
+                    .is_some_and(|cold| !cold.scroll_naturals.is_empty())
+                && self.scroll_naturals_moved());
         // Columns streamed into (`column_end`): none in most scenes, which
         // make no call.
         // One a node laid out alone moved (a column centered in a box of a
@@ -15758,6 +18328,7 @@ impl Scene {
             .collect();
         keyed.sort_unstable_by_key(|(key, _)| *key);
         keyed.dedup_by_key(|(key, _)| *key);
+
         // Its room serves the next pass (a frame's changed canvases leave a
         // root each), unless a mount's or a resize's made it large.
         roots.clear();
@@ -15805,12 +18376,11 @@ impl Scene {
             if self.contains(id) {
                 let node = self.node_mut(id);
                 let at = MEASUREMENT_ALTERNATES.min(node.alternates.len());
-                let evicted: Vec<_> = node
-                    .alternates
-                    .drain(at..)
-                    .map(|m| ProbeSize::from(&m))
-                    .collect();
-                keep_sizes(&mut node.sizes, evicted);
+                let mut from = node.sizes.len();
+                for m in node.alternates.drain(at..) {
+                    evict_size(&mut node.sizes, &mut from, ProbeSize::from(&m));
+                }
+                keep_sizes(&mut node.sizes, from);
             }
         }
         self.pending_layout_nodes += report.layout_nodes;
@@ -15878,9 +18448,22 @@ impl Scene {
         {
             self.place_mask_gradients();
         }
+        // Opacity and overlap: what changed, ahead of anything asking for
+        // inks; then, those worked out, what to group.
+        let mut settling = self.grouping && self.groups_changed();
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|cold| !cold.blended.is_empty() || !cold.blend_bounds.is_empty())
+        {
+            settling |= self.bound_blends();
+        }
         // (Drop shadows and layer shaders both count in `filtered`.)
         if self.filtered.get() != 0 {
             self.ink_drop_shadows();
+        }
+        if settling {
+            self.groups_settled();
         }
         let _span = crate::profile::span(crate::profile::Phase::Damage);
         report.layout_nodes = std::mem::take(&mut self.pending_layout_nodes);
@@ -16011,11 +18594,11 @@ impl Scene {
                 continue;
             };
             if !node.alternates.is_empty() {
-                let sizes = std::mem::take(&mut node.alternates)
-                    .iter()
-                    .map(ProbeSize::from)
-                    .collect();
-                keep_sizes(&mut node.sizes, sizes);
+                let mut from = node.sizes.len();
+                for m in &std::mem::take(&mut node.alternates) {
+                    evict_size(&mut node.sizes, &mut from, ProbeSize::from(m));
+                }
+                keep_sizes(&mut node.sizes, from);
             }
         }
         // The lowest taken first from now on: what mounts next leaves the
@@ -16054,6 +18637,61 @@ impl Scene {
         } else if let Some(cold) = &mut self.cold {
             cold.snapping.remove(&id);
         }
+    }
+    /// Whether `id`'s translation places it, as its layout would, rather
+    /// than moving it: with a pixel scale, each edge of its box as
+    /// translated is painted on its nearest device pixel, as Blink snaps a
+    /// box laid out between pixels. Unmarked, the walk snaps its layout box
+    /// and adds its translation after, so a box in motion glides between
+    /// pixels; one placed that way (a slider's thumb at 30%, a
+    /// translation of 38.625 pixels from a box at 22.5) landed a pixel
+    /// from Chrome's and a pixel narrower. For parts a control places
+    /// itself each time its value changes, without laying out again.
+    /// Plumbing for zgx's controls, not a stable API.
+    #[doc(hidden)]
+    pub fn set_placed_by_translation(&mut self, id: NodeId, places: bool) {
+        if self.placed_by_translation(id) == places {
+            return;
+        }
+        if places {
+            // Those gone let go of as it doubles.
+            let held = self.cold.as_ref().map_or(0, |cold| cold.placed.len());
+            if held >= 16 && held.is_power_of_two() {
+                let gone: Vec<NodeId> = self.cold.as_ref().map_or(Vec::new(), |cold| {
+                    cold.placed
+                        .iter()
+                        .copied()
+                        .filter(|id| !self.contains(*id))
+                        .collect()
+                });
+                for gone in gone {
+                    self.cold.get_or_insert_default().placed.remove(&gone);
+                }
+            }
+            self.cold.get_or_insert_default().placed.insert(id);
+        } else if let Some(cold) = &mut self.cold {
+            cold.placed.remove(&id);
+        }
+        let scale = self.pixel_scale;
+        let node = self.node_mut(id);
+        let off = scale > 0. && (snap_box(node.bounds, scale) != node.bounds || places);
+        let was = node.boxed & OFF_GRID != 0;
+        node.boxed = node.boxed & !OFF_GRID | if off { OFF_GRID } else { 0 };
+        if off != was {
+            match off {
+                true => self.off_grid_count += 1,
+                false => self.off_grid_count -= 1,
+            }
+        }
+        self.invalidate(id, PAINT);
+    }
+    /// Whether `id`'s translation places it (`set_placed_by_translation`):
+    /// a length check where no node's does.
+    #[inline]
+    fn placed_by_translation(&self, id: NodeId) -> bool {
+        self.cold
+            .as_ref()
+            .is_some_and(|cold| !cold.placed.is_empty() && cold.placed.contains(&id))
     }
     /// Whether `id`'s translation stays on whole device pixels
     /// (`set_pixel_snap`).
@@ -16097,6 +18735,59 @@ impl Scene {
             .entry(id)
             .or_insert(false);
     }
+    /// Mark scroll view `id`, and its `content`, as large as what it holds
+    /// along an axis nothing sizes it on, as a CSS scroll container (a
+    /// virtual list, which builds only the rows in view, is not).
+    /// Its `content` is scroll content (`set_scroll_copy`), and the line
+    /// it is in may lay it out last (`line_deferring`): one call, as
+    /// `compose` mounts a scroll.
+    // Not `cold`: its one caller, `compose`'s scroll, always makes it, and
+    // would be taken for cold too (and out of `mount_element`).
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn set_scroll_fits(&mut self, id: NodeId, content: NodeId) {
+        self.set_scroll_copy(content, true);
+        for node in [id, content] {
+            self.node_mut(node).boxed |= SCROLL_FITS;
+            self.set_fits(node);
+            self.invalidate_layout(node);
+        }
+        if let Some(parent) = self.node(id).parent {
+            self.set_fits(parent);
+        }
+    }
+    /// Note that `id`'s style may have its row or column lay it out last
+    /// (it grows, and clips or stops at a maximum: `may_defer`), which the
+    /// line then does (`line_deferring`, `FITS`): asked by `compose` of a
+    /// node with a maximum size, as it applies its rare styles, so that
+    /// adding or styling any other node asks nothing. Layout is the same
+    /// without; a line told so measures that child once, not for a basis
+    /// first.
+    #[doc(hidden)]
+    pub fn note_deferring(&mut self, id: NodeId) {
+        let node = self.node(id);
+        if may_defer(&node.style)
+            && let Some(parent) = node.parent
+        {
+            self.set_fits(parent);
+        }
+    }
+    /// Mark `id` `FITS`: a scroll view as large as what it holds or its
+    /// content, or a row or column a child of which may be laid out last
+    /// (`may_defer`). A column streamed into no longer looks at its end
+    /// alone (`measure_special` asks that first). Not `cold`, as
+    /// `set_scroll_fits`.
+    #[inline(never)]
+    fn set_fits(&mut self, id: NodeId) {
+        let special = self.node(id).special;
+        if special.has(FITS) {
+            return;
+        }
+        if special.has(KEPT_COLUMN) {
+            self.drop_column_end(id);
+        }
+        self.set_special(id, FITS, true);
+    }
     /// Mark `id` as scroll content: translating it reports a `ScrollMove`
     /// instead of damaging everything it paints, and it moves by whole
     /// device pixels (`set_pixel_scale`).
@@ -16124,6 +18815,11 @@ impl Scene {
             return;
         }
         self.pixel_scale = scale;
+        self.adjusts_fonts = self.languages || rounds_lines(scale);
+        self.watch_kinds();
+        if self.has_drop_shadows() {
+            self.place_drop_shadows();
+        }
         // Which boxes lie off the new grid (`off_grid`), each node's.
         self.off_grid_count = 0;
         for node in self.slots.iter_mut().filter_map(|slot| slot.node.as_mut()) {
@@ -16131,18 +18827,143 @@ impl Scene {
             node.boxed = node.boxed & !OFF_GRID | if off_grid { OFF_GRID } else { 0 };
             self.off_grid_count += usize::from(off_grid);
         }
-        // What scrolled before is put on the new grid.
-        let mut contents = Vec::new();
+        // Those their translations place, on or off it.
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|cold| !cold.placed.is_empty())
+        {
+            self.count_placed_off_grid();
+        }
+        // What scrolled before is put on the new grid, and borders on it
+        // (`round_border`), from the widths they were given.
+        let (mut contents, mut boxes) = (Vec::new(), Vec::new());
         let mut stack = vec![self.root()];
         while let Some(id) = stack.pop() {
-            if self.node(id).scroll_copy {
+            let node = self.node(id);
+            if node.scroll_copy {
                 contents.push(id);
+            }
+            if matches!(node.kind, NodeKind::Quad(_) | NodeKind::Panel { .. }) {
+                boxes.push(id);
             }
             stack.extend_from_slice(self.children(id));
         }
         for id in contents {
             let transform = self.node(id).transform;
             self.set_transform(id, transform);
+        }
+        for id in boxes {
+            self.round_again(id);
+        }
+        // Normal lines round at the new scale (`set_font_adjusted`): each node's
+        // is stored so, and text lays out again (a box only holds its font
+        // for what it holds, as `set_font_text_shaper` relays text alone).
+        // On macOS every text's font keeps the scale too (its fallback faces
+        // are the device size's: `FontStyle::device_scale`), and lays out
+        // again with it, whatever its line height.
+        let scaled = crate::text_layout::LineHeight::normal_at(scale);
+        #[cfg(target_os = "macos")]
+        let device = crate::text_layout::DeviceScale::of(scale);
+        let rescaled = |font: &crate::text_layout::FontStyle| {
+            #[cfg(target_os = "macos")]
+            if font.device_scale != device {
+                return true;
+            }
+            font.line_height.is_normal() && font.line_height != scaled
+        };
+        let lines: Vec<NodeId> = self
+            .ids()
+            .filter(|id| rescaled(&self.node(*id).font))
+            .collect();
+        for id in lines {
+            let text = matches!(self.node(id).kind, NodeKind::Text { .. });
+            if text {
+                self.damage_subtree(id);
+            }
+            let font = &mut self.node_mut(id).font;
+            if font.line_height.is_normal() {
+                font.line_height = scaled;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                font.device_scale = device;
+            }
+            if text {
+                self.invalidate(id, PAINT);
+                self.invalidate_layout(id);
+            }
+        }
+        // A paragraph's runs carry fonts of their own (`relayered`).
+        let paragraphs: Vec<NodeId> = self
+            .ids()
+            .filter(|id| matches!(self.node(*id).kind, NodeKind::RichText { .. }))
+            .collect();
+        for id in paragraphs {
+            let NodeKind::RichText { text } = &self.node(id).kind else {
+                continue;
+            };
+            if let Some(rich) = self.relayered(id, text, self.languages) {
+                self.set_kind(
+                    id,
+                    NodeKind::RichText {
+                        text: std::sync::Arc::new(rich),
+                    },
+                );
+            }
+        }
+    }
+    /// Box `id`'s border on device pixels at a new pixel scale, from the
+    /// widths it was given: where they paint otherwise it paints again,
+    /// and where they lay out otherwise it lays out again (alone, if its
+    /// size is its own: only where its content goes changes).
+    fn round_again(&mut self, id: NodeId) {
+        let given = self
+            .cold
+            .as_mut()
+            .and_then(|cold| cold.authored_borders.remove(&id));
+        let mut kind = self.node(id).kind.clone();
+        let (NodeKind::Quad(quad) | NodeKind::Panel { quad, .. }) = &mut kind else {
+            return;
+        };
+        if let Some(given) = &given {
+            quad.border_width = given.width;
+            quad.outline = given.outline;
+            if let Some((decoration, _)) = &given.decoration {
+                quad.decoration = Some(decoration.clone());
+            }
+        }
+        match round_border(quad, self.pixel_scale, None) {
+            Some(given) => {
+                let maps = self.cold.get_or_insert_default();
+                maps.authored_borders.insert(id, given);
+                self.set_special(id, COLD, true);
+            }
+            None if given.is_some() => self.sync_cold(id),
+            None => {}
+        }
+        let quad = quad.clone();
+        let (NodeKind::Quad(was) | NodeKind::Panel { quad: was, .. }) = &self.node(id).kind else {
+            return;
+        };
+        // (Its border alone changes: comparing that, not the kinds, keeps
+        // `NodeKind`'s comparison inlined where `set_kind` makes it.)
+        let same_decoration = match (&was.decoration, &quad.decoration) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if was.border_width.to_bits() == quad.border_width.to_bits()
+            && same_decoration
+            && was.outline == quad.outline
+        {
+            return;
+        }
+        let relaid =
+            matches!(kind, NodeKind::Panel { .. }) && was.layout_border() != quad.layout_border();
+        self.node_mut(id).kind = kind;
+        self.invalidate(id, PAINT);
+        if relaid {
+            self.invalidate_children_layout(id);
         }
     }
     /// Device pixels a point, as the host set it (`set_pixel_scale`); 0
@@ -16310,6 +19131,36 @@ impl Scene {
     pub fn scroll_jumped(&self) -> bool {
         self.jumped
     }
+    /// When a `snap` box moving now can be taken to have stopped
+    /// ([`Scene::settle_snaps`]). `None` with none moving.
+    #[doc(hidden)]
+    pub fn snaps_settle_at(&self) -> Option<crate::time::Instant> {
+        self.snap_sizes
+            .values()
+            .filter_map(|(_, moved)| *moved)
+            .min()
+            .map(|moved| moved + SNAP_SETTLE)
+    }
+    /// Lay out as they rest the `snap` boxes whose size hasn't changed for
+    /// [`SNAP_SETTLE`] by `now`: whether there were any.
+    #[doc(hidden)]
+    pub fn settle_snaps(&mut self, now: crate::time::Instant) -> bool {
+        if self.snap_sizes.is_empty() {
+            return false;
+        }
+        let mut sizes = std::mem::take(&mut self.snap_sizes);
+        sizes.retain(|id, _| self.contains(*id));
+        let mut settled = false;
+        for (id, (_, moved)) in &mut sizes {
+            if moved.is_some_and(|at| now.saturating_duration_since(at) >= SNAP_SETTLE) {
+                *moved = None;
+                settled = true;
+                self.invalidate_layout_to_root(*id);
+            }
+        }
+        self.snap_sizes = sizes;
+        settled
+    }
     /// Counts flushes that reported damage or moves.
     pub fn flush_serial(&self) -> u64 {
         self.flush_serial
@@ -16333,6 +19184,55 @@ impl Scene {
         self.dirty.iter().any(|id| {
             !self.contains(*id) || self.tree_node(*id).dirty & (CHILDREN | COMPOSITE) != 0
         })
+    }
+    /// How many texts' colour changes the scene has noted
+    /// (`text_recolors`): a renderer that read as many has missed none.
+    #[doc(hidden)]
+    #[inline]
+    pub fn text_recolor_count(&self) -> u64 {
+        self.asked
+            .get()
+            .and_then(|asked| asked.recolors.get())
+            .map_or(0, |recolors| recolors.dropped + recolors.noted.len() as u64)
+    }
+    /// The text nodes whose colour changed after the first `from` noted
+    /// (`text_recolor_count`), for a renderer that keys a text's glyphs by
+    /// its colour: none if some of those were given up, or with no `from`
+    /// (it looks over all it keeps); and how many are noted now. Noted from
+    /// its first read on, within a bound; the rest of a change (a new text,
+    /// a size) is as it is for any other.
+    #[doc(hidden)]
+    pub fn text_recolors(&self, from: Option<u64>) -> (u64, Option<&[NodeId]>) {
+        // From now on a text's colour change is noted.
+        self.recolors_read.set(true);
+        let recolors = self
+            .asked
+            .get_or_init(Box::default)
+            .recolors
+            .get_or_init(Default::default);
+        let count = recolors.dropped + recolors.noted.len() as u64;
+        let since = from
+            .and_then(|from| from.checked_sub(recolors.dropped))
+            .map(|at| &recolors.noted[(at as usize).min(recolors.noted.len())..]);
+        (count, since)
+    }
+    /// Note text `id`'s colour changed (`text_recolors`), while a renderer
+    /// reads them. Cold: a colour set runs as it did.
+    #[cold]
+    #[inline(never)]
+    fn note_text_recolor(&mut self, id: NodeId) {
+        let Some(recolors) = self
+            .asked
+            .get_mut()
+            .and_then(|asked| asked.recolors.get_mut())
+        else {
+            return;
+        };
+        if recolors.noted.len() >= TEXT_RECOLORS_KEPT {
+            recolors.dropped += recolors.noted.len() as u64;
+            recolors.noted.clear();
+        }
+        recolors.noted.push(id);
     }
     /// The nodes removed in the flushes given (every flush counted, as
     /// [`Scene::repaints`]), and since: each node of a subtree removed, so a
@@ -16738,24 +19638,12 @@ impl Scene {
                     dy,
                     serial: 0,
                 }),
-                None => {
-                    // What was damaged in it since it moved (a node gone, a
-                    // box laid out again) was taken where the content is
-                    // now, but painted where it was: there too.
-                    self.damage_before_move(id, clip, dx, dy);
-                    // Everything the content painted, at both positions.
-                    let now = self.node(id).transform;
-                    let now_exact = self.scroll_exact_or(id, now);
-                    self.set_scroll_exact(id, from);
-                    self.node_mut(id).transform = Transform {
-                        x: from.0 as f32,
-                        y: from.1 as f32,
-                    };
-                    self.damage_subtree(id);
-                    self.set_scroll_exact(id, now_exact);
-                    self.node_mut(id).transform = now;
-                    self.damage_subtree(id);
-                }
+                // Repainted, all it shows: what it painted before the move
+                // (its walk at the old offset can't find what went since,
+                // and what was damaged after the move was taken at the new
+                // offset, perhaps out of the view) and what it paints now.
+                // Its content paints nowhere else.
+                None => self.add_damage(clip.unwrap_or(self.viewport)),
             }
         }
         // (One move, the usual frame, asks nothing.)
@@ -16824,62 +19712,66 @@ impl Scene {
             }
         }
     }
-    /// For scroll content `id` that moved by `dx`, `dy` this frame and repaints
-    /// rather than copies: this frame's damage inside its view (`clip`, or the
-    /// viewport), also where it lay before the move. Damage taken after the
-    /// move (a removed node's, a relaid box's old place) is where the content
-    /// is now, and its pixels are where it was; the move itself repaints only
-    /// what the content still holds. Under a transformed ancestor the move's
-    /// distance in the window is not `dx`, `dy`: the view repaints.
-    #[cold]
-    #[inline(never)]
-    fn damage_before_move(&mut self, id: NodeId, clip: Option<Rect>, dx: f32, dy: f32) {
-        if self.damage.is_empty() || self.damage_is_full() {
-            return;
-        }
-        let clip = clip.unwrap_or(self.viewport);
-        if self.transformed > 0 && self.ancestors(id).any(|node| self.node(node).transformed()) {
-            self.add_damage(clip);
-            return;
-        }
-        // (Wherever it was taken: after a jump past the view, a node gone
-        // was damaged outside it, and painted in it.)
-        let before: Vec<Rect> = (self.damage.iter())
-            .filter_map(|rect| {
-                Rect::from(*rect)
-                    .translated(Transform { x: -dx, y: -dy })
-                    .intersection(clip)
-            })
-            .collect();
-        for rect in before {
-            self.add_damage(rect);
-        }
-    }
-    /// Isolates this subtree into an offscreen group. Opacity then applies once to
-    /// overlapping children. Legacy nodes retain per-primitive inherited opacity.
+    /// Isolates this subtree into an offscreen group, whatever it holds:
+    /// its opacity, filters and blend then apply once, to the group. A
+    /// translucent node groups without it where what it paints overlaps
+    /// (`Isolation`); isolated, it is a layer even where nothing does, and
+    /// keeps its pixels across transform and opacity changes.
     pub fn set_isolated(&mut self, id: NodeId, isolated: bool) {
-        if self.node(id).isolated == isolated {
+        let node = self.node(id);
+        // Grouped, a layer not isolated, is looked at again out of line.
+        if node.isolated == isolated && (!isolated || node.boxed & GROUPED == 0) {
+            return;
+        }
+        self.isolation_changed(id, isolated);
+    }
+    /// `set_isolated` changing it. Out of line: the setter, called with
+    /// what nearly always is already so, stays a test.
+    #[inline(never)]
+    fn isolation_changed(&mut self, id: NodeId, isolated: bool) {
+        let was = self.node(id).isolation();
+        if (was == Isolation::Isolated) == isolated {
+            return;
+        }
+        let now = match isolated {
+            true => Isolation::Isolated,
+            // Translucent: looked at for overlap as the next flush starts.
+            false if translucent(self.node(id).effects.opacity) => Isolation::Queued,
+            false => Isolation::None,
+        };
+        // A group already, it stays one: nothing paints otherwise.
+        if was.layer() && now == Isolation::Isolated {
+            self.node_mut(id).set_isolation(now);
+            self.recount(was, now);
             return;
         }
         self.damage_subtree(id);
-        if isolated {
-            self.isolation_count += 1;
-        } else {
-            self.isolation_count -= 1;
+        self.recount(was, now);
+        if now == Isolation::Queued {
+            self.regroup.push(id);
+            self.grouping = true;
         }
-        self.node_mut(id).isolated = isolated;
+        self.node_mut(id).set_isolation(now);
         self.invalidate(id, PAINT);
     }
-    /// Whether `id` renders as a group into a cached layer (`isolated`).
+    /// Whether `set_isolated` isolated `id`. A translucent node over
+    /// overlapping content paints as a group too (`is_layer`).
     pub fn is_isolated(&self, id: NodeId) -> bool {
-        self.node(id).isolated
+        self.node(id).isolation() == Isolation::Isolated
+    }
+    /// Whether `id` is translucent over content that overlaps, so composites
+    /// as a group (a layer) without being isolated: what CSS's opacity does.
+    #[doc(hidden)]
+    pub fn is_grouped(&self, id: NodeId) -> bool {
+        self.node(id).isolation() == Isolation::Grouped
     }
     /// Counts changes to `id`'s layer contents: a renderer repaints its
     /// cached layer when this changes.
     pub fn layer_revision(&self, id: NodeId) -> u64 {
         self.node(id).layer_revision
     }
-    /// The isolated nodes.
+    /// The nodes that paint as groups: isolated, or translucent over
+    /// overlapping content.
     pub fn isolated_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.slots.iter().enumerate().filter_map(|(index, slot)| {
             slot.node
@@ -16958,7 +19850,13 @@ impl Scene {
     /// True when any node applies a backdrop blur or reads the backdrop, whose
     /// output depends on pixels outside its own subtree.
     pub fn has_backdrop_blur(&self) -> bool {
-        !self.blur_nodes.is_empty() || !self.backdrop_readers().is_empty()
+        self.has_blur_filter() || !self.backdrop_readers().is_empty()
+    }
+    /// Whether any node applies a blur filter, excluding shaders that only
+    /// read the backdrop. The renderer can skip its search for filter draws.
+    #[doc(hidden)]
+    pub fn has_blur_filter(&self) -> bool {
+        !self.blur_nodes.is_empty()
     }
     /// Whether something in `id`'s subtree draws from outside it, which a
     /// copy of its pixels can't carry: a backdrop filter, or a layer shader
@@ -17422,6 +20320,37 @@ impl Scene {
                 }
             }
         }
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|cold| !cold.placed.is_empty())
+        {
+            self.count_placed_off_grid();
+        }
+    }
+    /// Each node its translation places (`set_placed_by_translation`)
+    /// counted `OFF_GRID`, wherever layout put its box, so a snapping walk
+    /// reaches it (`snapped_bounds`). Only scenes holding one get here.
+    #[cold]
+    #[inline(never)]
+    fn count_placed_off_grid(&mut self) {
+        if self.pixel_scale <= 0. {
+            return;
+        }
+        let Some(cold) = &self.cold else {
+            return;
+        };
+        let ids: Vec<NodeId> = cold.placed.iter().copied().collect();
+        for id in ids {
+            if !self.contains(id) {
+                continue;
+            }
+            let node = self.tree_node_mut(id);
+            if node.boxed & OFF_GRID == 0 {
+                node.boxed |= OFF_GRID;
+                self.off_grid_count += 1;
+            }
+        }
     }
     /// Whether a paint walk from `root` puts its boxes' edges on whole
     /// device pixels (`snapped_bounds`): with a pixel scale, from the window or
@@ -17472,20 +20401,38 @@ impl Scene {
         }
         // Items share their clips, most in runs: the last one's, snapped.
         let mut last = SnappedClip::NONE;
-        for item in items {
-            self.snap_item(item.id, &mut item.bounds, &mut item.clip, &mut last);
+        // Most scenes place no box by its translation
+        // (`set_placed_by_translation`): their items aren't asked.
+        match self
+            .cold
+            .as_ref()
+            .is_some_and(|cold| !cold.placed.is_empty())
+        {
+            false => {
+                for item in items {
+                    self.snap_item::<false>(item.id, &mut item.bounds, &mut item.clip, &mut last);
+                }
+            }
+            true => {
+                for item in items {
+                    self.snap_item::<true>(item.id, &mut item.bounds, &mut item.clip, &mut last);
+                }
+            }
         }
     }
     /// An item's box (`snapped_bounds`) and its clip on whole device
-    /// pixels, its clip by the same rule (each edge to the pixels whose
-    /// centres it holds), as a scroll's copy moves it (`resolve_moves`).
-    /// An item sharing nothing with its clip keeps both as laid out, as
-    /// main paints it: its clip snapped, a hairline beside it would show
-    /// inside, as would the box's own pixel each way. A walk leaves out
-    /// such an item only where its ink misses its clip, so the walks that
-    /// leave it out and those that keep it paint alike.
+    /// pixels, its clip by the same rule (each edge to its nearest pixel,
+    /// `snap_box`), as a scroll's copy moves it (`resolve_moves`).
+    /// An item sharing nothing with its clip keeps its box as laid out,
+    /// its clip in to the pixels it holds whole (`clip_within`): snapped
+    /// to the nearest, a hairline beside it would show inside, as would
+    /// the box's own pixel each way, or the part of a pixel its edge
+    /// covers past the clip's. A walk leaves out such an item only where
+    /// its ink misses its clip, so the walks that leave it out and those
+    /// that keep it paint alike. `PLACED`: some node's translation may
+    /// place it (`set_placed_by_translation`).
     #[inline]
-    fn snap_item(
+    fn snap_item<const PLACED: bool>(
         &self,
         id: NodeId,
         bounds: &mut Rect,
@@ -17509,7 +20456,7 @@ impl Scene {
         #[cfg(debug_assertions)]
         assert_eq!(
             node.boxed & OFF_GRID != 0,
-            self.off_grid(node.bounds),
+            self.off_grid(node.bounds) || self.pixel_scale > 0. && self.placed_by_translation(id),
             "off_grid stale for {:?} at {}",
             node.bounds,
             self.pixel_scale
@@ -17523,14 +20470,23 @@ impl Scene {
         if !moves && !clip_moves {
             return;
         }
-        if clip.is_some_and(|laid| !bounds.intersects(laid)) {
+        if let Some(laid) = *clip
+            && !bounds.intersects(laid)
+        {
+            *clip = Some(clip_within(laid, self.pixel_scale));
             return;
         }
         if clip_moves {
             *clip = Some(last.snapped);
         }
         if moves {
-            *bounds = self.snapped_bounds(node, *bounds);
+            // (One call of `snapped_bounds`, inlined here as it always was:
+            // a placed box's own snap is out of line.)
+            *bounds = match PLACED && self.placed_by_translation(id) {
+                true => self.placed_bounds(node, *bounds),
+                false => None,
+            }
+            .unwrap_or_else(|| self.snapped_bounds(node, *bounds));
         }
     }
     /// Whether a kept frame's item (`item_in`, `box_in`) is snapped: as
@@ -17538,6 +20494,20 @@ impl Scene {
     /// the walk's root's.
     fn kept_snaps(&self, id: NodeId) -> bool {
         self.snap_needed() && self.walk_snaps(Some(id))
+    }
+    /// `snapped_bounds` for a box its translation places
+    /// (`set_placed_by_translation`): each edge of its box as translated on
+    /// its nearest device pixel, as Blink snaps a box laid out there. None
+    /// for a transformed node, or one that isn't a box: `snapped_bounds`
+    /// has it.
+    #[cold]
+    #[inline(never)]
+    fn placed_bounds(&self, node: &Node, shown: Rect) -> Option<Rect> {
+        let boxed = matches!(
+            node.kind,
+            NodeKind::Rect(_) | NodeKind::Quad(_) | NodeKind::Panel { .. }
+        );
+        (boxed && !node.transformed()).then(|| snap_box(shown, self.pixel_scale))
     }
     /// `node`'s box `shown` (its layout box moved by its translations),
     /// off the grid or perhaps off it, as a walk that snaps paints it: its
@@ -17554,6 +20524,7 @@ impl Scene {
                     | NodeKind::Quad(_)
                     | NodeKind::Panel { .. }
                     | NodeKind::Image(_)
+                    | NodeKind::Svg(_)
                     | NodeKind::Container(_)
             )
         {
@@ -17573,6 +20544,39 @@ impl Scene {
             snapped.width,
             snapped.height,
         )
+    }
+    /// Node `id`'s box as laid out, in the points of its box as a walk that
+    /// snaps paints it (`snapped_bounds`), where that moved it and it has
+    /// layered backgrounds (`Background::Layers`): Blink lays a background's
+    /// boxes out from the box as laid out, each edge then on its own pixel.
+    /// Plumbing for zgx-gpu, not a stable API.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn background_laid_out(&self, id: NodeId) -> Option<Rect> {
+        let node = self.node(id);
+        let (NodeKind::Quad(quad) | NodeKind::Panel { quad, .. }) = &node.kind else {
+            return None;
+        };
+        let layered = (quad.decoration.as_ref()).is_some_and(|detail| {
+            matches!(
+                detail.background,
+                Some(crate::decoration::Background::Layers(_))
+            )
+        });
+        if !layered || node.boxed & OFF_GRID == 0 || !self.kept_snaps(id) {
+            return None;
+        }
+        let snapped = self.snapped_bounds(node, node.bounds);
+        let laid = node.bounds;
+        (snapped != laid).then(|| {
+            Rect::new(
+                laid.x - snapped.x,
+                laid.y - snapped.y,
+                laid.width,
+                laid.height,
+            )
+        })
     }
     /// A kept frame's item (`item_in`) on whole device pixels, as the walk
     /// that recorded it put its boxes (`snap_items`). A renderer calls it
@@ -17825,7 +20829,20 @@ struct AskedFor {
     /// What `paints_plainly` knows of the nodes that may paint otherwise,
     /// made at its first look.
     plain: std::cell::OnceCell<Box<std::cell::RefCell<PlainLook>>>,
+    /// The texts whose colour changed (`text_recolors`), made as a renderer
+    /// first reads them: a scene none reads notes none.
+    recolors: std::cell::OnceCell<TextRecolors>,
 }
+/// `Scene::text_recolors`: the texts noted, after `dropped` given up.
+#[derive(Default)]
+struct TextRecolors {
+    noted: Vec<NodeId>,
+    dropped: u64,
+}
+/// The most texts `TextRecolors` keeps: past them, a renderer behind
+/// looks over all it keeps.
+const TEXT_RECOLORS_KEPT: usize = 4096;
+
 #[derive(Default)]
 struct ResourceChanges {
     noted: Vec<NodeId>,
@@ -17850,7 +20867,7 @@ extern "C" fn snap_kept_entry(
     clip: &mut Option<Rect>,
 ) {
     if scene.kept_snaps(id) {
-        scene.snap_item(id, bounds, clip, &mut SnappedClip::fresh());
+        scene.snap_item::<true>(id, bounds, clip, &mut SnappedClip::fresh());
     }
 }
 /// `snap_kept_entry`, unwinding, in a debug build.
@@ -17858,7 +20875,7 @@ extern "C" fn snap_kept_entry(
 #[inline(never)]
 fn snap_kept_entry(scene: &Scene, id: NodeId, bounds: &mut Rect, clip: &mut Option<Rect>) {
     if scene.kept_snaps(id) {
-        scene.snap_item(id, bounds, clip, &mut SnappedClip::fresh());
+        scene.snap_item::<true>(id, bounds, clip, &mut SnappedClip::fresh());
     }
 }
 /// The last clip a snapping pass met (`Scene::snap_item`), by its bits,
@@ -17976,19 +20993,38 @@ fn snap_items_entry(
 fn snap_clip(rect: Rect, scale: f32) -> Rect {
     snap_box(rect, scale)
 }
+/// `rect` in to the device pixels at `scale` it holds whole: the clip of
+/// an item sharing nothing with it (`Scene::snap_item`), whose scissor,
+/// put on pixels outward (zgx-gpu), then opens none its box touches.
+#[cold]
+#[inline(never)]
+fn clip_within(rect: Rect, scale: f32) -> Rect {
+    // (An edge an ulp off a pixel, as at 2.2x, is on it.)
+    let inward = |v: f32| (v * scale - 1e-3).ceil() / scale;
+    let outward = |v: f32| (v * scale + 1e-3).floor() / scale;
+    let (x, y) = (inward(rect.x), inward(rect.y));
+    let (right, bottom) = (outward(rect.x + rect.width), outward(rect.y + rect.height));
+    Rect::new(x, y, (right - x).max(0.), (bottom - y).max(0.))
+}
 /// `rect`'s edges on whole device pixels at `scale`, each on its own (boxes
-/// sharing an edge share it still): the pixels painted are those whose
-/// centres lie in `rect`, so a press on any of them hits it (an edge half
-/// a pixel in rounds inward, `ceil(v - 0.5)`). A box with any size keeps a
-/// pixel each way.
+/// sharing an edge share it still): each edge to its nearest pixel, one
+/// half a pixel across going right or down, `floor(v + 0.5)`, as Blink
+/// rounds a box's painted edges (`LayoutUnit::Round`). The pixels painted
+/// are those whose centres lie in `rect`, a centre on its left or top edge
+/// left to the box before it. A box with any size keeps a pixel each way.
+/// Whether a normal line rounds otherwise at pixel scale `scale`
+/// (`LineHeight::normal_at`): at any but 1x, or none.
+fn rounds_lines(scale: f32) -> bool {
+    crate::text_layout::LineHeight::normal_at(scale) != crate::text_layout::LineHeight::NORMAL
+}
 fn snap_box(rect: Rect, scale: f32) -> Rect {
-    // `ceil` without a call: x86-64's baseline has no rounding instruction.
-    // Truncation is `ceil` for what's at or below zero; above it, one up
-    // unless already whole.
+    // `floor` without a call: x86-64's baseline has no rounding
+    // instruction. Truncation is `floor` for what's at or above zero;
+    // below it, one down unless already whole.
     #[inline(always)]
-    fn ceil(at: f32) -> i32 {
+    fn floor(at: f32) -> i32 {
         let whole = at as i32;
-        whole + i32::from((whole as f32) < at)
+        whole - i32::from((whole as f32) > at)
     }
     // An edge's device pixel, and whether it lies on it already: such an
     // edge keeps its own value, as a pixel's multiple at a scale like 2.2
@@ -18000,7 +21036,7 @@ fn snap_box(rect: Rect, scale: f32) -> Rect {
         if at.is_nan() || at.abs() >= 2e9 {
             return (0, true);
         }
-        let pixel = ceil(at - 0.5);
+        let pixel = floor(at + 0.5);
         (pixel, (at - pixel as f32).abs() < 1e-3)
     }
     let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
@@ -18042,7 +21078,7 @@ fn snap_flagged(rect: Rect, scale: f32) -> Rect {
     }
     Rect::new(left, top, right - left, bottom - top)
 }
-/// `edges` at `scale`: each one's device pixel, `ceil(v * scale - 0.5)`;
+/// `edges` at `scale`: each one's device pixel, `floor(v * scale + 0.5)`;
 /// the edge as painted, that pixel back in points, or the edge as it is
 /// where it lies on its pixel already (or past an `i32`, or not a
 /// number); and which kept theirs. SSE2 and NEON are each target's
@@ -18058,11 +21094,11 @@ fn snap_edges(edges: [f32; 4], scale: f32) -> ([i32; 4], [f32; 4], [bool; 4]) {
         let value = _mm_setr_ps(edges[0], edges[1], edges[2], edges[3]);
         let scale = _mm_set1_ps(scale);
         let at = _mm_mul_ps(value, scale);
-        let centre = _mm_sub_ps(at, _mm_set1_ps(0.5));
-        // `ceil`: truncated, one up where that fell below (a mask is -1).
+        let centre = _mm_add_ps(at, _mm_set1_ps(0.5));
+        // `floor`: truncated, one down where that rose above (a mask is -1).
         let whole = _mm_cvttps_epi32(centre);
-        let below = _mm_cmplt_ps(_mm_cvtepi32_ps(whole), centre);
-        let pixel = _mm_sub_epi32(whole, _mm_castps_si128(below));
+        let above = _mm_cmpgt_ps(_mm_cvtepi32_ps(whole), centre);
+        let pixel = _mm_add_epi32(whole, _mm_castps_si128(above));
         let pixel_at = _mm_cvtepi32_ps(pixel);
         let unsigned = |v| _mm_andnot_ps(_mm_set1_ps(-0.), v);
         let on = _mm_cmplt_ps(unsigned(_mm_sub_ps(at, pixel_at)), _mm_set1_ps(1e-3));
@@ -18100,7 +21136,7 @@ fn snap_edges(edges: [f32; 4], scale: f32) -> ([i32; 4], [f32; 4], [bool; 4]) {
         let value = core::mem::transmute::<[f32; 4], float32x4_t>(edges);
         let scale = vdupq_n_f32(scale);
         let at = vmulq_f32(value, scale);
-        let pixel_at = vrndpq_f32(vsubq_f32(at, vdupq_n_f32(0.5)));
+        let pixel_at = vrndmq_f32(vaddq_f32(at, vdupq_n_f32(0.5)));
         let on = vcltq_f32(vabdq_f32(at, pixel_at), vdupq_n_f32(1e-3));
         // Past an `i32`, or not a number (no comparison holds for it).
         let tame = vcltq_f32(vabsq_f32(at), vdupq_n_f32(2e9));
@@ -18130,7 +21166,7 @@ fn snap_edges(edges: [f32; 4], scale: f32) -> ([i32; 4], [f32; 4], [bool; 4]) {
         if at.is_nan() || at.abs() >= 2e9 {
             continue;
         }
-        let pixel = (at - 0.5).ceil();
+        let pixel = (at + 0.5).floor();
         pixels[lane] = pixel as i32;
         if (at - pixel).abs() >= 1e-3 {
             (out[lane], on[lane]) = (pixel / scale, false);
@@ -18204,21 +21240,46 @@ fn rounded_clip(inherited: RoundedClip, node: &Node, bounds: Rect) -> RoundedCli
         Some(detail) => (detail.corners, detail.clip_feather),
         None => (None, 0.),
     };
-    let corners = corners.unwrap_or(crate::decoration::Corners::all(quad.radius));
-    let most = bounds.width.min(bounds.height).max(0.) / 2.;
-    let radius = |value: f32| {
-        if value.is_finite() {
-            value.clamp(0., most)
-        } else {
-            0.
+    if corners.is_some() {
+        return fitted_clip(inherited, node, quad, bounds, feather);
+    }
+    own_clip::<false>(inherited, node, quad, bounds, feather)
+}
+/// `rounded_clip` for a box with radii of its own per corner, out of the
+/// way of the many with one.
+#[cold]
+#[inline(never)]
+fn fitted_clip(
+    inherited: RoundedClip,
+    node: &Node,
+    quad: &QuadStyle,
+    bounds: Rect,
+    feather: f32,
+) -> RoundedClip {
+    own_clip::<true>(inherited, node, quad, bounds, feather)
+}
+/// A box's own rounded clip ahead of `inherited`: its corners `FITTED` as
+/// CSS fits them (`native_view::corner_radii`), or its one radius, then
+/// each held to half the box.
+#[inline(always)]
+fn own_clip<const FITTED: bool>(
+    inherited: RoundedClip,
+    node: &Node,
+    quad: &QuadStyle,
+    bounds: Rect,
+    feather: f32,
+) -> RoundedClip {
+    let radii = match FITTED {
+        true => crate::native_view::corner_radii(&node.kind, bounds),
+        false => {
+            let most = bounds.width.min(bounds.height).max(0.) / 2.;
+            let radius = match quad.radius.is_finite() {
+                true => quad.radius.clamp(0., most),
+                false => 0.,
+            };
+            [radius; 4]
         }
     };
-    let radii = [
-        radius(corners.top_left),
-        radius(corners.top_right),
-        radius(corners.bottom_right),
-        radius(corners.bottom_left),
-    ];
     if radii.iter().all(|radius| *radius <= 0.) && feather <= 0. {
         return inherited;
     }
@@ -18289,15 +21350,120 @@ fn clip_axes(style: &Style) -> (bool, bool) {
         options.and_then(|o| o.clip_y).unwrap_or(style.clip),
     )
 }
-/// `rect` with its edges out to whole points (see `Scene::add_damage`).
+/// `rect` with its edges out to whole points (see `Scene::add_damage`):
+/// its near edges floored, its far ones ceiled as `-floor(-v)`, the four at
+/// once (`floored`).
 #[inline(always)]
 fn quantized(rect: Rect) -> Rect {
-    Rect::new(
-        rect.x.floor(),
-        rect.y.floor(),
-        (rect.x + rect.width).ceil() - rect.x.floor(),
-        (rect.y + rect.height).ceil() - rect.y.floor(),
-    )
+    let [x, y, right, bottom] = floored([
+        rect.x,
+        rect.y,
+        -(rect.x + rect.width),
+        -(rect.y + rect.height),
+    ]);
+    Rect::new(x, y, -right - x, -bottom - y)
+}
+/// Each of `v` floored, equal to `f32::floor` (if not in a zero's sign:
+/// -0.5 to 0 here, -0 there; an edge either way). On x86-64's baseline,
+/// where `floor` is a call into libm (damage quantizes four edges a
+/// rectangle: a terminal's frame, thousands), the four in SSE2 at once:
+/// truncated, one down where that rose above; from 2^23 on (and NaN and
+/// the infinities) as they are, whole already.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+#[inline(always)]
+fn floored(v: [f32; 4]) -> [f32; 4] {
+    use core::arch::x86_64::*;
+    // SAFETY: SSE2 is x86-64's baseline: every x86-64 processor has it.
+    // `__m128` is 16 bytes, as four `f32`s are, every bit pattern of each
+    // valid.
+    unsafe {
+        let value = _mm_setr_ps(v[0], v[1], v[2], v[3]);
+        let whole = _mm_cvttps_epi32(value);
+        let above = _mm_cmpgt_ps(_mm_cvtepi32_ps(whole), value);
+        // A mask is -1: the step down.
+        let floor = _mm_cvtepi32_ps(_mm_add_epi32(whole, _mm_castps_si128(above)));
+        // No comparison holds for NaN: it is kept.
+        let small = _mm_cmplt_ps(
+            _mm_andnot_ps(_mm_set1_ps(-0.), value),
+            _mm_set1_ps(8_388_608.),
+        );
+        let out = _mm_or_ps(_mm_and_ps(small, floor), _mm_andnot_ps(small, value));
+        core::mem::transmute::<__m128, [f32; 4]>(out)
+    }
+}
+/// `floored` where `floor` is an instruction.
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
+#[inline(always)]
+fn floored(v: [f32; 4]) -> [f32; 4] {
+    v.map(f32::floor)
+}
+/// Whether `node` has never held a child: its list has no room, so the
+/// first one appended grows it (`append_as`), where a translucent parent
+/// is looked for (`child_added`). One emptied keeps its room, and is watched instead.
+fn never_held(node: &Node) -> bool {
+    // SAFETY: only its capacity is read, as `children_raw` reads its length.
+    unsafe { &*node.children.get() }.capacity() == 0
+}
+/// Whether an opacity makes a group of what overlaps: one painting nothing
+/// or all of it needs none.
+#[inline(always)]
+fn translucent(opacity: f32) -> bool {
+    opacity > 0. && opacity < 1.
+}
+/// `translucent` on a stored opacity's bits less one, as `either_at_an_end`
+/// (0's wrap to the largest; -0's, and any negative, are above 1's): one
+/// integer test where a first child is appended (`append_as`). Not in the
+/// setters: there it compiled their opacity tests worse.
+#[inline(always)]
+fn translucent_bits(opacity: f32) -> bool {
+    opacity.to_bits().wrapping_sub(1) < 1f32.to_bits() - 1
+}
+/// Whether two boxes are the same, bit for bit: integer compares, no
+/// unordered case (a box `-0` wide against `0` differs, a look for nothing).
+#[inline(always)]
+fn same_box(a: Rect, b: Rect) -> bool {
+    [a.x, a.y, a.width, a.height].map(f32::to_bits)
+        == [b.x, b.y, b.width, b.height].map(f32::to_bits)
+}
+/// Whether either of two opacities (clamped, `finite_opacity`) may be at
+/// an end, 0 or 1, on their bits less one: 0's wrap to the largest, 1's is
+/// `1f32.to_bits() - 1`, and each between is below it. Two between can OR
+/// to it (rarely): a look for nothing. As cheap as main's test for 0 it
+/// takes the place of, where an animation sets opacities between each
+/// frame.
+#[inline(always)]
+fn either_at_an_end(a: f32, b: f32) -> bool {
+    (a.to_bits().wrapping_sub(1) | b.to_bits().wrapping_sub(1)) >= 1f32.to_bits() - 1
+}
+/// Whether a radius (clamped, `finite_radius`: 0 or positive) blurs, on its
+/// bits: no zero to compare with kept in a register.
+#[inline(always)]
+fn blurs(radius: f32) -> bool {
+    radius.to_bits() as i32 > 0
+}
+/// Whether any two of `inks` share area (touching edges share none).
+/// Sorted by their tops, each is compared with those starting above its
+/// bottom: a column or a row of boxes costs about its sort.
+fn any_overlap(inks: &mut [Rect]) -> bool {
+    if inks.len() < 2 {
+        return false;
+    }
+    inks.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
+    for (at, a) in inks.iter().enumerate() {
+        if a.width <= 0. || a.height <= 0. {
+            continue;
+        }
+        let bottom = a.y + a.height;
+        for b in &inks[at + 1..] {
+            if b.y >= bottom {
+                break;
+            }
+            if b.width > 0. && b.height > 0. && b.x < a.x + a.width && a.x < b.x + b.width {
+                return true;
+            }
+        }
+    }
+    false
 }
 fn clipped_bounds(parent: Option<Rect>, bounds: Rect, style: &Style) -> Option<Rect> {
     let (x, y) = clip_axes(style);
@@ -18399,9 +21565,15 @@ macro_rules! layer_items_walk_impl {
         } else {
             Some(scene.viewport)
         };
-        // Sized as the last walk was, rather than grown from nothing each frame.
+        // Sized as the last walk of its kind was, rather than grown from
+        // nothing each frame.
+        let walk = if $around_flag {
+            2
+        } else {
+            usize::from(damage.is_some())
+        };
         let (stack_hint, items_hint) = match from {
-            None => scene.walk_hints.get()[usize::from(damage.is_some())],
+            None => scene.walk_hints[walk].get(),
             Some(_) => (1, 0),
         };
         let mut stack = Vec::with_capacity(stack_hint.max(1));
@@ -18708,9 +21880,7 @@ macro_rules! layer_items_walk_impl {
         }
         // (A subtree's walk leaves the window's hints.)
         if from.is_none() {
-            let mut hints = scene.walk_hints.get();
-            hints[usize::from(damage.is_some())] = (deepest, result.len());
-            scene.walk_hints.set(hints);
+            scene.walk_hints[walk].set((deepest, result.len()));
         }
         // Painted outside their parent's fade (a scroll view's scrollbar):
         // put right after the walk, which takes no check for them.
@@ -18932,10 +22102,81 @@ impl<'a> Iterator for PaintIter<'a> {
 
 #[cfg(test)]
 mod tests {
-    /// `snap_box` rounds each edge as `ceil(v * scale - 0.5)` would, without
-    /// the call: below zero, at halves, on whole pixels, at 1x and 2x.
+    /// `floored` equals libm's `floor`, and `quantized` rounds a rectangle's
+    /// edges as `floor` and `ceil` do: either side of zero, at and past
+    /// 2^23, at the last fraction below a whole, and at NaN and the
+    /// infinities.
     #[test]
-    fn snapped_edges_are_ceil_of_the_pixel_centres() {
+    fn quantized_edges_are_libms_floor_and_ceil() {
+        use super::{Rect, floored, quantized};
+        let mut values = vec![
+            0.,
+            -0.,
+            0.5,
+            -0.5,
+            1.,
+            -1.,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            8_388_607.5,
+            -8_388_607.5,
+            8_388_608.,
+            -8_388_608.,
+            16_777_217.,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for i in -2000..2000 {
+            let v = i as f32 / 16.;
+            values.extend([v, v + 0.01, f32::from_bits(v.to_bits() + 1), v - 0.01]);
+        }
+        values.extend([1., 7., 100., 4096., 1e6].map(|v: f32| f32::from_bits(v.to_bits() - 1)));
+        let same = |a: f32, b: f32| a == b || a.is_nan() && b.is_nan();
+        for (i, &v) in values.iter().enumerate() {
+            // Each lane on its own: its neighbours some other value.
+            let others = [values[(i + 1) % values.len()], -v, values[i / 2]];
+            for lane in 0..4 {
+                let mut four = [0.; 4];
+                four[lane] = v;
+                for (at, other) in (0..4).filter(|&at| at != lane).zip(others) {
+                    four[at] = other;
+                }
+                let floor = floored(four);
+                for at in 0..4 {
+                    assert!(
+                        same(floor[at], four[at].floor()),
+                        "floor {:?}: {:?}",
+                        four[at],
+                        floor[at]
+                    );
+                }
+            }
+            let size = values[(i * 7 + 3) % values.len()].abs();
+            let rect = Rect::new(v, -v, size, v.abs());
+            let (x, y) = (rect.x.floor(), rect.y.floor());
+            let libm = [
+                x,
+                y,
+                (rect.x + rect.width).ceil() - x,
+                (rect.y + rect.height).ceil() - y,
+            ];
+            let out = quantized(rect);
+            for (got, want) in [out.x, out.y, out.width, out.height].into_iter().zip(libm) {
+                assert!(
+                    same(got, want),
+                    "quantized {rect:?}: {out:?}, libm {libm:?}"
+                );
+            }
+        }
+    }
+    /// `snap_box` rounds each edge as `floor(v * scale + 0.5)` would,
+    /// without the call: below zero, at halves (up, as Blink rounds), on
+    /// whole pixels, at 1x and 2x.
+    #[test]
+    fn snapped_edges_round_to_the_nearest_pixel_halves_up() {
         use super::{Rect, snap_box};
         for scale in [1f32, 2., 1.5] {
             for i in -400..400 {
@@ -18943,7 +22184,7 @@ mod tests {
                 let rect = snap_box(Rect::new(at, -at, 10., 10.), scale);
                 // Device pixels: at 1.5x a step's multiple and a division
                 // may part in the last bit.
-                let want = |v: f32| (v * scale - 0.5).ceil();
+                let want = |v: f32| (v * scale + 0.5).floor();
                 let pixel = |v: f32| (v * scale).round();
                 assert_eq!(pixel(rect.x), want(at), "{scale} x {at}");
                 assert_eq!(pixel(rect.y), want(-at), "{scale} y {at}");
@@ -18998,14 +22239,14 @@ mod tests {
         assert_eq!(width(&scene), Some(10.));
         // Off the grid now, laid out but not yet flushed: its bit, noted on
         // the grid, would paint it 10.5 wide, between pixels. Its right edge
-        // is on the pixel whose centre it holds: 10.
+        // is on its nearest pixel, half a pixel rounding right: 11.
         scene.set_style(panel, sized(10.5));
         scene.prepare_layout();
-        assert_eq!(width(&scene), Some(10.));
+        assert_eq!(width(&scene), Some(11.));
         // And so after the flush that notes it.
         scene.flush();
         assert!(scene.node(panel).boxed & OFF_GRID != 0);
-        assert_eq!(width(&scene), Some(10.));
+        assert_eq!(width(&scene), Some(11.));
     }
     /// The vector rounding of an off-grid box is `snap_box`'s, bit for bit:
     /// edges between pixels and on them, slivers, at whole and other
@@ -19051,6 +22292,65 @@ mod tests {
         // Past an `i32`'s pixels, as it is.
         let huge = Rect::new(-1e12, -1e12, 2e12, 2e12);
         assert_eq!(snap_box(huge, 2.), huge);
+    }
+    /// Children reserved for before they are appended take one allocation of
+    /// their size; as many as a list's first room take that room as ever,
+    /// and a list that will be long grows as ever, so that its outgrowing is
+    /// seen (`long_lists`).
+    #[test]
+    fn reserved_children_take_their_room_at_once_unless_few_or_long() {
+        let mut scene = Scene::new(200., 200.);
+        let root = scene.root();
+        let few = scene.append(root, NodeKind::Container(Layout::Column), Style::default());
+        scene.reserve_children(few, FIRST_CHILD_ROOM);
+        assert_eq!(scene.node_mut(few).children.get_mut().capacity(), 0);
+        scene.append(few, NodeKind::Container(Layout::Row), Style::default());
+        assert_eq!(
+            scene.node_mut(few).children.get_mut().capacity(),
+            FIRST_CHILD_ROOM,
+            "a list's first room"
+        );
+        let short = scene.append(root, NodeKind::Container(Layout::Column), Style::default());
+        scene.reserve_children(short, 5);
+        for _ in 0..5 {
+            scene.append(short, NodeKind::Container(Layout::Row), Style::default());
+        }
+        assert_eq!(scene.node_mut(short).children.get_mut().capacity(), 5);
+        let long = scene.append(root, NodeKind::Container(Layout::Column), Style::default());
+        scene.reserve_children(long, 100);
+        assert_eq!(scene.node_mut(long).children.get_mut().capacity(), 0);
+        for _ in 0..100 {
+            scene.append(long, NodeKind::Container(Layout::Row), Style::default());
+        }
+        assert!(scene.long_lists, "a long list's outgrowing is seen");
+    }
+    /// A long list's rows take their nodes' room at once, as many again as
+    /// its first row makes, not doubling as they come; freed slots are
+    /// taken before more are made.
+    #[test]
+    fn a_long_lists_nodes_take_their_room_at_once() {
+        use crate::compose::prelude::*;
+        let mut ui = crate::widgets::Ui::new(400., 300.);
+        let rows = (0..100).map(|i| row().child(text(format!("{i}"))).child(text("MB")));
+        ui.mount(column().children(rows));
+        let scene = ui.scene.borrow();
+        assert_eq!(
+            scene.slots.capacity(),
+            scene.slots.len(),
+            "300 nodes made into the room reserved for them, once"
+        );
+        drop(scene);
+        let mut scene = Scene::new(200., 200.);
+        let root = scene.root();
+        let gone = scene.append(root, NodeKind::Container(Layout::Column), Style::default());
+        scene.remove(gone);
+        scene.flush();
+        let (len, free, room) = (scene.slots.len(), scene.free.len(), scene.slots.capacity());
+        assert!(free > 0, "a freed slot");
+        scene.reserve_nodes(free);
+        assert_eq!(scene.slots.capacity(), room, "the freed slots hold them");
+        scene.reserve_nodes(free + room);
+        assert!(scene.slots.capacity() >= len + room, "room for the rest");
     }
     /// `given_size` reads the width and height `style` gives: a plain node's,
     /// one laid out otherwise than given (right to left), and a contents
@@ -19103,7 +22403,9 @@ mod tests {
         .unwrap()
         .with_inline_boxes(vec![InlineBox::new(0)])
         .unwrap();
-        let relayered = scene.relayered(id, &rich).expect("its features changed");
+        let relayered = scene
+            .relayered(id, &rich, true)
+            .expect("its features changed");
         assert_eq!(relayered.inline_boxes().len(), 1);
         assert!(relayered.has_inline_boxes());
     }
@@ -19698,6 +23000,33 @@ mod tests {
     /// A node painted outside its parent's fade, removed, leaves its entry
     /// (let go only as the map grows): asking what paints plainly passes
     /// it by rather than looking it up.
+    /// A translucent box given room for its children before the first
+    /// (`reserve_children`, as mounting does) is looked at all the same.
+    #[test]
+    fn a_translucent_box_given_room_then_overlapping_children_groups() {
+        let mut scene = Scene::new(200., 200.);
+        let root = scene.root();
+        let group = scene.append(root, NodeKind::Container(Layout::Overlay), Style::default());
+        scene.set_effects(
+            group,
+            Effects {
+                opacity: 0.5,
+                ..Effects::default()
+            },
+        );
+        scene.flush();
+        scene.reserve_children(group, 8);
+        let square = || Style {
+            width: Some(50.),
+            height: Some(50.),
+            ..Style::default()
+        };
+        for _ in 0..8 {
+            scene.append(group, NodeKind::Rect(Color(220, 38, 38, 255)), square());
+        }
+        scene.flush();
+        assert!(scene.is_grouped(group), "its squares overlap one another");
+    }
     #[test]
     fn paints_plainly_passes_removed_nodes_by() {
         let mut scene = Scene::new(200., 200.);
@@ -20153,6 +23482,66 @@ mod tests {
                 _ => assert!(searched > 2000, "case {case}: searched {searched} times"),
             }
         }
+    }
+    /// A scrolled frame makes two damaged walks: around the content, of few
+    /// items, and the window's, of many. Each is sized by the last of its own
+    /// kind: neither grows to the other's size, nor reserves it.
+    #[test]
+    fn a_walk_around_content_and_the_windows_size_their_lists_apart() {
+        let sized = |w: f32, h: f32| Style {
+            width: Some(w),
+            height: Some(h),
+            ..Style::default()
+        };
+        let quad = || {
+            NodeKind::Quad(QuadStyle {
+                fill: Color(60, 70, 90, 255),
+                ..Default::default()
+            })
+        };
+        let mut scene = Scene::new(400., 900.);
+        let root = scene.root();
+        let content = scene.append(root, NodeKind::Container(Layout::Column), Style::default());
+        for _ in 0..150 {
+            scene.append(content, quad(), sized(180., 4.));
+        }
+        for _ in 0..3 {
+            scene.append(root, quad(), sized(20., 20.));
+        }
+        scene.flush();
+        let clip = Rect::new(0., 0., 400., 900.);
+        let frame = |scene: &Scene| {
+            let around = scene.layer_items_around(content, clip).expect("plain");
+            let window = scene.layer_items_within(None, Some(&[clip]));
+            assert!(
+                around.len() * 8 < window.len(),
+                "{} around, {} in all",
+                around.len(),
+                window.len()
+            );
+            (
+                (around.len(), around.capacity()),
+                (window.len(), window.capacity()),
+            )
+        };
+        frame(&scene);
+        for _ in 0..3 {
+            let (around, window) = frame(&scene);
+            assert_eq!(around.0, around.1, "around's own items, and no more room");
+            assert_eq!(window.0, window.1, "sized once, not grown to");
+        }
+        // Its content gone: the next walk reserves what the last used, and
+        // the one after what is left; nothing is kept between walks.
+        scene.remove(content);
+        scene.flush();
+        let small = |scene: &Scene| {
+            let items = scene.layer_items_within(None, Some(&[clip]));
+            (items.len(), items.capacity())
+        };
+        small(&scene);
+        let (items, room) = small(&scene);
+        assert_eq!(items, room);
+        assert!(room < 10, "{room}");
     }
     #[test]
     fn a_kept_ink_union_is_the_ink_worked_out_over_every_child() {
@@ -20638,6 +24027,117 @@ mod tests {
         let (walked, before) = (run(false), run(true));
         assert!(walked.iter().filter(|f| !f.is_empty()).count() > 20);
         assert_eq!(walked, before);
+    }
+    /// A long column moving behind a clip damages, frame to the bit, what
+    /// the walk over every row did (`reference_walks`): rows meeting the
+    /// clip's edges, a shadow reaching into it from a row outside, a row
+    /// hidden, one moved on its own and one widened. It walks the rows in
+    /// view, by the inks the paint walks kept, not all of them.
+    #[test]
+    fn a_long_column_moving_behind_a_clip_damages_the_rows_in_view() {
+        let sized = |w: f32, h: f32, clip: bool| Style {
+            width: Some(w),
+            height: Some(h),
+            clip,
+            ..Style::default()
+        };
+        let run = |reference: bool| {
+            let mut scene = Scene::new(400., 300.);
+            scene.reference_walks = reference;
+            let root = scene.root();
+            scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+            let viewport = scene.append(
+                root,
+                NodeKind::Container(Layout::Overlay),
+                sized(300., 200., true),
+            );
+            scene.set_transform(viewport, Transform { x: 20., y: 30. });
+            let column = scene.append(
+                viewport,
+                NodeKind::Container(Layout::Column),
+                Style::default(),
+            );
+            let rows: Vec<NodeId> = (0..200u8)
+                .map(|n| {
+                    let row = scene.append(
+                        column,
+                        NodeKind::Panel {
+                            layout: Layout::Row,
+                            quad: QuadStyle {
+                                fill: Color(n, 90, 90, 255),
+                                // Every 7th casts a shadow well past its box.
+                                shadow: (n % 7 == 0).then_some(BoxShadow {
+                                    color: Color(0, 0, 0, 128),
+                                    offset: Transform { x: 0., y: 12. },
+                                    blur_radius: 9.,
+                                    spread: 2.,
+                                }),
+                                ..Default::default()
+                            },
+                        },
+                        sized(260., 20., false),
+                    );
+                    scene.append(
+                        row,
+                        NodeKind::Rect(Color(9, 9, n, 255)),
+                        sized(30., 10., false),
+                    );
+                    row
+                })
+                .collect();
+            // Painted, as each frame is: the paint walks keep the inks.
+            let whole = [Rect::new(0., 0., 400., 300.)];
+            scene.flush();
+            scene.layer_items_within(None, Some(&whole));
+            let mut frames = Vec::new();
+            // Nodes each frame's change and its flush walked for damage.
+            let mut asked = Vec::new();
+            let mut last = scene.damage_visits;
+            let mut frame = |scene: &mut Scene| {
+                frames.push(
+                    scene
+                        .flush()
+                        .damage
+                        .iter()
+                        .map(|r| [r.x, r.y, r.width, r.height].map(f32::to_bits))
+                        .collect::<Vec<_>>(),
+                );
+                scene.layer_items_within(None, Some(&whole));
+                asked.push(scene.damage_visits - last);
+                last = scene.damage_visits;
+            };
+            // Whole rows (edges meet the clip's), then parts of one.
+            for y in [-20., -40., -400., -401.5, -2033.25, -3780., -3800.] {
+                scene.set_transform(column, Transform { x: 0., y });
+                frame(&mut scene);
+            }
+            scene.set_transform(column, Transform { x: 0., y: -400. });
+            frame(&mut scene);
+            let hidden = Style {
+                layout_options: Some(Arc::new(crate::layout::LayoutOptions {
+                    visible: Some(false),
+                    ..Default::default()
+                })),
+                ..sized(260., 20., false)
+            };
+            scene.set_style(rows[24], hidden);
+            frame(&mut scene);
+            scene.set_transform(rows[26], Transform { x: 5., y: -3. });
+            frame(&mut scene);
+            scene.set_style(rows[27], sized(290., 20., false));
+            frame(&mut scene);
+            for y in [-390., -2000., -380.5] {
+                scene.set_transform(column, Transform { x: 0., y });
+                frame(&mut scene);
+            }
+            (frames, asked)
+        };
+        let ((walked, asked), (before, _)) = (run(false), run(true));
+        assert!(walked.iter().all(|f| !f.is_empty()), "{walked:?}");
+        assert_eq!(walked, before);
+        // A column moved: the dozen rows in view at each place walked, and
+        // what they hold (some 45 nodes), not all 200 (some 800).
+        assert!(asked[2] < 100, "{asked:?}");
     }
     /// Damage covering the viewport reads as full, and a part of it doesn't,
     /// at each size the viewport takes (its edges are kept for the check).
@@ -21245,6 +24745,60 @@ mod tests {
             "clipped away"
         );
     }
+    /// A text box of no area paints nothing (a renderer cuts a text to its
+    /// box), so damage measures no ink for it: a row mounting under a
+    /// laid-out column has its texts measured where they lay out, never at
+    /// a width of 0 for the place they had not been given (its old place,
+    /// damaged before they are placed). In a layer a text is not cut to its
+    /// box, and one of no area is measured for its ink.
+    #[test]
+    fn a_text_box_of_no_area_is_not_measured_for_its_ink() {
+        let mut scene = Scene::new(300., 200.);
+        let widths = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = widths.clone();
+        scene.set_font_text_measurer(move |text, _, width, _| {
+            seen.borrow_mut().push(width);
+            (text.chars().count() as f32 * 4., 10.)
+        });
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Column));
+        scene.append(scene.root(), text("above"), Style::default());
+        scene.flush();
+        let row = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Row),
+            Style::default(),
+        );
+        let labels = ["one", "two"].map(|label| scene.append(row, text(label), Style::default()));
+        widths.borrow_mut().clear();
+        scene.flush();
+        assert!(scene.bounds(labels[1]).width > 0., "placed");
+        assert!(
+            !widths.borrow().contains(&Some(0.)),
+            "measured at {:?}",
+            widths.borrow()
+        );
+        let boxed = scene.append(
+            scene.root(),
+            text("three"),
+            Style {
+                width: Some(0.),
+                height: Some(0.),
+                ..Style::default()
+            },
+        );
+        scene.flush();
+        let bounds = scene.bounds(boxed);
+        assert_eq!((bounds.width, bounds.height), (0., 0.));
+        assert_eq!(scene.text_ink(boxed, bounds), bounds, "nothing painted");
+        scene.set_isolated(boxed, true);
+        scene.flush();
+        let bounds = scene.bounds(boxed);
+        assert_ne!(
+            scene.text_ink(boxed, bounds),
+            bounds,
+            "a layer's text past its box"
+        );
+    }
     /// A text's proof that it holds no right-to-left script goes with its
     /// text: changed to Hebrew, its ink is its whole box again.
     #[test]
@@ -21449,7 +25003,11 @@ mod tests {
                 let old: Vec<_> = (0..kept).map(size).collect();
                 let out: Vec<_> = evicted.iter().copied().map(size).collect();
                 let (mut ours, mut theirs) = (old.clone(), old);
-                keep_sizes(&mut ours, out.clone());
+                let mut from = ours.len();
+                for size in &out {
+                    evict_size(&mut ours, &mut from, *size);
+                }
+                keep_sizes(&mut ours, from);
                 before(&mut theirs, out);
                 assert_eq!(
                     widths(&ours),
@@ -21459,10 +25017,205 @@ mod tests {
             }
         }
     }
+    /// A mail window's reading pane, a stretching column: its widest child,
+    /// a message, is as wide as the column stretches it, so it is not laid
+    /// out again at that width (probed with no width, as a scroll measures
+    /// its content, nor placed), while its subject, narrower, is stretched.
+    /// A message whose box is a percentage of its width is laid out at it.
+    #[test]
+    fn a_column_lays_out_no_child_again_at_the_width_it_has() {
+        let build = |percent: bool| {
+            let mut scene = Scene::new(2000.0, 600.0);
+            scene.set_text_measurer(|text: &str, _: f32, limit: Option<f32>| {
+                let width = text.len() as f32 * 7.0;
+                let room = limit.unwrap_or(width).max(7.0);
+                (width.min(room), (width / room).ceil().max(1.0) * 18.0)
+            });
+            let window = scene.append(
+                scene.root(),
+                NodeKind::Container(Layout::Row),
+                Style::default(),
+            );
+            let pane = scene.append(
+                window,
+                NodeKind::Container(Layout::Column),
+                Style {
+                    align: Align::Stretch,
+                    gap: 8.0,
+                    ..Style::default()
+                },
+            );
+            let subject = scene.append(pane, text("a subject"), Style::default());
+            let message = scene.append(
+                pane,
+                NodeKind::Container(Layout::Column),
+                Style {
+                    padding: 6.0,
+                    ..Style::default()
+                },
+            );
+            let wrap = Style {
+                text_wrap: true,
+                ..Style::default()
+            };
+            for i in 0..3 {
+                let words = format!("paragraph {i} ").repeat(10);
+                scene.append(message, text(&words), wrap.clone());
+            }
+            let quote = scene.append(
+                message,
+                NodeKind::Container(Layout::Column),
+                Style {
+                    width_percent: percent.then_some(0.5),
+                    height: Some(10.0),
+                    ..Style::default()
+                },
+            );
+            (scene, pane, subject, message, quote)
+        };
+        let (mut scene, pane, subject, message, quote) = build(false);
+        let before = scene.measure_calls;
+        scene.flush();
+        // The root, window and pane, the subject and message, the message's
+        // four children, and the subject stretched: the message and what it
+        // holds aren't laid out again at the width they have.
+        assert_eq!(scene.measure_calls - before, 10);
+        // Probed with no width, as a scroll measures its content: the pane,
+        // its subject and message, the message's four children, and the
+        // subject stretched.
+        let before = scene.measure_calls;
+        let size = scene.measure(pane, Constraints::default());
+        assert_eq!(scene.measure_calls - before, 8);
+        // Its paragraphs on a line each, 120 letters, in its padding.
+        let width = 120.0 * 7.0 + 12.0;
+        assert_eq!(size.0, width);
+        // Placed, the subject is stretched and the message as it measured.
+        assert_eq!(scene.bounds(pane).width, width);
+        assert_eq!(scene.bounds(subject).width, width);
+        assert_eq!(scene.bounds(message).width, width);
+        assert_eq!(scene.bounds(quote).width, 0.0);
+        // A box below it a percentage of its width: at the width it has.
+        let (mut scene, _, subject, message, quote) = build(true);
+        scene.flush();
+        assert_eq!(scene.bounds(subject).width, width);
+        assert_eq!(scene.bounds(message).width, width);
+        assert_eq!(scene.bounds(quote).width, (width - 12.0) / 2.0);
+    }
     /// A column whose height is its children's, a reply streaming into it:
     /// its last child growing, or a child appended, is laid out alone, its
     /// earlier children kept where they were, and every box is where a
     /// column built at the end puts it.
+    /// A row's one growing child, which the row's room grows past its
+    /// maximum (a chat's message bubble, as wide as its longest line up to a
+    /// limit): its size is that maximum whatever its basis, as CSS's
+    /// flexing gives it, so its text changing (on one line, its size kept)
+    /// lays it out at that width alone, the row left as it was.
+    #[test]
+    fn a_growing_child_held_at_its_maximum_is_laid_out_alone() {
+        let mut scene = Scene::new(800.0, 600.0);
+        scene.set_text_measurer(|text: &str, _: f32, limit: Option<f32>| {
+            let width = text.len() as f32 * 7.0;
+            (limit.map_or(width, |room| width.min(room)), 18.0)
+        });
+        let row = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Row),
+            Style {
+                width: Some(600.0),
+                ..Style::default()
+            },
+        );
+        let bubble = scene.append(
+            row,
+            NodeKind::Container(Layout::Column),
+            Style {
+                flex_grow: 1.0,
+                max_width: Some(400.0),
+                ..Style::default()
+            },
+        );
+        let said = scene.append(bubble, text("a reply"), Style::default());
+        // Told so (`compose` asks as it mounts a maximum), its row lays it
+        // out last (`FITS`).
+        scene.note_deferring(bubble);
+        assert!(scene.node(row).special.has(FITS));
+        scene.flush();
+        let mut words = String::from("a reply");
+        for more in 0..3 {
+            // Shorter than the maximum: its basis is less than its size.
+            words.push_str(" and more");
+            let before = scene.measure_calls;
+            scene.set_text(said, words.as_str());
+            scene.flush();
+            assert!(
+                scene.measure_calls - before <= 2,
+                "grow {more}: {} measures",
+                scene.measure_calls - before
+            );
+            assert_eq!(scene.bounds(bubble).width, 400.0, "grow {more}");
+        }
+    }
+    /// A row on taffy's path (a child with a basis) of fixed height, whose
+    /// other child, stretched, holds text: that child is that height
+    /// whatever its text, so a change to the text lays it out once, at
+    /// it, as Blink does, not at its content's height first and then at
+    /// the row's.
+    #[test]
+    fn a_stretched_item_in_a_taffy_line_of_fixed_height_is_laid_out_once() {
+        let mut scene = Scene::new(800.0, 600.0);
+        scene.set_text_measurer(|text: &str, _: f32, limit: Option<f32>| {
+            let width = text.len() as f32 * 7.0;
+            let room = limit.unwrap_or(width).max(7.0);
+            (width.min(room), (width / room).ceil().max(1.0) * 18.0)
+        });
+        let row = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Row),
+            Style {
+                width: Some(600.0),
+                height: Some(100.0),
+                align: Align::Stretch,
+                ..Style::default()
+            },
+        );
+        scene.append(
+            row,
+            text("the rest"),
+            Style {
+                flex_grow: 1.0,
+                layout_options: Some(Arc::new(crate::layout::LayoutOptions {
+                    basis: Some(crate::layout::Length::Px(0.0)),
+                    ..Default::default()
+                })),
+                ..Style::default()
+            },
+        );
+        let pane = scene.append(
+            row,
+            NodeKind::Container(Layout::Column),
+            Style {
+                width: Some(100.0),
+                ..Style::default()
+            },
+        );
+        let said = scene.append(pane, text("a few words"), Style::default());
+        scene.flush();
+        assert_eq!(scene.bounds(pane).height, 100.0);
+        let mut words = String::from("a few words");
+        for more in 0..3 {
+            words.push_str(" and more");
+            let before = scene.measure_calls;
+            scene.set_text(said, words.as_str());
+            scene.flush();
+            // 11 when the pane was measured at its text's height first.
+            assert!(
+                scene.measure_calls - before <= 9,
+                "grow {more}: {} measures",
+                scene.measure_calls - before
+            );
+            assert_eq!(scene.bounds(pane).height, 100.0, "grow {more}");
+        }
+    }
     #[test]
     fn a_column_growing_at_its_end_lays_out_only_its_end() {
         let build = |words: &[String]| {
@@ -23999,6 +27752,382 @@ mod measure_work_tests {
         let (shallow, deep) = (measures_per_frame(8, true), measures_per_frame(32, true));
         assert!(deep <= 20 * shallow, "{shallow} at depth 8, {deep} at 32");
     }
+    /// A sidebar beside a page, its rows each a 16-point replaced box (an
+    /// icon's) holding an absolute drawing, then a label: the drawing the
+    /// box's own and unsized if `filled` (it fills the box), else 16 points
+    /// of its own.
+    /// The scene's measures for its first layout, and the first drawing's
+    /// size.
+    fn sidebar_measures(filled: bool) -> (u64, (f32, f32)) {
+        let mut scene = Scene::new(800., 600.);
+        let split = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Row),
+            Style::default(),
+        );
+        let side = scene.append(
+            split,
+            NodeKind::Container(Layout::Column),
+            Style {
+                width: Some(200.),
+                flex_shrink: 0.,
+                ..Default::default()
+            },
+        );
+        let mut first = None;
+        for n in 0..40 {
+            let row = scene.append(
+                side,
+                NodeKind::Container(Layout::Row),
+                Style {
+                    width: Some(200.),
+                    height: Some(24.),
+                    ..Default::default()
+                },
+            );
+            let icon = scene.append(
+                row,
+                NodeKind::Container(Layout::Overlay),
+                Style {
+                    width: Some(16.),
+                    height: Some(16.),
+                    ..Default::default()
+                },
+            );
+            scene.set_replaced(icon, true);
+            let drawing = match filled {
+                true => Style {
+                    absolute: true,
+                    ..Default::default()
+                },
+                false => Style {
+                    absolute: true,
+                    width: Some(16.),
+                    height: Some(16.),
+                    ..Default::default()
+                },
+            };
+            let drawing = scene.append(icon, NodeKind::Container(Layout::Overlay), drawing);
+            if filled {
+                scene.set_drawing(drawing);
+            }
+            first.get_or_insert(drawing);
+            scene.append(
+                row,
+                NodeKind::Text {
+                    text: format!("Folder {n}").into(),
+                    color: Color(0, 0, 0, 255),
+                    font_size: 13.,
+                },
+                Style::default(),
+            );
+        }
+        scene.append(
+            split,
+            NodeKind::Container(Layout::Column),
+            Style {
+                flex_grow: 1.,
+                ..Default::default()
+            },
+        );
+        let before = scene.measure_calls;
+        scene.flush();
+        let drawing = scene.bounds(first.unwrap());
+        (
+            scene.measure_calls - before,
+            (drawing.width, drawing.height),
+        )
+    }
+    /// A replaced box's unsized drawing fills it with nothing for the layout
+    /// above to weigh: the sidebar its rows are in is measured in no more
+    /// measures than one whose drawings are sized in points (each box, its
+    /// drawing alone in it, measured as an empty one, its drawing once).
+    #[test]
+    fn a_replaced_boxs_drawing_fills_it_and_leaves_its_ancestors_measures_alone() {
+        let ((points, sized), (filled, drawn)) = (sidebar_measures(false), sidebar_measures(true));
+        assert_eq!(sized, (16., 16.));
+        assert_eq!(drawn, (16., 16.), "the unsized drawing fills its box");
+        assert!(
+            filled <= points,
+            "{filled} measures with drawings filling their boxes, {points} sized in points"
+        );
+    }
+    /// `size_empty_box` (a drawn box's cold sizing) gives what
+    /// `measure_sized_box` gives, for every empty box either sizes: forced,
+    /// style and percent sizes, none, clamps under and over, and the boxes
+    /// both leave to the full measure (layout options, a baseline). The two
+    /// rules are copies (one caller keeps `measure_sized_box` inlined), so
+    /// they mustn't drift apart.
+    #[test]
+    fn a_drawn_boxs_cold_sizing_matches_the_sized_box_path() {
+        use crate::layout::{LayoutOptions, Length};
+        let sizes = [None, Some(30.), Some(500.)];
+        let percents = [None, Some(0.5)];
+        let limits = [
+            (None, None),
+            (Some(40.), None),
+            (None, Some(20.)),
+            (Some(10.), Some(25.)),
+        ];
+        let room = |force: Option<f32>, percent: Option<f32>| Constraints {
+            width: Some(200.),
+            height: Some(100.),
+            percent_width: percent,
+            percent_height: percent,
+            force_width: force,
+            force_height: force,
+        };
+        let mut cases = 0;
+        for size in sizes {
+            for percent in percents {
+                for (min, max) in limits {
+                    for extra in 0..3 {
+                        let style = Style {
+                            width: size,
+                            height: size.map(|s| s / 2.),
+                            width_percent: percent,
+                            height_percent: percent.map(|p| p * 2.),
+                            min_width: min,
+                            max_width: max,
+                            min_height: min,
+                            max_height: max,
+                            layout_options: (extra == 1).then(|| {
+                                Arc::new(LayoutOptions {
+                                    min_width: Some(Length::Px(0.)),
+                                    ..Default::default()
+                                })
+                            }),
+                            align: if extra == 2 {
+                                Align::Baseline
+                            } else {
+                                Align::default()
+                            },
+                            ..Default::default()
+                        };
+                        for force in [None, Some(70.)] {
+                            for basis in [None, Some(300.)] {
+                                let constraints = room(force, basis);
+                                let measured = |cold: bool| {
+                                    let mut scene = Scene::new(400., 300.);
+                                    let id = scene.append(
+                                        scene.root(),
+                                        NodeKind::Container(Layout::Overlay),
+                                        style.clone(),
+                                    );
+                                    match cold {
+                                        true => scene.size_empty_box(id, constraints),
+                                        false => scene.measure_sized_box(id, constraints),
+                                    }
+                                };
+                                assert_eq!(
+                                    measured(true),
+                                    measured(false),
+                                    "{style:?} under {constraints:?}"
+                                );
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 3 * 2 * 4 * 3 * 2 * 2);
+    }
+    /// A replaced box's own unsized drawing fills the room inside its padding
+    /// and border, follows the box as it resizes, and does so too where taffy
+    /// lays the box out (its own layout options ask it to); one sized by its
+    /// own style keeps that (an image fitted past its box).
+    #[test]
+    fn a_replaced_boxs_unsized_drawing_fills_inside_its_padding_and_border() {
+        use crate::layout::{LayoutOptions, Length};
+        for advanced in [false, true] {
+            let mut scene = Scene::new(400., 300.);
+            let icon = scene.append(
+                scene.root(),
+                NodeKind::Container(Layout::Overlay),
+                Style {
+                    width: Some(40.),
+                    height: Some(30.),
+                    padding: 4.,
+                    // A minimum of none: laid out by taffy, its size as it is.
+                    layout_options: advanced.then(|| {
+                        Arc::new(LayoutOptions {
+                            min_width: Some(Length::Px(0.)),
+                            ..Default::default()
+                        })
+                    }),
+                    ..Default::default()
+                },
+            );
+            scene.set_replaced(icon, true);
+            let drawing = scene.append(
+                icon,
+                NodeKind::Container(Layout::Overlay),
+                Style {
+                    absolute: true,
+                    ..Default::default()
+                },
+            );
+            scene.set_drawing(drawing);
+            let fitted = scene.append(
+                icon,
+                NodeKind::Container(Layout::Overlay),
+                Style {
+                    absolute: true,
+                    width: Some(90.),
+                    height: Some(10.),
+                    ..Default::default()
+                },
+            );
+            scene.flush();
+            let size = |scene: &Scene, id| (scene.bounds(id).width, scene.bounds(id).height);
+            assert_eq!(size(&scene, drawing), (32., 22.), "advanced {advanced}");
+            assert_eq!(size(&scene, fitted), (90., 10.), "advanced {advanced}");
+            let mut style = scene.style(icon);
+            style.width = Some(60.);
+            style.height = Some(50.);
+            scene.set_style(icon, style);
+            scene.flush();
+            assert_eq!(
+                size(&scene, drawing),
+                (52., 42.),
+                "resized, advanced {advanced}"
+            );
+        }
+    }
+    /// A replaced box's drawing keeps filling it after something else of the
+    /// box's own comes and goes (a `z`, per-corner radii, a language), each
+    /// of which works out the box's `COLD` bit again.
+    #[test]
+    fn a_replaced_boxs_drawing_fills_it_after_its_cold_bit_is_worked_out_again() {
+        let mut scene = Scene::new(400., 300.);
+        let icon = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Overlay),
+            Style {
+                width: Some(14.),
+                height: Some(14.),
+                ..Default::default()
+            },
+        );
+        scene.set_replaced(icon, true);
+        let drawing = scene.append(
+            icon,
+            NodeKind::Container(Layout::Overlay),
+            Style {
+                absolute: true,
+                ..Default::default()
+            },
+        );
+        scene.set_drawing(drawing);
+        scene.flush();
+        let size = |scene: &Scene| (scene.bounds(drawing).width, scene.bounds(drawing).height);
+        assert_eq!(size(&scene), (14., 14.));
+        scene.set_z(icon, 1);
+        scene.set_z(icon, 0);
+        scene.set_language(icon, Some("en".into()));
+        scene.set_language(icon, None);
+        let mut style = scene.style(icon);
+        style.width = Some(20.);
+        scene.set_style(icon, style);
+        scene.flush();
+        assert_eq!(size(&scene), (20., 14.));
+    }
+    /// An app's absolute badge inside a replaced box (an image) is placed as
+    /// ever: by its content's size, at its insets, from its containing block,
+    /// a `relative` ancestor's if there is one. Only the box's own drawing
+    /// (`set_drawing`) fills the box.
+    #[test]
+    fn an_apps_absolute_badge_in_an_image_keeps_its_size_and_place() {
+        use crate::layout::{EdgeLengths, LayoutOptions, Length};
+        for (inset, relative) in [(false, false), (true, false), (true, true)] {
+            let mut scene = Scene::new(400., 300.);
+            let block = scene.append(
+                scene.root(),
+                NodeKind::Container(Layout::Column),
+                Style {
+                    width: Some(300.),
+                    height: Some(200.),
+                    padding: 10.,
+                    relative,
+                    ..Default::default()
+                },
+            );
+            let image = scene.append(
+                block,
+                NodeKind::Container(Layout::Overlay),
+                Style {
+                    width: Some(80.),
+                    height: Some(60.),
+                    ..Default::default()
+                },
+            );
+            scene.set_replaced(image, true);
+            let drawing = scene.append(
+                image,
+                NodeKind::Container(Layout::Overlay),
+                Style {
+                    absolute: true,
+                    ..Default::default()
+                },
+            );
+            scene.set_drawing(drawing);
+            let badge = scene.append(
+                image,
+                NodeKind::Container(Layout::Overlay),
+                Style {
+                    absolute: true,
+                    layout_options: inset.then(|| {
+                        Arc::new(LayoutOptions {
+                            inset: EdgeLengths {
+                                top: Some(Length::Px(2.)),
+                                right: Some(Length::Px(2.)),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                    }),
+                    ..Default::default()
+                },
+            );
+            scene.append(
+                badge,
+                NodeKind::Rect(Color(255, 0, 0, 255)),
+                Style {
+                    width: Some(10.),
+                    height: Some(8.),
+                    ..Default::default()
+                },
+            );
+            scene.flush();
+            let case = format!("inset {inset}, relative {relative}");
+            let drawn = scene.bounds(drawing);
+            assert_eq!(
+                (drawn.width, drawn.height),
+                (80., 60.),
+                "{case}: the drawing fills"
+            );
+            let at = scene.bounds(badge);
+            assert_eq!(
+                (at.width, at.height),
+                (10., 8.),
+                "{case}: the badge, its content's size"
+            );
+            let (image_at, block_at) = (scene.bounds(image), scene.bounds(block));
+            let expected = match (inset, relative) {
+                (false, _) => (image_at.x, image_at.y),
+                // From the image's box.
+                (true, false) => (image_at.x + 80. - 2. - 10., image_at.y + 2.),
+                // From the relative block's padding box.
+                (true, true) => (block_at.x + 300. - 2. - 10., block_at.y + 2.),
+            };
+            assert_eq!(
+                (at.x, at.y),
+                expected,
+                "{case}: the badge where its insets put it"
+            );
+        }
+    }
 }
 #[cfg(test)]
 mod paint_geometry_tests {
@@ -24338,6 +28467,109 @@ mod absolute_layout_tests {
         let before = scene.geometry_revision();
         scene.set_transform(scene.root(), Transform { x: 1., y: 2. });
         assert_eq!(scene.geometry_revision(), before);
+    }
+    /// A drawing 100% of its containing block, absolute: it reports no
+    /// percentages above it, yet follows the block as the window resizes
+    /// it, and as the block is restyled.
+    fn fill(scene: &mut Scene, parent: NodeId) -> NodeId {
+        scene.append(
+            parent,
+            NodeKind::Rect(Color(0, 255, 0, 255)),
+            Style {
+                absolute: true,
+                width_percent: Some(1.),
+                height_percent: Some(1.),
+                ..Style::default()
+            },
+        )
+    }
+    fn size(scene: &Scene, id: NodeId) -> (f32, f32) {
+        let bounds = scene.bounds(id);
+        (bounds.width, bounds.height)
+    }
+    #[test]
+    fn an_absolute_fill_follows_its_parent_resized() {
+        let mut scene = Scene::new(400., 300.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Column));
+        // Half the window's width, in a column of others.
+        scene.append(
+            scene.root(),
+            NodeKind::Rect(Color(0, 0, 0, 255)),
+            Style {
+                height: Some(10.),
+                ..Style::default()
+            },
+        );
+        let block = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Row),
+            Style {
+                width_percent: Some(0.5),
+                height: Some(40.),
+                ..Style::default()
+            },
+        );
+        let drawing = fill(&mut scene, block);
+        scene.flush();
+        assert_eq!(size(&scene, drawing), (200., 40.));
+        scene.resize(600., 300.);
+        scene.flush();
+        assert_eq!(size(&scene, block), (300., 40.));
+        assert_eq!(size(&scene, drawing), (300., 40.), "the window resized");
+        scene.set_style(
+            block,
+            Style {
+                width: Some(120.),
+                height: Some(70.),
+                ..Style::default()
+            },
+        );
+        scene.flush();
+        assert_eq!(size(&scene, drawing), (120., 70.), "its parent restyled");
+    }
+    #[test]
+    fn an_absolute_fill_follows_a_relative_block_above_a_plain_box() {
+        let mut scene = Scene::new(400., 300.);
+        scene.set_kind(scene.root(), NodeKind::Container(Layout::Column));
+        let block = scene.append(
+            scene.root(),
+            NodeKind::Container(Layout::Column),
+            Style {
+                relative: true,
+                width_percent: Some(0.5),
+                height: Some(60.),
+                ..Style::default()
+            },
+        );
+        // A box between, its size its own: it reads nothing from above.
+        let between = scene.append(
+            block,
+            NodeKind::Container(Layout::Overlay),
+            Style {
+                width: Some(20.),
+                height: Some(20.),
+                ..Style::default()
+            },
+        );
+        let drawing = fill(&mut scene, between);
+        scene.flush();
+        assert_eq!(size(&scene, drawing), (200., 60.));
+        scene.resize(600., 300.);
+        scene.flush();
+        assert_eq!(size(&scene, block), (300., 60.));
+        assert_eq!(size(&scene, between), (20., 20.));
+        assert_eq!(size(&scene, drawing), (300., 60.), "the window resized");
+        scene.set_style(
+            block,
+            Style {
+                relative: true,
+                width: Some(150.),
+                height: Some(90.),
+                ..Style::default()
+            },
+        );
+        scene.flush();
+        assert_eq!(size(&scene, drawing), (150., 90.), "the block restyled");
     }
 }
 
@@ -25358,6 +29590,7 @@ mod nonfinite_effect_tests {
         );
         scene.flush();
         assert_eq!(scene.blur_nodes, vec![node]);
+        assert!(scene.has_blur_filter());
         scene.set_effects(
             node,
             Effects {
@@ -25377,7 +29610,7 @@ mod nonfinite_effect_tests {
                 ..Default::default()
             }
         );
-        assert!(scene.blur_nodes.is_empty());
+        assert!(!scene.has_blur_filter());
         assert!(!scene.layer_items(None).iter().any(|p| p.id == node));
         scene.flush();
         scene.set_effects(
@@ -25474,6 +29707,8 @@ mod nonfinite_transform_tests {
 mod advanced_layout;
 #[path = "scene_select.rs"]
 mod select;
+#[doc(hidden)]
+pub use select::device_pixel;
 pub use select::{DropShadow, HighlightPiece, TextHighlight, TextLeaf, TextMark, TextShadow};
 #[path = "scene_view.rs"]
 mod view;
@@ -27909,6 +32144,42 @@ mod local_transform_tests {
         assert_eq!(&changed[5..7], &[second, second_cell], "then the second's");
     }
     #[test]
+    fn text_recolors_name_the_texts_whose_colour_changed() {
+        let mut scene = Scene::new(100., 100.);
+        let root = scene.root();
+        let text = |s: &str, g: u8| NodeKind::Text {
+            text: s.into(),
+            color: Color(g, g, g, 255),
+            font_size: 13.,
+        };
+        let a = scene.append(root, text("a", 0), Style::default());
+        let b = scene.append(root, text("b", 0), Style::default());
+        // Unread, none are noted: a first read looks over all.
+        scene.set_kind(a, text("a", 10));
+        assert_eq!(scene.text_recolor_count(), 0);
+        let (count, since) = scene.text_recolors(None);
+        assert_eq!((count, since), (0, None));
+        scene.set_kind(a, text("a", 20));
+        scene.set_kind(b, text("b2", 0));
+        scene.set_kind(b, text("b2", 30));
+        assert_eq!(
+            scene.text_recolor_count(),
+            2,
+            "a colour alone, twice; a text alone, not"
+        );
+        assert_eq!(scene.text_recolors(Some(0)), (2, Some(&[a, b][..])));
+        assert_eq!(scene.text_recolors(Some(1)), (2, Some(&[b][..])));
+        assert_eq!(scene.text_recolors(Some(2)), (2, Some(&[][..])));
+        // Past the bound, a reader behind has missed some: none, look over all.
+        for g in 0..TEXT_RECOLORS_KEPT as u16 + 1 {
+            scene.set_kind(a, text("a", (g % 2) as u8 * 50 + 1));
+        }
+        let (count, since) = scene.text_recolors(Some(2));
+        assert_eq!(count, 2 + TEXT_RECOLORS_KEPT as u64 + 1);
+        assert_eq!(since, None);
+        assert_eq!(scene.text_recolors(Some(count)).1, Some(&[][..]));
+    }
+    #[test]
     fn resource_changes_name_the_nodes_whose_resources_changed() {
         let image = |n: u8| Arc::new(crate::image::ImageData::new(1, 1, vec![n; 4]).unwrap());
         let mut scene = Scene::new(100., 100.);
@@ -28079,6 +32350,38 @@ mod text_lines_tests {
             }
             assert_eq!(line.rect, scene.window_rect(node, was.rect));
         }
+    }
+    /// A password's lines are withheld from `text_lines`, but a reader is
+    /// told where its bullets show (`masked_text_lines`): one a character,
+    /// over the bullets' bytes, each with its place, as an
+    /// NSSecureTextField tells AppKit's bounds.
+    #[test]
+    fn masked_text_lines_are_over_its_bullets() {
+        let mut scene = Scene::new(400., 300.);
+        let node = scene.append(
+            scene.root(),
+            NodeKind::Text {
+                text: "pé ss".into(),
+                color: Color(0, 0, 0, 255),
+                font_size: 10.,
+            },
+            Style::default(),
+        );
+        let mut font = scene.font(node).clone();
+        font.masked = true;
+        scene.set_font(node, font);
+        scene.flush();
+        assert!(scene.text_lines(node).is_none(), "withheld");
+        let lines = scene.masked_text_lines(node).expect("lines");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].range, 0..5 * '\u{2022}'.len_utf8());
+        assert_eq!(lines[0].carets.len(), 6, "five bullets, six edges");
+        assert!(lines[0].carets.windows(2).all(|w| w[1] > w[0]));
+        let mut font = scene.font(node).clone();
+        font.masked = false;
+        scene.set_font(node, font);
+        scene.flush();
+        assert!(scene.masked_text_lines(node).is_none(), "not masked");
     }
     #[test]
     fn text_lines_give_each_visual_lines_bytes_box_and_grapheme_edges() {

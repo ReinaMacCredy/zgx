@@ -1,7 +1,8 @@
 # zgx patch to cosmic-text 0.19.0
 
 Vendored from crates.io `cosmic-text` 0.19.0 (MIT OR Apache-2.0, license files
-unchanged) and published as `zgx-cosmic-text`, its library still
+unchanged; `src/aaa.rs`, ported from Skia, is BSD-3-Clause, its licence in
+`LICENSE-SKIA` and the file's head) and published as `zgx-cosmic-text`, its library still
 `cosmic_text`, which zgx's crates depend on by path and version
 (`cosmic-text = { package = "zgx-cosmic-text", … }`): they build from
 crates.io with these changes and no `[patch]` section. Changes are marked "zgx patch" or "zgx:" in the source. The
@@ -525,13 +526,51 @@ fallbacks, `scanned`, codepoint support, weight axes, monospace ids, the
 parsed-font table). Walked when asked; nothing is counted as text shapes.
 zgx-gpu's `shaping_counts_the_buffers_and_caches_it_keeps` checks it.
 
+## A face's own line metrics (zgx-cosmic-text 0.19.15)
+
+`Font::line_metrics`: ascent, descent and line gap over units per em, as
+Chrome reads them for CSS's `normal` line height: `hhea` on macOS, and
+elsewhere skrifa's metrics (OS/2's typographic ones where `USE_TYPO_METRICS`
+is set, else `hhea`), as FreeType gives Chrome. `FontSystem::primary_font`:
+the face a family's first character would take (its first face, or the
+first fallback for a family with none installed, through the matches shaping
+keeps), and `FontSystem::primary_line_metrics` that face's metrics cached by
+family, weight and style. `FontSystem::primary_line_pitch` keeps the pitch a
+caller works out from them by a `PitchKey`, two words compared as they are
+(the caller's packing of size, weight and style, and a named family's name
+by its `Arc<str>`'s address, which the kept pitch holds), and
+`FontSystem::kept_line_pitch` reads it back: a layout checks the key it last
+found, or looks through a dense array of keys, and the family, attrs and
+name (`PitchAsk`) are asked for only where a key isn't kept, a copy of a
+name not seen before found by its letters. Each cache holds at most 64 and
+is forgotten in `db_mut`. zgx-text's `line_pitch_is_the_fonts_own`,
+`a_kept_pitch_is_the_familys_by_name` and
+`line_pitch_on_macos_is_chromes` check them.
+
+
+## A line's strut (zgx-cosmic-text 0.20.0)
+
+`LayoutRunIter::last_strut`: the ascent, descent and line height of the text
+of the line `next` last gave, its own (`max_ascent`, `max_descent`, its
+height). Asked of the iterator, not kept on each run, so walking lines pays
+nothing for it. zgx-gpu places each line's baseline from it at its own
+scale, as CSS does in device pixels (the ascent and descent each rounded, the
+half leading above floored: zgx-text's `Baselines`). A CSS line box
+(`inline_line_box`) is marked `LayoutLine::css_box` and has no strut: its
+baseline stays where layout put it. The flag sits in the line's padding, as
+any more would make every line larger and each copy of one longer.
+
 ## The platform's fallback, tracked
 
 `FontSystem::set_platform_fallback` installs a platform's own choice of face
 for a character a run's face lacks; `FontFallbackIter` asks it after the
 run's family and before the fallback lists (`platform_face`), for the word's
-non-ASCII characters, once a character, weight and size
-(`FontSystem::platform_faces`, forgotten with the database). It gives a face
+non-ASCII characters, once a character, weight, size and run face
+(`FontSystem::platform_faces`, forgotten with the database). It is given the
+run's own face (the one its family's query picked; none for a family not
+installed), which the platform's search starts from, as Blink's does from
+the run's font: Core Text's cascade from an app's font differs from the
+system font's. It gives a face
 by PostScript name and file: the file is loaded if the database lacks it,
 and a variable face's named instance (Core Text's
 `.CJKSymbolsFallbackSC-Medium`) is found as the face it instances, in the
@@ -541,13 +580,41 @@ no face of its own takes its scripts' fallback from `first_fallback` only
 when the platform has no face for its characters, which go by characters,
 not scripts.
 
-A face the platform's fallback gave is tracked: its `trak` table applies at
-the optical size (pixels) as harfrust's point size (`Font::new_at`'s
-`track`), as Chrome's advances in those faces include it, and it is an
-instance a size (`Font::sized`). Other faces with a `trak` table (SF) are
-not tracked yet, though Chrome tracks them as HarfBuzz does: SF's tracking
-is a change of its own, which moves Latin text. Instances a size, tracked or
-with an optical size axis,
+Before the platform's own pick, `platform_face` tries the language's
+standard fonts (the `standard` given with it; Chrome's per-script
+`webkit.webprefs.fonts.standard.<script>`): Hiragino Kaku Gothic ProN for
+Japanese, Apple SD Gothic Neo for Korean, PingFang for Chinese. The language
+is the text's own where it says one (`FontFeatures::said_language`, `_han`
+from `lang` and not from a line's hint, which marks its guess `_hhn`,
+`HAN_HINTED`), else the font system's. `shape_run` notes it for each run
+beyond ASCII (`ShapeBuffer::said`), and the platform's picks are kept by it:
+a `lang="ja"` line in an English app is wholly Hiragino, as in Chrome,
+where its kanji took PingFang and its kana Core Text's own pick. Han
+saying no language takes Core Text's pick as before.
+
+On macOS the platform is asked at `Attrs::platform_size` where set (the
+text's size on the device; 0: the optical size), as Chrome, laying out in
+device pixels, asks Core Text at 2x for twice the CSS size, and Core Text
+gives a size its own cut (PingFang's Display cut from 20 px). Optical size
+and tracking stay at the optical size. `first_fallback`'s memo keys on it
+too. Elsewhere there is no such field and nothing changes.
+
+Core Text sets Apple Color Emoji larger below 25 pixels on the device (a
+16 px emoji is 20 px at 1x: its advance with no optical size, which is how
+Blink makes its fonts), and Chrome lays it out and draws it so.
+`FontSystem::set_emoji_size` (macOS) takes the size Core Text gives a size
+on the device. Its glyphs are advanced by it as they are shaped
+(`emoji_sized`, cold: Apple Color Emoji's alone, by `Font::is_apple_emoji`),
+and zgx-text draws them at it. The shaped-run cache keys on the optical and
+device sizes already.
+
+A face with a `trak` table (and `STAT`, no `sbix`) is tracked: the table
+applies at the optical size (pixels) as harfrust's point size
+(`Font::new_at`), as Chrome's advances include it, HarfBuzz applying it
+where Chrome shapes: SF (system-ui) and the faces the platform's fallback
+gives alike. Without a point size harfrust takes 12, where SF's tracking
+is 0, so SF matched Chrome at 12 px alone. A tracked face is an instance a
+size (`Font::sized`). Instances a size, tracked or with an optical size axis,
 are kept at most `SIZES` a face and weight, the size farthest from the one
 made going (`load_font_at`, out of line: a hit is the lookup it was, and
 the font system is one pointer larger than it was, the platform's state
@@ -555,3 +622,142 @@ boxed).
 zgx-gpu's `cjk_cascade` checks each glyph class at 12 to 28 px and three
 weights against Core Text's own advance.
 
+
+A record separator (U+001E) ends a line as a line feed does (`LineEnding::Rs`,
+`LineIter`): an editor's own break inside one of its lines (a note's soft
+break, a table cell's line), so the text's lines stay the editor's and a
+line can show several rows.
+
+A glyph's hinted outline is kept by glyph and size (`Hinted` in
+`swash.rs`), so a glyph rasterized again, at another subpixel place or after
+its image was dropped, is drawn from it, not scaled and hinted again:
+hinting moves points the same at every place, the place's offset applying
+after. Its image is the one `Render` draws, byte for byte (zgx-text's
+`each_place_is_drawn_from_one_hinted_outline_as_by_itself`). Colour,
+bitmap, thickened, slanted and pixel-font glyphs aren't kept. The map is
+made by the first glyph kept, holds at most 2,048 outlines, and is dropped
+by `SwashCache::release_hinted` (zgx-gpu's `trim`, a renderer at rest).
+
+Up to 32 shape plans are kept (`NUM_SHAPE_PLANS`), not 6, first made first
+dropped as before. A feed in several scripts, faces and feature sets (a chat
+in Latin, CJK, Cyrillic and Devanagari, with bold and code) uses about 94
+plans; with 6 kept its next words kept wanting the plans just pushed out,
+and zgx's startup bench made 600 (7% of its start). At 32 it makes 121 (64
+make 103, 128 make 94). The cache grows only as plans are made: about 1 KB a
+plan (360 bytes a slot and the plan's own), so 34 KB held at most, where 6
+held 9 KB. `FontSystem::shape_plans_made` counts them for a test.
+
+## A common family at its nearest weight (zgx-cosmic-text 0.19.20)
+
+`Fallback::common_at_any_weight`: a fallback whose common families are a
+priority order (zgx-text's `SystemFallback`, fontconfig's `sans-serif`
+sort on Linux) has each family taken at its nearest weight when it lacks
+the weight asked for, before the next family is looked at. fontconfig, and
+Chrome's fallback on Linux through it, rank family before weight: a regular
+CJK character falls back to WenQuanYi Zen Hei, whose one face is medium,
+ahead of Droid Sans Fallback's regular. By default (`false`) a common
+family is taken only at the weight asked for, as before.
+
+## A word's glyphs in room of their own size
+
+`shape_fallback` reserves room for a run's glyphs exactly (`reserve_exact`)
+when the list it shapes into is empty: a word shaped alone
+(`ShapeWord::plain`), which zgx's word cache boxes. `reserve` rounded a word
+of one to three glyphs up to four, and boxing it moved it again. A list
+already holding glyphs (a line's later runs) still grows as `reserve` grows
+it.
+
+## Linux glyph masks as Skia fills them (zgx-cosmic-text 0.20.1)
+
+On Linux (`unix`, not Apple, not Android) `Hinted::image` fills a glyph's
+outline with `aaa::skia_glyph_mask`, not zeno: Chrome's A8 glyph mask, byte
+for byte. So does an outline glyph not kept (slanted, of a pixel font, or
+with outlines not kept), where `Render` drew it: slanted after scaling, as
+`Render` slants it. Chrome rasterizes a glyph's path with Skia's analytic anti-aliasing
+(AAA), whose coverage differs from zeno's by a level or more along most
+edges. `src/aaa.rs` ports the path Skia takes from
+`SkScalerContext::GenerateImageFromPath`: the bounds rounded out, the path
+moved to the mask's origin and its convexity found
+(src/core/SkPathPriv.cpp's `ComputeConvexity` and `IsRectContour`), the edge
+list (src/core/SkEdgeBuilder.cpp's analytic builder, SkAnalyticEdge.{h,cpp},
+SkGeometry.cpp's chopping at y extrema, sorted by SkTSort.h's introsort), the
+fill (src/core/SkScan_AAAPath.cpp: a mask blitter for a glyph up to 32 pixels
+wide, a rectangle's `blitFatAntiRect` from SkBlitter.cpp, runs otherwise, as
+SkAlphaRuns.h) and Skia's A8 blitter (src/core/SkBlitter_A8.cpp: source over
+at full alpha), its fixed-point arithmetic kept exactly. Skia's licence is
+BSD-3-Clause: its notice is at the file's head and in `LICENSE-SKIA`, and the
+crate's licence is `(MIT OR Apache-2.0) AND BSD-3-Clause`.
+
+Checked against skia-python 144.1's raster fill on some 915,000 masks (Geist
+at four weights hinted and not, at every subpixel place, NimbusSans and P052's
+cubics, DejaVu Sans, Liberation Serif, Instrument Serif, 4 to 424 px): every
+one alike, once skia-python's coverage blend is taken as its raster pipeline
+blends (`(d * (255 - a) + 255 * a + 255) >> 8`), where Chrome's A8 blitter
+divides by 255 exactly; the two differ only where a row writes a pixel
+twice. zgx-text's `skia_glyph_masks` pins six shapes to Skia's bytes. Other
+platforms keep zeno, and so does a glyph drawn under a transform
+(`swash_image_transformed`), as yet unmeasured against Skia's.
+
+The fill gives Skia's bytes but doesn't always follow the shape of Skia's
+code. A thread keeps a glyph's buffers (its path, edges and row of runs). A
+mask up to 32 pixels wide is filled in the image's own bytes. A glyph's
+edges, up to 256, sit in an array indexed by a byte, with a quad's state in
+a cubic's fields. The fill is compiled once for each blitter. SkTSort's
+insertion sorts are done by any stable sort, which gives the same order
+because theirs is stable. A row of runs blends without branches, and the
+bounds round out without libm. Against the port as first written, it gives
+the same bytes on 2.6 million masks (twelve faces, hinted and not, slanted,
+at six subpixel places, 4 to 424 px) for 19% fewer instructions at text
+sizes.
+
+## COLRv1 colour glyphs (`colr-v1`)
+
+With the `colr-v1` feature, a glyph of a colour font with a COLRv1 paint
+graph is painted from it (`colr_v1.rs`): skrifa walks the graph, tiny-skia
+paints it (linear, radial and sweep gradients, transforms, glyph and box
+clips, layers composited by their blend modes), unhinted, in the first
+palette, as Chrome paints it with Skia. swash draws only COLRv0, so Segoe
+UI Emoji (COLRv1 with flat v0 layers beside it for older renderers) came
+out flat where Chrome draws its gradients. A glyph without a v1 graph, or
+whose graph fails, is swash's as before. Both `swash_image` and
+`swash_image_transformed` take it, fake italic slant included. The 0.11
+tiny-skia dev-dependency, unused, is dropped for the 0.12 one zgx-gpu
+already has.
+
+## A slanted glyph, unhinted (zgx-cosmic-text 0.20.1)
+
+A glyph slanted for italic asked of a face without one (`FAKE_ITALIC`) is
+drawn from its unhinted outline (`hinted_glyph`; under a transform too,
+`swash_image_transformed`), as Skia hints no glyph
+that isn't axis aligned (its FreeType typeface's `onFilterRec`: fake
+italic's skew counts). Hinted then slanted, DejaVu Sans's x-height at 15 px
+snapped to 9 whole rows; Chrome's is 8.2, its top row part covered.
+
+## Synthetic bold, stroked (zgx-cosmic-text 0.20.1)
+
+Bold asked of a face without one (weight above 500, the face below 600) is
+drawn stroked, as Skia synthesizes it (`SkScalerContextRec::
+useStrokeForFakeBold`): shaping sets `CacheKeyFlags::FAKE_BOLD`, and
+`LayoutGlyph::physical` the stroke's level for the text's size
+(`FAKE_BOLD_LEVEL`, `fake_bold_ratio`: 1/24 of the size at 9 px to 1/32 at
+36). swash emboldens by half the stroke on each side, centred, before any
+slant; advances stay the face's. A face's `bold` says whether it is bold at
+the weight it is instanced at.
+
+## Tab stops as Chrome's (zgx-cosmic-text 0.20.1)
+
+A tab goes to the next stop at least half a space past where it starts, as
+Chrome 158's Blink does (a nearer stop is skipped; a later Chrome's
+`TabStopThresholdCh` takes half a "0"), and a tracked face's
+stops are measured in its untracked space, as Chrome's tab size is.
+
+## Advances as Chrome takes them on macOS (zgx-cosmic-text 0.20.1)
+
+`skia_advance`: on macOS a glyph's advance in pixels is truncated to a
+whole 65536th of a pixel, as Blink takes Skia's into HarfBuzz's 16.16
+positions (`SkiaScalarToHarfBuzzPosition`: a float times 65536 cast to an
+int). `layout_to_buffer` and `ShapeGlyph::width` take it, and so does
+zgx-text's own placement of prepared words. A glyph whose exact place is a
+quarter pixel's edge (15 px Geist's often are: 25 units is 0.375 px) then
+lies a hair under it and is drawn in the quarter below, as Chrome draws it.
+Elsewhere advances are as before.

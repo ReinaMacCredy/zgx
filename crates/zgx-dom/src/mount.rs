@@ -384,6 +384,9 @@ fn start() {
         let event = Closure::<EventFn>::new(element_event);
         let keys = Closure::<dyn FnMut(String, String, String, u32) -> u32>::new(keys);
         js::zgx_init(sheet::BASE_CSS, &dispatch, &flush, &event, &keys);
+        // Text measured outside a canvas (`ui.measure_text`), as the page
+        // lays it out.
+        __dom::set_text_measure(measure_text);
         *started.borrow_mut() = Some(Started {
             _dispatch: dispatch,
             _flush: flush,
@@ -391,6 +394,32 @@ fn start() {
             _keys: keys,
         });
     });
+}
+
+/// The width and height `text` takes at `size` in `font`, wrapped at
+/// `width` or not, as the page lays it out (`zgx_measure_text`).
+fn measure_text(
+    text: &str,
+    size: f32,
+    width: Option<f32>,
+    font: &zgx::text_layout::FontStyle,
+) -> (f32, f32) {
+    let features = font
+        .features
+        .settings()
+        .iter()
+        .map(|(tag, value)| format!("\"{}\" {value}", String::from_utf8_lossy(tag)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let at = js::zgx_measure_text(
+        &__dom::font_css(font, size),
+        text,
+        width.map_or(-1., f64::from),
+        font.line_height.pixels().map_or(0., f64::from),
+        f64::from(font.letter_spacing.pixels()),
+        &features,
+    );
+    (at[0] as f32, at[1] as f32)
 }
 
 /// Apply the DOM operations written since the last flush, now (they are
@@ -654,6 +683,14 @@ fn mount_placed(view: View, scope: &Scope, block: &mut Block) -> (u32, bool) {
             ops.str("button");
         }
         for (name, value) in &el.attrs {
+            if *name == "class" {
+                // The app's own (`View::class`), beside zgx's.
+                for class in value.split_whitespace() {
+                    let class = sheet::app(ops, class);
+                    ops.op(&[ops::CLASS_ADD, id, class]);
+                }
+                continue;
+            }
             if *name == "data-selectable" {
                 // A class: an attribute selector is tried on every element.
                 let class = sheet::plain(ops, if value == "1" { "zs1" } else { "zs0" });
@@ -927,6 +964,12 @@ impl __dom::Hooks for NodeHooks {
         let (anchor, focus) = selection.map_or((-1., -1.), |(a, f)| (a as f64, f as f64));
         js::zgx_restore_focus(node, tag, anchor, focus)
     }
+    fn editor(&self) -> Option<Rc<dyn zgx::widgets::TextEdits>> {
+        if !self.state.borrow().alive {
+            return None;
+        }
+        crate::atom_editor::text_edits(self.node)
+    }
     fn scroll_into_view(&self, how: &zgx::compose::ScrollIntoView) -> bool {
         use zgx::compose::RowAlign;
         if !self.state.borrow().alive {
@@ -1171,6 +1214,7 @@ fn mount_kind(
         }
         ElementKind::Region(region) => mount_region(region, id, scope, block),
         ElementKind::Canvas(draw) => mount_canvas(draw, id, runtime, block),
+        ElementKind::Svg { label, source } => mount_svg(label, source, id, runtime, block),
         ElementKind::Overlay(overlay) => return Some(mount_overlay(*overlay, id, runtime, block)),
         ElementKind::Rich(inlines) => mount_rich(inlines, id, scope, runtime, block),
         ElementKind::Unsupported(name) => ops::with(|ops| {
@@ -1569,6 +1613,52 @@ fn make_inline(ops: &mut Ops, inline: &Inline, ids: &mut Vec<u32>) -> u32 {
 /// Canvas 2D at the element's size (a ResizeObserver's) and the screen's
 /// pixel ratio, again as the size or what the drawing reads changes, and
 /// only when the commands differ from the last drawn.
+/// An `svg` view: its artwork drawn by the browser over the box
+/// (`__dom::svg_css`), positioned over it as a canvas's is, again as its
+/// source changes.
+fn mount_svg(
+    label: String,
+    mut source: Box<dyn FnMut() -> std::sync::Arc<zgx::svg::SvgData>>,
+    id: u32,
+    runtime: &Runtime,
+    block: &mut Block,
+) {
+    let art = ops::with(|ops| {
+        ops.op_str(ops::ATTR, id, "role");
+        ops.str("img");
+        ops.op_str(ops::ATTR, id, "aria-label");
+        ops.str(&label);
+        let art = block.node(ops);
+        ops.op(&[ops::CREATE, art, Tag::Div as u32]);
+        let class = sheet::plain(ops, "zcv");
+        ops.op(&[ops::CLASS, art, class]);
+        ops.op(&[ops::APPEND, id, art]);
+        let class = sheet::plain(ops, "zr");
+        ops.op(&[ops::CLASS_ADD, id, class]);
+        art
+    });
+    let mut last: Option<std::sync::Arc<zgx::svg::SvgData>> = None;
+    block.effect(art, runtime, move || {
+        let data = source();
+        if last.as_ref().is_some_and(|last| {
+            std::sync::Arc::ptr_eq(last, &data)
+                || (last.same_pixels(&data)
+                    && last.follows_text_color() == data.follows_text_color()
+                    && last.transform() == data.transform())
+        }) {
+            return;
+        }
+        let css = __dom::svg_css(&data);
+        let op = if __dom::svg_reads_color(&data) {
+            ops::STYLE_COLOR
+        } else {
+            ops::STYLE
+        };
+        ops::with(|ops| ops.op_str(op, art, &css));
+        last = Some(data);
+    });
+}
+
 fn mount_canvas(
     mut draw: Box<dyn FnMut((f32, f32)) -> zgx::canvas::Canvas>,
     id: u32,

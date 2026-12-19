@@ -1166,6 +1166,31 @@ fn update_mouse_modifiers(window: HWND, userdata: &WindowData, wparam: WPARAM) {
     send_modifiers(window, userdata, modifiers);
 }
 
+/// zgx patch: a button message's own position (its `lParam`), told as a
+/// `CursorMoved` first where it isn't the last one told. Windows makes
+/// `WM_MOUSEMOVE` lazily, when the queue is read, so a press queued after the
+/// cursor moved (`SetCursorPos`, synthesized or posted input) can come before
+/// any move. `MouseInput` has no position, so the app pressed where the
+/// pointer had been: a click on a field focused the one clicked before it.
+/// Win32's controls read the press's position from the message itself.
+fn send_button_position(window: HWND, userdata: &WindowData, lparam: LPARAM) {
+    let x = super::get_x_lparam(lparam as u32) as i32;
+    let y = super::get_y_lparam(lparam as u32) as i32;
+    let position = PhysicalPosition::new(x as f64, y as f64);
+    let moved = {
+        let mut w = userdata.window_state_lock();
+        let moved = w.mouse.last_position != Some(position);
+        w.mouse.last_position = Some(position);
+        moved
+    };
+    if moved {
+        userdata.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(window)),
+            event: crate::event::WindowEvent::CursorMoved { device_id: DEVICE_ID, position },
+        });
+    }
+}
+
 /// Whether a mouse message's `wParam` has Shift and Control down.
 fn mouse_keys(wparam: WPARAM) -> (bool, bool) {
     let keys = wparam as u32 & 0xffff;
@@ -1173,14 +1198,15 @@ fn mouse_keys(wparam: WPARAM) -> (bool, bool) {
 }
 
 #[cfg(test)]
-mod posted_message_tests {
+mod mouse_modifier_tests {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::System::SystemServices::MK_SHIFT;
+    use windows_sys::Win32::System::SystemServices::{MK_LBUTTON, MK_SHIFT};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_PACKET;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        PostMessageW, WHEEL_DELTA, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL,
+        PostMessageW, WHEEL_DELTA, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEWHEEL,
     };
 
     use crate::application::ApplicationHandler;
@@ -1191,15 +1217,18 @@ mod posted_message_tests {
     use crate::platform::windows::EventLoopBuilderExtWindows;
     use crate::window::{Window, WindowId};
 
+    /// A hidden window's mouse events: its wheels with whether Shift was
+    /// down, and its moves and presses.
     #[derive(Default)]
-    struct Wheels {
+    struct Mouse {
         window: Option<Window>,
         shift: bool,
-        seen: Vec<(MouseScrollDelta, bool)>,
+        wheels: Vec<(MouseScrollDelta, bool)>,
+        presses: Vec<String>,
         keys: Vec<(ElementState, Key, Option<String>)>,
     }
 
-    impl ApplicationHandler for Wheels {
+    impl ApplicationHandler for Mouse {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             if self.window.is_none() {
                 let attributes = Window::default_attributes().with_visible(false);
@@ -1212,7 +1241,11 @@ mod posted_message_tests {
                 WindowEvent::ModifiersChanged(modifiers) => {
                     self.shift = modifiers.state().shift_key()
                 },
-                WindowEvent::MouseWheel { delta, .. } => self.seen.push((delta, self.shift)),
+                WindowEvent::MouseWheel { delta, .. } => self.wheels.push((delta, self.shift)),
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.presses.push(format!("moved {},{}", position.x, position.y))
+                },
+                WindowEvent::MouseInput { state, .. } => self.presses.push(format!("{state:?}")),
                 WindowEvent::KeyboardInput { event, .. } => {
                     self.keys.push((event.state, event.logical_key, event.text.map(Into::into)))
                 },
@@ -1221,11 +1254,20 @@ mod posted_message_tests {
         }
     }
 
-    // One test: a process makes one event loop.
+    // One test: winit makes one event loop a process, and a second
+    // `build()` in the same test binary fails (`RecreationAttempt`).
+    //
+    // A wheel: a hidden window never has focus, so the thread's key state has
+    // no Shift: only the message says it is down, as for a window behind
+    // another.
+    //
+    // zgx patch: a press with no move before it (posted here, as Windows
+    // delivers one queued before its lazily made WM_MOUSEMOVE) is told at
+    // its own place first, and a release at the same place adds no move.
     #[test]
-    fn messages_posted_to_a_hidden_window() {
+    fn a_wheel_and_a_press_are_read_from_their_messages() {
         let mut event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
-        let mut app = Wheels::default();
+        let mut app = Mouse::default();
         for _ in 0..100 {
             event_loop.pump_app_events(Some(Duration::ZERO), &mut app);
             if app.window.is_some() {
@@ -1233,8 +1275,6 @@ mod posted_message_tests {
             }
         }
         let window = u64::from(app.window.as_ref().expect("a window").id()) as HWND;
-        // A hidden window never has focus, so the thread's key state has no
-        // Shift: only the message says it is down, as for a window behind another.
         let down = ((-(WHEEL_DELTA as i16)) as u16 as usize) << 16;
         unsafe {
             PostMessageW(window, WM_MOUSEWHEEL, down | MK_SHIFT as usize, 0);
@@ -1242,12 +1282,25 @@ mod posted_message_tests {
         }
         for _ in 0..100 {
             event_loop.pump_app_events(Some(Duration::from_millis(1)), &mut app);
-            if app.seen.len() == 2 {
+            if app.wheels.len() == 2 {
                 break;
             }
         }
         let line = MouseScrollDelta::LineDelta(0.0, -1.0);
-        assert_eq!(app.seen, [(line, true), (line, false)]);
+        assert_eq!(app.wheels, [(line, true), (line, false)]);
+
+        let at = (40 << 16) | 30;
+        unsafe {
+            PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON as usize, at);
+            PostMessageW(window, WM_LBUTTONUP, 0, at);
+        }
+        for _ in 0..100 {
+            event_loop.pump_app_events(Some(Duration::from_millis(1)), &mut app);
+            if app.presses.iter().any(|e| e == "Released") {
+                break;
+            }
+        }
+        assert_eq!(app.presses, ["moved 30,40", "Pressed", "Released"]);
 
         // What `SendInput` with `KEYEVENTF_UNICODE` leaves in the queue as UniKey
         // types a Vietnamese letter: `VK_PACKET` down, its character, then up.
@@ -2071,6 +2124,8 @@ unsafe fn public_window_callback_inner(
 
             update_mouse_modifiers(window, userdata, wparam);
 
+            send_button_position(window, userdata, lparam);
+
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Left },
@@ -2086,6 +2141,8 @@ unsafe fn public_window_callback_inner(
             unsafe { release_mouse(userdata.window_state_lock()) };
 
             update_mouse_modifiers(window, userdata, wparam);
+
+            send_button_position(window, userdata, lparam);
 
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -2103,6 +2160,8 @@ unsafe fn public_window_callback_inner(
 
             update_mouse_modifiers(window, userdata, wparam);
 
+            send_button_position(window, userdata, lparam);
+
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Right },
@@ -2118,6 +2177,8 @@ unsafe fn public_window_callback_inner(
             unsafe { release_mouse(userdata.window_state_lock()) };
 
             update_mouse_modifiers(window, userdata, wparam);
+
+            send_button_position(window, userdata, lparam);
 
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -2135,6 +2196,8 @@ unsafe fn public_window_callback_inner(
 
             update_mouse_modifiers(window, userdata, wparam);
 
+            send_button_position(window, userdata, lparam);
+
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Middle },
@@ -2150,6 +2213,8 @@ unsafe fn public_window_callback_inner(
             unsafe { release_mouse(userdata.window_state_lock()) };
 
             update_mouse_modifiers(window, userdata, wparam);
+
+            send_button_position(window, userdata, lparam);
 
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -2167,6 +2232,8 @@ unsafe fn public_window_callback_inner(
             unsafe { capture_mouse(window, &mut userdata.window_state_lock()) };
 
             update_mouse_modifiers(window, userdata, wparam);
+
+            send_button_position(window, userdata, lparam);
 
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -2192,6 +2259,8 @@ unsafe fn public_window_callback_inner(
             unsafe { release_mouse(userdata.window_state_lock()) };
 
             update_mouse_modifiers(window, userdata, wparam);
+
+            send_button_position(window, userdata, lparam);
 
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),

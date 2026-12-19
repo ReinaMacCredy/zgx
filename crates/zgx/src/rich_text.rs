@@ -4,6 +4,8 @@ use std::{ops::Range, sync::Arc};
 pub(crate) type RichShaper =
     dyn Fn(&RichText, Option<f32>) -> Box<dyn crate::text_layout::TextLayout>;
 pub(crate) type RichMeasurer = dyn Fn(&RichText, Option<f32>) -> (f32, f32);
+pub(crate) type RichSelection =
+    dyn Fn(&RichText, Option<f32>, &[std::ops::Range<usize>]) -> Vec<Vec<crate::scene::Rect>>;
 
 /// Measures rich text exactly as layout does: with the host's installed
 /// measurers (prepared text on desktop, where a size at a new width costs line
@@ -17,6 +19,9 @@ pub struct TextMeasure(std::rc::Rc<std::cell::RefCell<Measurers>>);
 struct Measurers {
     layout: Option<Box<RichMeasurer>>,
     detached: Option<Box<RichMeasurer>>,
+    /// Where ranges of a paragraph lie, from the lines `layout` lays out
+    /// and a renderer draws (`Scene::set_rich_text_selection`).
+    selection: Option<Box<RichSelection>>,
 }
 impl TextMeasure {
     /// `rich`'s (width, height) wrapped at `width`, or unwrapped for `None`.
@@ -44,6 +49,19 @@ impl TextMeasure {
     pub(crate) fn install_detached(&self, measure: Box<RichMeasurer>) {
         self.0.borrow_mut().detached = Some(measure);
     }
+    pub(crate) fn install_selection(&self, selection: Box<RichSelection>) {
+        self.0.borrow_mut().selection = Some(selection);
+    }
+    /// Where each of `ranges` of `rich`, wrapped at `width`, lies, if a
+    /// host installed a selection measurer (`install_selection`).
+    pub(crate) fn selection(
+        &self,
+        rich: &RichText,
+        width: Option<f32>,
+        ranges: &[std::ops::Range<usize>],
+    ) -> Option<Vec<Vec<crate::scene::Rect>>> {
+        (self.0.borrow().selection.as_ref()).map(|selection| selection(rich, width, ranges))
+    }
 }
 
 /// How a decoration's line is drawn (CSS's `text-decoration-style`).
@@ -70,7 +88,8 @@ pub struct Decoration {
     thickness: f32,
     line: LineStyle,
     /// How far below the baseline it sits (CSS `text-underline-offset`);
-    /// None, a tenth of the font size.
+    /// None, as CSS's `auto`: a device pixel, or half its thickness where
+    /// that is more.
     offset: Option<f32>,
 }
 impl Decoration {
@@ -102,8 +121,8 @@ impl Decoration {
         self.offset = px.is_finite().then_some(px);
         self
     }
-    /// How far below the baseline an underline sits (`offset`); `None`, a
-    /// tenth of the font size.
+    /// How far below the baseline an underline sits (`offset`); `None`, as
+    /// CSS's `auto`.
     pub fn offset_px(self) -> Option<f32> {
         self.offset
     }
@@ -658,7 +677,7 @@ pub(crate) fn fallback_boxes(rich: &RichText, width: Option<f32>) -> FallbackBox
             run_index += 1;
         }
         let run = &rich.runs[run_index];
-        let newline = grapheme.contains(['\r', '\n']);
+        let newline = crate::text_layout::breaks_line(grapheme);
         // Its grapheme may hold a combining mark past its character. A box
         // over text of its own is its first grapheme's; the rest take none.
         let text_box = rich.boxed
@@ -756,7 +775,7 @@ pub fn fallback_measure(rich: &RichText, width: Option<f32>) -> (f32, f32) {
         }
         let run = &rich.runs[run_index];
         let line = run.font.line_height.resolve(run.font_size);
-        if grapheme == "\n" || grapheme == "\r\n" || grapheme == "\r" {
+        if grapheme == "\n" || grapheme == "\r\n" || grapheme == "\r" || grapheme == "\u{1e}" {
             if limit.is_some_and(|limit| row >= limit) {
                 return (
                     width.map_or(max_x.max(x), |w| {

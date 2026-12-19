@@ -126,7 +126,7 @@ fn a_shortcut_following_a_state_is_rebound_without_a_reload() {
         (
             dropped[0].command.as_str(),
             dropped[0].holder.as_str(),
-            dropped[0].plugin.as_str()
+            dropped[0].script.as_str()
         ),
         ("copy", "run", "")
     );
@@ -866,6 +866,38 @@ fn a_page_can_keep_the_apps_scripts_in_a_world_of_their_own() {
         }
     );
     assert_eq!(h.error(), None);
+}
+
+#[test]
+fn a_page_names_its_engine_and_a_wrong_name_is_an_error() {
+    let mut h = Harness::inline(
+        r##"return ui.column {
+            ui.webview { engine = "ladybird", html = "<p>hi</p>", w = 200, h = 100 },
+        }"##,
+    );
+    assert_eq!(
+        page(&mut h).options().engine,
+        zgx::web_view::WebEngine::Ladybird
+    );
+    let mut h = Harness::inline(
+        r##"local web = ui.web({ engine = "platform" })
+        return ui.webview { web = web, w = 200, h = 100 }"##,
+    );
+    assert_eq!(
+        page(&mut h).options().engine,
+        zgx::web_view::WebEngine::Platform
+    );
+    let error = match zgx_script::testing::TestApp::try_new(|runtime| {
+        zgx_script::ScriptHost::inline(
+            runtime,
+            "app",
+            r##"return ui.webview { engine = "gecko", w = 200, h = 100 }"##,
+        )
+    }) {
+        Err(error) => error,
+        Ok(_) => panic!("an unknown engine is an error"),
+    };
+    assert!(error.contains("engine `gecko`"), "{error}");
 }
 
 #[test]

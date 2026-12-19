@@ -2,14 +2,14 @@
 //! nodes and states stay.
 mod common;
 use common::Harness;
-use std::rc::Rc;
+use zgx_script::Slice;
 use zgx_script::Value;
 
 fn long_rows(n: usize) -> Value {
     let rows: Vec<Value> = (0..n)
         .map(|i| Value::record([("id", Value::from(format!("row-{i}").as_str()))]))
         .collect();
-    Value::List(Rc::from(rows))
+    Value::List(Slice::from(rows))
 }
 
 const FAILS: &str = r#"
@@ -93,7 +93,7 @@ fn duplicate_and_missing_item_keys_do_not_panic_in_measured_list() {
     };
     let shared = h.host.shared("rows", Value::Nil);
     // Initial render with duplicate keys.
-    shared.set(Value::List(std::rc::Rc::from(vec![
+    shared.set(Value::List(Slice::from(vec![
         item(Some("same"), "first"),
         item(Some("same"), "second"),
         item(Some("other"), "third"),
@@ -108,7 +108,7 @@ fn duplicate_and_missing_item_keys_do_not_panic_in_measured_list() {
     // stale cached `ListKey::Index(i)` that steals or drops slot-local state.
     let first_keyless = item(None, "first-keyless");
     let second_keyless = item(None, "second-keyless");
-    shared.set(Value::List(std::rc::Rc::from(vec![
+    shared.set(Value::List(Slice::from(vec![
         first_keyless.clone(),
         second_keyless.clone(),
     ])));
@@ -118,7 +118,7 @@ fn duplicate_and_missing_item_keys_do_not_panic_in_measured_list() {
     assert_eq!(h.text("slot-1"), "first-keyless@1:plain");
     assert_eq!(h.text("slot-2"), "second-keyless@2:marked");
 
-    shared.set(Value::List(std::rc::Rc::from(vec![
+    shared.set(Value::List(Slice::from(vec![
         item(None, "prepended"),
         first_keyless,
         second_keyless,

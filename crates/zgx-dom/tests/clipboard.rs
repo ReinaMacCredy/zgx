@@ -1,6 +1,5 @@
 //! The browser's clipboard behind zgx's `Platform`: what a view writes, and
 //! what a paste brings to an action a keymap binds to ⌘V or Ctrl+V.
-#![cfg(target_arch = "wasm32")]
 
 use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::JsCast;
@@ -13,13 +12,8 @@ use zgx::{
     reactive::Runtime,
 };
 
-wasm_bindgen_test_configure!(run_in_browser);
-
 fn host() -> web_sys::Element {
-    let document = web_sys::window().unwrap().document().unwrap();
-    let host = document.create_element("div").unwrap();
-    document.body().unwrap().append_child(&host).unwrap();
-    host
+    super::new_host(true)
 }
 
 fn find(host: &web_sys::Element, selector: &str) -> web_sys::HtmlElement {
@@ -57,7 +51,7 @@ fn a_view_writes_text_and_html_and_reads_them_back() {
             })
         }),
     );
-    find(&host, "[data-id=copy]").click();
+    find(&host, "[id=copy]").click();
     assert_eq!(
         *read.borrow(),
         [(Some("bold".into()), Some("<b>bold</b>".into()))]
@@ -100,7 +94,7 @@ fn a_paste_key_bound_by_a_keymap_reads_what_is_pasted() {
                 .child(button().id("field").child(text("Paste here")))
         }),
     );
-    let field = find(&host, "[data-id=field]");
+    let field = find(&host, "[id=field]");
     field.focus().unwrap();
     // The key itself: nothing runs yet (the page can't read the clipboard).
     let init = web_sys::KeyboardEventInit::new();
@@ -176,10 +170,8 @@ fn a_pastes_types_read_back_and_a_typed_write_keeps_its_text() {
     init.set_bubbles(true);
     init.set_clipboard_data(Some(&data));
     let paste = web_sys::ClipboardEvent::new_with_event_init_dict("paste", &init).unwrap();
-    find(&host, "[data-id=read]")
-        .dispatch_event(&paste)
-        .unwrap();
-    find(&host, "[data-id=read]").click();
+    find(&host, "[id=read]").dispatch_event(&paste).unwrap();
+    find(&host, "[id=read]").click();
     assert_eq!(
         *read.borrow(),
         [(
@@ -187,7 +179,39 @@ fn a_pastes_types_read_back_and_a_typed_write_keeps_its_text() {
             Some("from a page 😀\n\n".to_owned())
         )]
     );
-    find(&host, "[data-id=write]").click();
+    find(&host, "[id=write]").click();
+    mounted.unmount();
+    host.remove();
+}
+
+/// A write with an image goes as one `ClipboardItem` (the PNG beside the
+/// text and HTML): asked, its text and HTML read back as this page wrote
+/// them, and a page's own types, which can't go with an image, are left out.
+#[wasm_bindgen_test]
+fn a_write_with_an_image_keeps_its_text_and_html() {
+    let runtime = Runtime::new();
+    let host = host();
+    let mounted = zgx_dom::mount(
+        &runtime,
+        &host,
+        component(move |cx| {
+            let platform = cx.service::<PlatformService>();
+            button().id("write").child(text("Write")).on_click(move || {
+                let png: std::sync::Arc<[u8]> = (&b"\x89PNG\r\n\x1a\n"[..]).into();
+                let types = [("application/x-notes".to_owned(), "n".to_owned())];
+                let html = Some("<b>t</b>".to_owned());
+                drop(
+                    platform
+                        .0
+                        .set_clipboard_typed_image("t".into(), html, &types, png),
+                );
+                assert_eq!(platform.0.clipboard_text().as_deref(), Some("t"));
+                assert_eq!(platform.0.clipboard_html().as_deref(), Some("<b>t</b>"));
+                assert!(platform.0.clipboard_types().is_empty());
+            })
+        }),
+    );
+    find(&host, "[id=write]").click();
     mounted.unmount();
     host.remove();
 }

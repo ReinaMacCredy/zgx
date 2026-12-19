@@ -520,8 +520,13 @@ impl ThemeScope {
     /// it lives (see `Signal::subscribe`): text restyled every frame then
     /// reads it untracked.
     pub(crate) fn subscribe_body(&self) {
-        let existing = self.body.borrow().clone();
-        if let Some(signal) = existing.or_else(|| self.body_signal()) {
+        // Through the borrow, not a clone: subscribing touches only the
+        // runtime and the signal, never this scope's body.
+        if let Some(signal) = &*self.body.borrow() {
+            signal.subscribe();
+            return;
+        }
+        if let Some(signal) = self.body_signal() {
             signal.subscribe();
         }
     }
@@ -584,6 +589,38 @@ impl ThemeScope {
     /// A text token's value (empty if unset).
     pub fn text(&self, token: TextToken) -> Arc<str> {
         self.get(token).text().unwrap_or_else(|| "".into())
+    }
+    /// Whether `token` here is a built-in theme's own: no app theme, system
+    /// value or override sets it.
+    pub(crate) fn is_built_in(&self, token: impl Into<TokenId>) -> bool {
+        let id = token.into();
+        let exprs = self.exprs.borrow();
+        let Some(Some(expr)) = exprs.get(id.index()) else {
+            return false;
+        };
+        builtins().iter().any(|theme| {
+            theme
+                .tokens
+                .iter()
+                .any(|entry| entry.id == id && Arc::ptr_eq(&entry.expr, expr))
+        })
+    }
+    /// Whether `token` here is a built-in theme's or the system's
+    /// (`Themes::set_system_tokens`): no app theme or override sets it.
+    pub(crate) fn is_platform(&self, token: impl Into<TokenId>) -> bool {
+        let id = token.into();
+        if self.is_built_in(id) {
+            return true;
+        }
+        let exprs = self.exprs.borrow();
+        let Some(Some(expr)) = exprs.get(id.index()) else {
+            return false;
+        };
+        let state = self.shared.state.borrow();
+        state
+            .system
+            .iter()
+            .any(|(system, own)| *system == id && Arc::ptr_eq(own, expr))
     }
     /// Whether a theme or a declaration defines the token here.
     pub fn is_defined(&self, token: impl Into<TokenId>) -> bool {
@@ -930,6 +967,16 @@ impl Themes {
         let id = token.into();
         let expr = default.into().0;
         self.declare_all([(id, expr)]);
+    }
+    /// [`declare`](Self::declare) for each of `tokens`, in order (a token's
+    /// last is its default), the tokens evaluated once for them all.
+    #[doc(hidden)]
+    pub fn declare_inputs(&self, tokens: impl IntoIterator<Item = (TokenId, TokenInput)>) {
+        let tokens: Vec<_> = tokens
+            .into_iter()
+            .map(|(id, input)| (id, input.0))
+            .collect();
+        self.declare_all(tokens);
     }
     /// Declare an app token from a theme expression.
     pub fn declare_expr(&self, token: impl Into<TokenId>, default: &str) -> Result<(), ThemeError> {

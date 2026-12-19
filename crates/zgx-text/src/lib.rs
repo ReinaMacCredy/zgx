@@ -11,16 +11,49 @@ use zgx::scene::Scene;
 mod core_text_fallback;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use core_text_fallback::{core_text_advance, install_core_text_fallback};
+pub use core_text_fallback::{
+    core_text_advance, core_text_advance_from, install_chrome_core_text_fallback,
+    install_core_text_fallback,
+};
+#[cfg(target_os = "linux")]
+mod autohint_styles;
 #[cfg(target_os = "macos")]
 mod core_text_glyphs;
+#[cfg(windows)]
+mod direct_write_fallback;
+#[cfg(windows)]
+mod direct_write_glyphs;
 #[doc(hidden)]
 pub mod font_cache;
 pub mod prepared;
 pub mod text;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use core_text_glyphs::core_text_glyph;
+pub use core_text_glyphs::{core_text_glyph, read_faces_whole};
+/// The fonts Core Text drew glyphs with, let go for an app at rest: Core
+/// Text keeps their glyphs while they live. Drawn again, they are made again.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn rest_core_text_glyphs() {
+    core_text_glyphs::rest();
+}
+#[cfg(windows)]
+#[doc(hidden)]
+pub use direct_write_fallback::{
+    install_chrome_direct_write_fallback, install_direct_write_fallback,
+};
+#[cfg(windows)]
+#[doc(hidden)]
+pub use direct_write_glyphs::direct_write_glyph;
+/// The faces DirectWrite drew glyphs with, let go for an app at rest. Drawn
+/// again, they are read again.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn rest_direct_write_glyphs() {
+    direct_write_glyphs::rest();
+}
+#[doc(hidden)]
+pub use font_cache::generic_families;
 pub use font_cache::set_desktop_sans_serif;
 
 /// Shapes using exactly the same font selection and line metrics as the renderer.
@@ -143,6 +176,14 @@ pub fn install_text(
         cache
             .borrow_mut()
             .measure(&mut fonts.borrow_mut(), rich, width)
+    });
+    // Where a paragraph's ranges lie (its links' words), from those lines.
+    let (fonts, cache) = (shared_fonts.clone(), shared_cache.clone());
+    scene.set_rich_text_selection(move |rich, width, ranges| {
+        let _span = zgx::profile::nested(zgx::profile::Phase::Text);
+        cache
+            .borrow_mut()
+            .selection(&mut fonts.borrow_mut(), rich, width, ranges)
     });
     // Plain text nodes, from the same prepared text.
     let (fonts, cache) = (shared_fonts.clone(), shared_cache.clone());

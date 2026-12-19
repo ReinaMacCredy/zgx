@@ -257,7 +257,7 @@ The highlight paints under the glyphs in the theme's `selection` colour, or
 `Ui::set_window_active`). It follows layout and reshaping. Removing a selected
 node drops its part, and unmounting the region ends the selection.
 
-Text that is not selectable costs nothing: no listeners, nodes or layouts. A
+Text that is not selectable adds no listeners, nodes or layouts. A
 selectable region adds one listener; a press shapes the text it lands on, and
 the layouts a gesture moves over are kept until it ends. Changing the
 selection repaints only where a highlight changed, and an unchanged one
@@ -693,7 +693,8 @@ ui.mount(scroll(offset).w(320.).h(240.).p(12.)
     .child(column().gap(8.).children((0..20).map(|n| text(format!("Row {n}"))))));
 ```
 
-The default viewport is 320 × 240 logical pixels. Padding surrounds a clipped
+Unsized, the viewport is as large as what it holds, as a CSS scroll container
+(`overflow: auto`) is: a size, `grow` or a stretching parent lets it scroll. Padding surrounds a clipped
 content box, and children stack vertically. Put a styled `column` or `row` inside
 when content needs its own gaps, alignment or other layout. Root styles decorate
 and size the viewport. Content width follows the viewport's allocated content

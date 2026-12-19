@@ -191,7 +191,7 @@ impl SpanIcon {
             range,
             svg: match self.tint {
                 Some(tint) => Arc::new(self.svg.tinted(resolve(tint).unwrap_or(Color(0, 0, 0, 0)))),
-                None if self.svg.follows_text_color() => Arc::new(self.svg.tinted(color)),
+                None if self.svg.follows_text_color() => Arc::new(self.svg.in_text_color(color)),
                 None => self.svg,
             },
             size: self.size,
@@ -660,6 +660,7 @@ pub(crate) fn link_items(
         items.push(
             crate::compose::menu_item("Open Link")
                 .id("link-open")
+                .untargeted()
                 .on_click(move || {
                     if let Some(platform) = &open
                         && guard.as_ref().is_none_or(|guard| (guard.0)(&opened))
@@ -672,6 +673,7 @@ pub(crate) fn link_items(
     items.push(
         crate::compose::menu_item("Copy Link")
             .id("link-copy")
+            .untargeted()
             .on_click(move || {
                 if let Some(platform) = &copy {
                     platform.0.set_clipboard_text(url.to_string());
@@ -984,25 +986,26 @@ pub(crate) fn mount_links(
         if geometry_key.as_ref() != Some(&key) {
             geometry = if data.links.is_empty() {
                 Vec::new()
+            } else if !(bounds.width > 0. && bounds.height > 0.) {
+                // Not laid out yet (mounted this frame): every box would be
+                // cut to nothing by the paragraph's, so none is shaped for.
+                vec![Vec::new(); data.links.len()]
             } else {
                 // At the width its lines wrap at, where they show
                 // (balanced). A change of balance moves `engine`.
+                // From the lines laid out for it, where its host says
+                // (`rich_text_selection`), else shaped for them.
                 let scene = ui.scene.borrow();
                 let (wrap, inset) = scene.text_wrap(paragraph, bounds.width);
-                let layout = crate::text_layout::Inset::around(
-                    scene.shape_rich_text(&data.rich, Some(wrap)),
-                    inset,
-                );
+                let ranges: Vec<_> = data.links.iter().map(|l| l.range.clone()).collect();
+                let found = scene.rich_text_selection(&data.rich, Some(wrap), &ranges);
                 drop(scene);
-                data.links
-                    .iter()
-                    .map(|link| {
-                        layout
-                            .selection(link.range.clone())
-                            .into_iter()
-                            .filter_map(|rect| {
-                                rect.intersection(Rect::new(0., 0., bounds.width, bounds.height))
-                            })
+                let within = Rect::new(0., 0., bounds.width, bounds.height);
+                (found.into_iter())
+                    .map(|rects| {
+                        (rects.into_iter())
+                            .map(|rect| Rect::new(rect.x + inset, rect.y, rect.width, rect.height))
+                            .filter_map(|rect| rect.intersection(within))
                             .filter(|r| r.width > 0. && r.height > 0.)
                             .collect()
                     })
@@ -1164,9 +1167,12 @@ pub(crate) fn mount_links(
                     if !scene.contains(node) {
                         return;
                     }
+                    // Painted over the link's lines (`border_over`): a ring
+                    // taking room would move the boxes inside it.
                     let quad = QuadStyle {
                         border_width: border,
                         border_color: ring.color_untracked(crate::theme::tok::FOCUS_RING),
+                        border_over: true,
                         ..Default::default()
                     };
                     scene.set_kind(
@@ -1254,6 +1260,7 @@ pub(crate) fn mount_links(
                     0.
                 },
                 border_color: theme.color(crate::theme::tok::FOCUS_RING),
+                border_over: true,
                 ..Default::default()
             };
             for (i, rect) in rects.iter().skip(1).enumerate() {
@@ -1532,15 +1539,18 @@ impl Spinning {
             }
             *nodes = spins;
         }
-        let active = !still
-            && !self.nodes.borrow().is_empty()
-            && self.presented.get()
-            && self.visible.get();
+        let active =
+            !still && !self.nodes.borrow().is_empty() && self.presented.get() && self.visible.get();
         if !active {
             drop(self.task.borrow_mut().take());
             return;
         }
-        if self.task.borrow().as_ref().is_some_and(|task| !task.finished()) {
+        if self
+            .task
+            .borrow()
+            .as_ref()
+            .is_some_and(|task| !task.finished())
+        {
             return;
         }
         let (Some(runner), Some(frames)) = (

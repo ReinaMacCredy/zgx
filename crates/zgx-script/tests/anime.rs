@@ -464,6 +464,57 @@ fn springs_set_their_own_duration_and_settle() {
     assert!(!h.clock.wants_frame());
 }
 
+/// A draggable's throw is timed on the interface's clock: the same drag,
+/// its moves a frame apart on a test's clock, lands in the same place
+/// however long the wall clock takes between them (a loaded machine).
+#[test]
+fn a_throw_is_timed_on_the_interfaces_clock() {
+    use zgx::input::PointerButton::Primary;
+    let throw = |stall: std::time::Duration| {
+        let clock = zgx::clock::VirtualClock::new();
+        let mut h = Harness::inline(
+            r##"anime.createDraggable("#knob", { y = false, snap = 10, container = { 0, 2000, 0, 0 } })
+            return ui.column { ui.div { id = "knob", w = 20, h = 20 } }"##,
+        );
+        let node = h.find("knob").unwrap();
+        let b = h.ui.scene.borrow().bounds(node);
+        let (x, y) = (b.x + 10., b.y + 10.);
+        h.ui.dispatch(InputEvent::PointerDown {
+            x,
+            y,
+            button: Primary,
+        });
+        for step in 1..=2_u32 {
+            std::thread::sleep(stall);
+            clock.advance(
+                std::time::Duration::from_millis(16 * u64::from(step)),
+                || {},
+            );
+            h.ui.dispatch(InputEvent::PointerMove {
+                x: x + 16. * step as f32,
+                y,
+            });
+        }
+        h.ui.dispatch(InputEvent::PointerUp {
+            x: x + 32.,
+            y,
+            button: Primary,
+        });
+        // Its throw plays out, the clock stepped with the frames.
+        for step in 0..90_u64 {
+            clock.advance(std::time::Duration::from_millis(32 + 17 * step), || {});
+            h.run_ms(17.);
+        }
+        h.x("knob")
+    };
+    let (quick, stalled) = (
+        throw(std::time::Duration::ZERO),
+        throw(std::time::Duration::from_millis(40)),
+    );
+    assert!(quick > 32., "thrown past where it was let go: {quick}");
+    assert_eq!(stalled, quick, "the wall clock's stall moves nothing");
+}
+
 #[test]
 fn draggables_follow_the_pointer_then_snap_and_settle() {
     let mut h = Harness::inline(
@@ -526,6 +577,10 @@ fn on_scroll_syncs_progress_to_the_scroll_offset() {
     );
     h.ui.prepare_frame();
     h.settle();
+    // Linked as it mounts, before layout: placed by the first frame, at its
+    // start (not its end, as when it read bounds not laid out yet).
+    h.frame();
+    close(h.opacity("t"), 0., "before it enters");
     h.click("half");
     // Entering at 600 - 200 = 400, leaving at 600 + 50 = 650.
     close(h.opacity("t") * 100., 50., "half way through");
@@ -1819,7 +1874,11 @@ fn a_window_back_after_a_while_takes_no_huge_step() {
 }
 
 /// What a state does run to 100 from 0, sampled each frame, and how long it went on.
+/// Where a box a spring moves stands, a 17 ms frame at a time, on a clock
+/// of the test's own that the frames step (`zgx::clock`): the wall clock,
+/// a loaded machine's, moves nothing.
 fn spring_to_path(options: &str) -> Vec<f32> {
+    let clock = zgx::clock::VirtualClock::new();
     let mut h = Harness::inline(&format!(
         r##"local at = ui.state("at", 0)
         local shown = ui.state("shown", "going")
@@ -1833,8 +1892,12 @@ fn spring_to_path(options: &str) -> Vec<f32> {
     ));
     h.frames(2);
     h.click("go");
+    // The clock where the frames are: the first, 17 ms after the call, at
+    // the curve's start (it is the first the spring hears of), as frames
+    // read it.
     let path = (0..90)
-        .map(|_| {
+        .map(|step| {
+            clock.advance(std::time::Duration::from_millis(17 * step), || {});
             h.run_ms(17.);
             h.x("box")
         })
@@ -1846,7 +1909,10 @@ fn spring_to_path(options: &str) -> Vec<f32> {
 #[test]
 fn a_spring_over_a_small_range_runs_to_the_end() {
     // An opacity, 0 to 1 on a 0.415 s spring: it eases all the way, not
-    // jumping to 1 once within half a unit (a point's tolerance).
+    // jumping to 1 once within half a unit (a point's tolerance). On the
+    // test's clock (`spring_to_path`'s): on the wall clock, a loaded
+    // runner's, it ran some 50 ms ahead of its frames, past 85 (Dec 9).
+    let clock = zgx::clock::VirtualClock::new();
     let mut h = Harness::inline(
         r##"local shown = ui.state("shown", 0)
         return ui.column {
@@ -1858,8 +1924,13 @@ fn a_spring_over_a_small_range_runs_to_the_end() {
     );
     h.frames(2);
     h.click("go");
-    let path: Vec<f32> = (0..40)
-        .map(|_| {
+    let path: Vec<f32> = (1..=40)
+        .map(|step| {
+            // A loaded machine: the wall clock on 40 ms a frame at first.
+            if step <= 10 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            clock.advance(std::time::Duration::from_millis(17 * step), || {});
             h.run_ms(17.);
             h.x("box")
         })
@@ -1909,6 +1980,34 @@ fn a_spring_with_little_damping_passes_its_target_and_comes_back() {
     assert_eq!(*path.last().unwrap(), 100.);
 }
 
+/// A delay is counted on the interface's clock (`zgx::clock`), not the
+/// wall clock: however long a frame is in coming (a loaded machine), a
+/// spring on a test's clock that hasn't passed its delay hasn't moved. Read
+/// off the wall clock, a 60 ms stall started a 40 ms delay's spring early.
+#[test]
+fn a_delay_is_counted_on_the_interfaces_clock() {
+    let clock = zgx::clock::VirtualClock::new();
+    let mut h = Harness::inline(
+        r##"local at = ui.state("at", 0)
+        return ui.column {
+            ui.div { id = "box", w = 20, h = 20, x = at },
+            ui.button { "Go", id = "go", on_click = function()
+                ui.spring_to(at, 100, { stiffness = 650, damping = 56, delay = 40 })
+            end },
+        }"##,
+    );
+    h.frames(2);
+    h.click("go");
+    // The wall clock runs on past the delay; the interface's stands still.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    clock.advance(std::time::Duration::from_millis(17), || {});
+    h.run_ms(17.);
+    assert_eq!(h.x("box"), 0., "still waiting, 17 ms in");
+    clock.advance(std::time::Duration::from_millis(120), || {});
+    h.run_ms(100.);
+    assert!(h.x("box") > 0., "and moves once it has passed");
+}
+
 #[test]
 fn a_delay_holds_a_spring_and_from_waits_until_it_has_passed() {
     let path = spring_to_path("stiffness = 650, damping = 56, delay = 40");
@@ -1930,6 +2029,9 @@ fn a_state_given_a_speed_starts_with_it_and_stopping_says_it() {
         moving[1],
         still[1]
     );
+    // Stopped 40 ms in on the test's clock: on the wall clock, a loaded
+    // runner's, it could be all but at rest by then.
+    let clock = zgx::clock::VirtualClock::new();
     let mut h = Harness::inline(
         r##"local at = ui.state("at", 0)
         local said = ui.state("said", "none")
@@ -1943,10 +2045,12 @@ fn a_state_given_a_speed_starts_with_it_and_stopping_says_it() {
     );
     h.frames(2);
     h.click("go");
+    clock.advance(std::time::Duration::from_millis(40), || {});
     h.run_ms(40.);
     h.click("stop");
     assert_eq!(h.text("said"), "fast");
     let at = h.x("box");
+    clock.advance(std::time::Duration::from_millis(140), || {});
     h.run_ms(100.);
     assert_eq!(h.x("box"), at, "and it stays where it was stopped");
 }
@@ -1989,5 +2093,53 @@ fn finished_animations_of_states_and_tables_let_their_properties_go() {
         anime_counts(&h),
         (0, 0),
         "ended (their handles kept): nothing owned"
+    );
+}
+
+/// An animation built in `on_mount` (asking its duration) reads its
+/// target's size before layout: the width it was given, not zero.
+#[test]
+fn a_size_read_before_layout_is_the_size_given() {
+    let mut h = Harness::inline(
+        r##"local log = ui.state("log", "")
+        return ui.column {
+            ui.div { id = "box", w = 40, h = 10, on_mount = function(el)
+                local a = anime.animate(el, { width = 200, duration = 300, ease = "linear" })
+                log:set(tostring(a.duration))
+            end },
+            ui.text { "{log}", id = "log" },
+        }"##,
+    );
+    h.frame();
+    assert_eq!(h.host.error().get(), None);
+    assert_eq!(h.text("log"), "300");
+    h.run_ms(150.);
+    let node = h.find("box").unwrap();
+    let width = h.ui.scene.borrow().bounds(node).width;
+    close(width, 120., "half way from 40");
+}
+
+#[test]
+fn a_state_with_nothing_yet_animates_from_zero_and_a_list_follows_it() {
+    // A state not given a value starts at 0, as anime.js's targets do: the
+    // list it scrolls moves frame by frame, not all at once as it ends.
+    let mut h = Harness::inline(
+        r##"local offset = ui.state("offset")
+        anime.animate(offset, { value = 960, duration = 1000, ease = "linear", modifier = anime.utils.round(0) })
+        return ui.column {
+            ui.text { id = "offset", function() return tostring(offset:get()) end },
+            ui.list { id = "list", w = 200, h = 200, count = 200, height = 20, offset = offset,
+                row = function(i) return ui.text { id = `row-{i}`, h = 20, tostring(i) } end },
+        }"##,
+    );
+    h.frame();
+    h.run_ms(500.);
+    assert_eq!(h.text("offset"), "480");
+    assert!(h.find("row-1").is_none(), "scrolled past the first row");
+    let list = h.bounds("list").y;
+    close(
+        h.bounds("row-25").y - list,
+        0.,
+        "row 25 at the top, 480 down",
     );
 }

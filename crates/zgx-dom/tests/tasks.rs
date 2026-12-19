@@ -1,6 +1,5 @@
 //! A view's tasks and zgx's timers in a headless browser: the page's event
 //! loop runs them, and an idle page has no timeout armed.
-#![cfg(target_arch = "wasm32")]
 
 use std::time::Duration;
 use wasm_bindgen_test::*;
@@ -9,13 +8,8 @@ use zgx::{
     reactive::Runtime,
 };
 
-wasm_bindgen_test_configure!(run_in_browser);
-
 fn host() -> web_sys::Element {
-    let document = web_sys::window().unwrap().document().unwrap();
-    let host = document.create_element("div").unwrap();
-    document.body().unwrap().append_child(&host).unwrap();
-    host
+    super::new_host(true)
 }
 
 /// Wait `ms` of the browser's time, its tasks running meanwhile.
@@ -147,9 +141,14 @@ async fn animation_frames_tick_while_awaited_and_stop_at_rest() {
     sleep(200).await;
     let ticks = ticks.get();
     assert_eq!(ticks.len(), 3, "three refreshes came: {ticks:?}");
+    // Each a later refresh, at no earlier a time: a browser can give two
+    // refreshes one timestamp (a headless one often), so a frame may come
+    // with no time passed, never with time gone back.
     assert!(
-        ticks.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 > w[0].1),
-        "each later than the last: {ticks:?}"
+        ticks
+            .windows(2)
+            .all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1),
+        "each a later refresh, at no earlier a time: {ticks:?}"
     );
     assert_eq!(host.text_content().unwrap_or_default(), "3 frames");
     assert!(
