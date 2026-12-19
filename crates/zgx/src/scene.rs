@@ -6947,6 +6947,7 @@ impl Scene {
             at = node.parent.filter(|_| node.contents());
         }
         self.sync_cold(id);
+        self.level_changed(id);
         self.invalidate_layout(id);
     }
     /// Size `id`'s width as if it held nothing, unless its style, its
@@ -7213,6 +7214,7 @@ impl Scene {
         }
         if cold {
             self.restack(parent);
+            self.level_changed(parent);
         }
     }
     /// `id`'s own effects.
@@ -9639,6 +9641,7 @@ impl Scene {
         self.mark_subtree_moved(id);
         self.invalidate_layout(parent);
         self.children_changed(parent);
+        self.level_changed(id);
     }
     /// Whether `id` is live and reached from the root, not in a subtree
     /// [`Scene::detach`] took out.
@@ -10252,9 +10255,7 @@ impl Scene {
             }
         }
         self.sync_cold(id);
-        if let Some(parent) = self.node(id).parent {
-            self.restack(parent);
-        }
+        self.level_changed(id);
         // It moved past others: all it paints repaints where it is, and a
         // frame is due (`flush` reports damage only with a node dirty).
         self.damage_subtree(id);
@@ -10292,9 +10293,7 @@ impl Scene {
             }
         }
         self.sync_cold(id);
-        if let Some(parent) = self.node(id).parent {
-            self.restack(parent);
-        }
+        self.level_changed(id);
         self.invalidate(id, COMPOSITE);
     }
     /// Balance the lines of the text in `id`, itself and what it holds
@@ -10930,12 +10929,43 @@ impl Scene {
         z.copied().unwrap_or(0)
     }
     /// Where `id` stacks among its siblings: its `z`, or over them if it
-    /// sticks (CSS paints what is positioned over what is not).
+    /// sticks (CSS paints what is positioned over what is not). Laying its
+    /// children out in its place (`set_display_contents`), it is no box to
+    /// stack: it goes where the furthest of them would.
     fn stack_level(&self, id: NodeId) -> i32 {
         let Some(cold) = &self.cold else { return 0 };
         match cold.raised.get(&id) {
             Some(z) => *z,
-            None => i32::from(cold.sticky.contains_key(&id)),
+            None if cold.sticky.contains_key(&id) => 1,
+            None if cold.flat.contains_key(&id) => self
+                .children_raw(self.tree_node(id))
+                .iter()
+                .map(|child| self.stack_level(*child))
+                .max_by_key(|z| z.unsigned_abs())
+                .unwrap_or(0),
+            None => 0,
+        }
+    }
+    /// `restack` around `id`, which may stack otherwise now: its parent,
+    /// and on up from each parent that stacks as what it holds does.
+    #[cold]
+    #[inline(never)]
+    fn level_changed(&mut self, id: NodeId) {
+        self.finish_pending_children();
+        let mut at = id;
+        while let Some(parent) = self.node(at).parent {
+            let stacked = self
+                .cold
+                .as_ref()
+                .is_some_and(|cold| cold.stacked.contains_key(&parent));
+            if !stacked && self.stack_level(at) == 0 {
+                return;
+            }
+            self.restack(parent);
+            if !self.is_display_contents(parent) {
+                return;
+            }
+            at = parent;
         }
     }
     /// `parent`'s paint order, once its children or their `z` change.

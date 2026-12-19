@@ -205,6 +205,56 @@ fn what_a_script_added_while_its_app_showed_goes_with_a_reload() {
     assert_eq!(count(&mut h, "Mark"), 3, "{:?}", h.texts());
 }
 
+const RAISED: &str = r##"
+local pressed = ui.state("pressed", "none")
+local level = ui.state("level", 1)
+ui.command { id = "lower", run = function() level:set(-1) end }
+local Corner = ui.component(function()
+    return ui.div {
+        id = "corner",
+        absolute = true,
+        z = function() return level:get() end,
+        right = 0,
+        top = 0,
+        ui.button { id = "over", w = 40, h = 40, on_click = function() pressed:set("over") end },
+    }
+end)
+return ui.column {
+    relative = true,
+    w = 200,
+    h = 200,
+    Corner {},
+    ui.div { id = "under", w = 200, h = 160, on_click = function() pressed:set("under") end },
+    ui.text { id = "pressed", function() return pressed:get() end },
+}
+"##;
+
+/// Any element may be a script's target here, so each is held in a node
+/// laid out in its place: its `z` still counts among the app's siblings.
+#[test]
+fn a_raised_element_stays_over_its_siblings_where_scripts_may_add() {
+    let adds = r##"ui.contribute { target = ".session", after = ui.text { "Mark" } }"##;
+    for scripts in [vec![], vec![zgx_script::Script::code("marks.luau", adds)]] {
+        let mut h = Harness::new(|runtime| {
+            let host = ScriptHost::inline(runtime, "app", RAISED);
+            host.set_scripts(scripts);
+            host
+        });
+        h.frames(2);
+        h.click("over");
+        assert_eq!(h.text("pressed"), "over", "{:?}", h.error());
+        assert!(h.host.run_command("lower"));
+        h.frames(2);
+        h.click("over");
+        assert_eq!(
+            h.text("pressed"),
+            "under",
+            "lowered, what it was over takes it"
+        );
+        assert_eq!(h.error(), None);
+    }
+}
+
 #[test]
 fn the_root_script_adds_while_its_app_shows_too() {
     let mut h = Harness::inline(&format!("{MARKS}\n{LIVE}"));
