@@ -24182,10 +24182,10 @@ export type GpuViewProps = {
 	layer_on: Props_layer_on,
 	-- Events.
 	on_click: Props_on_click,
-	-- What plays on the `ui` bus as it's activated (a press, Enter or --@audio
-	-- Space, assistive technology's), before `on_click` (zgx-script's --@audio
-	-- `audio` feature). --@audio
-	sound: Props_sound, --@audio
+	-- What plays on the `ui` bus as it's activated (a press, Enter or
+	-- Space, assistive technology's), before `on_click` (zgx-script's
+	-- `audio` feature).
+	sound: Props_sound,
 	-- Primary pointer down and up.
 	on_press: Props_on_press,
 	on_release: Props_on_release,

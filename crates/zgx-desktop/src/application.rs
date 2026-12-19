@@ -6695,7 +6695,9 @@ impl Host {
                 {
                     // (A replay's events are no `NSEvent`: the one current is unrelated.)
                     #[cfg(target_os = "macos")]
-                    let momentum = (!self.replaying_tape)
+                    let momentum = self
+                        .replaying_tape
+                        .is_none()
                         .then(crate::coast::momentum)
                         .flatten();
                     #[cfg(not(target_os = "macos"))]

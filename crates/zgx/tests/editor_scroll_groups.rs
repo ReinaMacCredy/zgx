@@ -488,7 +488,8 @@ fn a_theme_change_remeasures_nothing_and_a_new_highlighter_does() {
     ui.prepare_frame();
     assert!(asked.get() > 0, "asked for its colours anew");
     assert!(asked.get() < 40, "{}", asked.get());
-    assert!(room.get() < 200, "{}", room.get());
+    // Two draws: the lines follow the theme's text colour, then the highlighter's.
+    assert!(room.get() < 500, "{}", room.get());
     assert!(editor.group_extent(GROUP).is_some());
     editor.set_span_highlighter(Some(Rc::new(|_: &str, _| (Vec::new(), 0))));
     ui.prepare_frame();
