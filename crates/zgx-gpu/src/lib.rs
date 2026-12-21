@@ -9560,18 +9560,28 @@ impl GpuRenderer {
             // (`Scene::backdrop_filters`), the damage covers all of that, so
             // a walk within it finds the same items there, in the same order,
             // and the same pixels are drawn: what lies outside it draws
-            // nothing this frame. (The window's own walk alone: a plane's,
-            // a popup's and a layer's place their items otherwise.)
+            // nothing this frame. (A popup's and a layer's place their items
+            // otherwise; a plane's are the window's, in its box's space.)
             // Layer shaders reading the backdrop the same: the frame grows its
             // damage over all each reads that it touches (`backdrop_read`, a
             // pixel past it), so the walk grows first through all each could.
             // With readers alone (no blur), what the frame draws is that
             // reach: `render_flat` takes it rather than work it out again.
-            None if !self.fresh && start.is_none() && self.plane.is_none() && !self.in_layer => {
+            None if !self.fresh
+                && start.is_none()
+                && !self.in_layer
+                && (self.plane.is_none() || !readers) =>
+            {
                 match readers {
                     false => {
-                        let reach =
-                            blur_damage(damage, &scene.backdrop_filters(), viewport, self.scale);
+                        let mut filters = scene.backdrop_filters();
+                        if let Some((x, y)) = self.plane_offset() {
+                            for (output, _) in &mut filters {
+                                (output.x, output.y) = (output.x - x, output.y - y);
+                            }
+                        }
+                        let reach = blur_damage(damage, &filters, viewport, self.scale);
+                        let reach = self.plane_world(&reach);
                         (scene.layer_items_within(None, Some(&reach)), merged)
                     }
                     true => (self.walk_over_readers(scene, damage, viewport), merged),

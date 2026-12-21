@@ -180,6 +180,88 @@ fn overlay_glass_keeps_its_whole_soft_shadow() {
     assert!(edge > out && out > 0, "left edge {edge}, further {out}");
 }
 
+/// With frosted panels on both planes, a frame of little damage draws what
+/// one drawn whole does: its walk, kept to what the damage reaches through
+/// the blurs, leaves out nothing a plane shows.
+#[test]
+fn little_damage_under_glass_draws_as_a_whole_frame_on_both_planes() {
+    let mut scene = Scene::new(300., 300.);
+    let root = scene.root();
+    scene.set_kind(root, NodeKind::Container(Layout::Overlay));
+    let boxed = |scene: &mut Scene, color, x, y, w, h| {
+        let id = scene.append(root, NodeKind::Rect(color), fixed(w, h));
+        scene.set_transform(id, Transform { x, y });
+        id
+    };
+    let glass = |scene: &mut Scene, x, y| {
+        let id = boxed(scene, Color(255, 255, 255, 90), x, y, 80., 60.);
+        let blurred = Effects {
+            blur_radius: 12.,
+            ..Default::default()
+        };
+        scene.set_effects(id, blurred);
+    };
+    boxed(&mut scene, Color(10, 20, 30, 255), 0., 0., 300., 300.);
+    let below: Vec<NodeId> = (0..10)
+        .map(|i| {
+            let color = Color(20 * i, 90, 40, 255);
+            boxed(&mut scene, color, 4., 28. * i as f32, 100., 20.)
+        })
+        .collect();
+    glass(&mut scene, 20., 100.);
+    let native = scene.append(
+        root,
+        NodeKind::Container(Layout::Overlay),
+        fixed(160., 280.),
+    );
+    scene.set_transform(native, Transform { x: 130., y: 10. });
+    scene.set_platform_painted(native, true);
+    let above: Vec<NodeId> = (0..6)
+        .map(|i| {
+            let color = Color(200, 30 * i, 0, 255);
+            boxed(&mut scene, color, 160., 40. + 30. * i as f32, 90., 16.)
+        })
+        .collect();
+    glass(&mut scene, 170., 90.);
+    let whole = scene.flush().damage;
+    let (split, _) = PlaneSplit::compute(&scene, &[native], &PlaneSplit::default());
+    let bounds = split.overlay_bounds().unwrap();
+    let split = Rc::new(split);
+    let planes = || {
+        let mut base = GpuRenderer::new(300, 300).unwrap();
+        base.set_plane(split.clone(), Plane::Base);
+        let host = objc2_quartz_core::CALayer::new();
+        let mut overlay = GpuRenderer::for_overlay_layer(host, &base.context(), 1.).unwrap();
+        overlay.set_plane(split.clone(), Plane::Overlay);
+        overlay.set_plane_rect(bounds);
+        [base, overlay]
+    };
+    let mut kept = planes();
+    for plane in &mut kept {
+        plane.render(&scene, &whole).unwrap();
+    }
+    // Beside the glass, under it, and over the native view under its own.
+    for (step, id) in [below[0], below[4], above[0], above[2], below[9]]
+        .into_iter()
+        .enumerate()
+    {
+        scene.set_kind(id, NodeKind::Rect(Color(250, 250, 40 * step as u8, 255)));
+        scene.flush();
+        // The changed box alone: what it reaches through a blur is the
+        // renderer's to find.
+        let damage = [scene.bounds(id)];
+        for (part, mut fresh) in kept.iter_mut().zip(planes()) {
+            part.render(&scene, &damage).unwrap();
+            fresh.render(&scene, &whole).unwrap();
+            assert!(
+                part.readback().unwrap() == fresh.readback().unwrap(),
+                "step {step}, overlay {}",
+                part.plane_rect().is_some()
+            );
+        }
+    }
+}
+
 /// The same through components: a frosted popover with a drop shadow, over
 /// a page, as an app builds it.
 #[test]
