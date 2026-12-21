@@ -200,6 +200,8 @@ struct Walk {
     list_items: HashMap<NodeId, (usize, usize)>,
     /// Nodes painted at no opacity: shown again, the tree has more in it.
     faded_out: HashSet<NodeId>,
+    /// Nodes said to be disabled, whose subtrees are too.
+    disabled: HashSet<NodeId>,
     scale: f64,
     /// Scroll content whose offset is a node's AccessKit transform: the
     /// nearest accessible node around it (`holders`, holder to content),
@@ -207,6 +209,8 @@ struct Walk {
     /// what it holds by it; none under a scaled, turned or zoomed node.
     holders: HashMap<NodeId, NodeId>,
     contents: HashMap<NodeId, NodeId>,
+    /// Scroll content with no holder for being under such a node.
+    turned: HashSet<NodeId>,
     /// The holders over each node in the accessible tree, its own included:
     /// its box as sent is where it shows less their offsets.
     frames: HashMap<NodeId, Vec<NodeId>>,
@@ -248,8 +252,7 @@ impl Shape {
 struct FlushChanges {
     /// The last flush heard of; none yet: nothing is known of what came before.
     flush: Option<u64>,
-    /// Children changed, something composites differently, or a flush went
-    /// unheard: a walk is due.
+    /// Children changed, or a flush went unheard: a walk is due.
     structure: bool,
     /// As `structure`, for where nodes are: a whole update is due (an update
     /// of names alone leaves it due).
@@ -265,6 +268,10 @@ struct FlushChanges {
     /// Scroll content that scrolled (a holder's, `Walk::contents`), still
     /// showing: its holder's transform changes, not the tree.
     scrolled: Vec<NodeId>,
+    /// Nodes composited otherwise (turned, faded, slid): what they hold
+    /// shows elsewhere, and the tree changes only where one now shows or no
+    /// longer does. Kept, as `moved` is, by an update of names alone.
+    composited: Vec<NodeId>,
 }
 /// More changes than this since the last update: a walk is as quick.
 const CHANGES_KEPT: usize = 4096;
@@ -355,16 +362,17 @@ impl AccessibilityTree {
                 && self.walk.as_ref().is_some_and(|walk| {
                     walk.contents.contains_key(id) && !walk.faded_out.contains(id)
                 })
-                && scene.contains(*id)
-                && scene.effects(*id).opacity > 0.
-                && scene.layout_visible(*id);
+                && scene.shows(*id)
+                && !scene.transformed_around(*id);
             if scrolled {
                 if !changes.scrolled.contains(id) {
                     changes.scrolled.push(*id);
                 }
-            } else if flags & (repaint::CHILDREN | repaint::COMPOSITE) != 0 {
+            } else if flags & repaint::CHILDREN != 0 {
                 changes.structure = true;
                 changes.geometry = true;
+            } else if flags & repaint::COMPOSITE != 0 && !changes.composited.contains(id) {
+                changes.composited.push(*id);
             }
             if flags & repaint::MOVED != 0 {
                 changes.moved.push(*id);
@@ -384,6 +392,7 @@ impl AccessibilityTree {
             + changes.painted.len()
             + changes.texts.len()
             + changes.scrolled.len()
+            + changes.composited.len()
             > CHANGES_KEPT
         {
             changes.structure = true;
@@ -392,6 +401,7 @@ impl AccessibilityTree {
             changes.painted = Vec::new();
             changes.texts = Vec::new();
             changes.scrolled = Vec::new();
+            changes.composited = Vec::new();
         }
     }
     /// The nodes to look at, in paint order, if an update need look at no
@@ -418,19 +428,16 @@ impl AccessibilityTree {
             // unmounted something): no flush has said so yet, and what they
             // said moved may be gone.
             || scene.restructured_since_flush()
-            // Placed by holders as translations, but something now scales
-            // or turns: placed otherwise.
-            || (!walk.holders.is_empty() && scene.any_transformed())
         {
             return None;
         }
-        // Painted differently, it may have been hidden or shown.
-        for id in &changes.painted {
-            if walk.faded_out.contains(id) || (scene.contains(*id) && !scene.layout_visible(*id)) {
+        // Painted or composited differently, it may have been hidden or shown.
+        for id in changes.painted.iter().chain(&changes.composited) {
+            if scene.contains(*id) && scene.shows(*id) == walk.faded_out.contains(id) {
                 return None;
             }
         }
-        let mut dirty = Vec::new();
+        let mut dirty = self.composited_within(scene, walk, geometry)?;
         if semantics.revision() != self.seen_revision {
             for (id, semantic) in semantics.changed_since(self.seen_revision) {
                 if walk.nodes.get(&id)?.1 != Shape::of(semantic) {
@@ -496,6 +503,38 @@ impl AccessibilityTree {
         dirty.dedup();
         // Most of the tree: as quick to walk it.
         (dirty.len() * 2 <= walk.nodes.len()).then_some(dirty)
+    }
+    /// The accessible nodes in what composites otherwise (`composited`), and
+    /// the nearest around each: they show elsewhere (none, for `geometry`
+    /// still to wait). `None` where scroll content in it is placed otherwise
+    /// than the walk found (`Walk::turned`), or it holds much of the scene.
+    fn composited_within(&self, scene: &Scene, walk: &Walk, geometry: bool) -> Option<Vec<NodeId>> {
+        let mut within = Vec::new();
+        let mut looked = 0;
+        for top in &self.changes.composited {
+            // Not showing, nothing in it is in the tree.
+            if !scene.contains(*top) || walk.faded_out.contains(top) {
+                continue;
+            }
+            within.extend(
+                (scene.ancestors(*top)).find(|node| geometry && walk.nodes.contains_key(node)),
+            );
+            let mut stack = vec![*top];
+            while let Some(id) = stack.pop() {
+                looked += 1;
+                if looked > walk.nodes.len()
+                    || (scene.is_scroll_content(id)
+                        && scene.transformed_around(id) != walk.turned.contains(&id))
+                {
+                    return None;
+                }
+                if geometry && walk.nodes.contains_key(&id) {
+                    within.push(id);
+                }
+                stack.extend_from_slice(scene.children(id));
+            }
+        }
+        Some(within)
     }
     /// The offsets of the holders over `id` as last sent (their transforms
     /// in the cache): where a scroll since moved it from.
@@ -906,9 +945,8 @@ impl AccessibilityTree {
             }
             let native = self.id(id);
             let disabled = semantic.disabled
-                || scene
-                    .ancestors(id)
-                    .any(|ancestor| semantics.get(ancestor).is_some_and(|s| s.disabled));
+                || (!walk.disabled.is_empty()
+                    && scene.ancestors(id).any(|a| walk.disabled.contains(&a)));
             let revision = semantics
                 .node_revision(id)
                 .expect("projected semantic node");
@@ -1677,6 +1715,7 @@ impl AccessibilityTree {
             self.changes.moved.clear();
             self.changes.texts.clear();
             self.changes.scrolled.clear();
+            self.changes.composited.clear();
         }
         let mut tree = Tree::new(root);
         tree.toolkit_name = Some("zgx".into());
@@ -1702,15 +1741,14 @@ impl AccessibilityTree {
         let mut children: HashMap<NodeId, Vec<AccessibleId>> = HashMap::default();
         // Scene order, not hash-map iteration order, determines accessible traversal.
         let mut ordered: Vec<_> = scene
-            .paint_items()
-            .filter(|p| {
-                let shown = p.effects.opacity > 0.0;
+            .nodes_shown()
+            .filter(|(id, shown)| {
                 if !shown {
-                    faded_out.insert(p.id);
+                    faded_out.insert(*id);
                 }
-                shown
+                *shown
             })
-            .filter_map(|p| semantics.get(p.id).map(|s| (p.id, s)))
+            .filter_map(|(id, _)| semantics.get(id).map(|s| (id, s)))
             // Text with nothing in it (a count at zero) says nothing: it
             // joins the tree when it has something to say.
             .filter(|(_, s)| {
@@ -1837,8 +1875,12 @@ impl AccessibilityTree {
         self.rich_looks.retain(|owner, _| visible.contains(owner));
         self.blocks.retain(|owner| visible.contains(owner));
         self.long_runs.retain(|owner, _| visible.contains(owner));
-        let (holders, contents, frames, moving, riding) =
+        let (holders, contents, turned, frames, moving, riding) =
             scroll_holders(scene, &ordered, &visible, &parents);
+        let disabled = (semantics.iter())
+            .filter(|(_, semantic)| semantic.disabled)
+            .map(|(id, _)| id)
+            .collect();
         let nodes = ordered
             .iter()
             .enumerate()
@@ -1853,9 +1895,11 @@ impl AccessibilityTree {
                 inline,
                 list_items,
                 faded_out,
+                disabled,
                 scale,
                 holders,
                 contents,
+                turned,
                 frames,
                 moving,
                 riding,
@@ -1876,13 +1920,11 @@ fn scroll_holders(
 ) -> (
     HashMap<NodeId, NodeId>,
     HashMap<NodeId, NodeId>,
+    HashSet<NodeId>,
     HashMap<NodeId, Vec<NodeId>>,
     HashMap<NodeId, Vec<NodeId>>,
     HashMap<NodeId, Vec<NodeId>>,
 ) {
-    if scene.any_transformed() {
-        return Default::default();
-    }
     // The scroll content around accessible nodes.
     let mut found: HashSet<NodeId> = HashSet::default();
     for (id, _) in ordered {
@@ -1895,6 +1937,9 @@ fn scroll_holders(
     if found.is_empty() {
         return Default::default();
     }
+    let turned: HashSet<NodeId> = (found.iter().copied())
+        .filter(|content| scene.transformed_around(*content))
+        .collect();
     // Each one's nearest accessible node, holding it alone (not the window).
     let mut held: HashMap<NodeId, Vec<NodeId>> = HashMap::default();
     for content in &found {
@@ -1908,7 +1953,7 @@ fn scroll_holders(
     let holders: HashMap<NodeId, NodeId> = held
         .into_iter()
         .filter_map(|(holder, contents)| match contents[..] {
-            [content] => Some((holder, content)),
+            [content] if !turned.contains(&content) => Some((holder, content)),
             _ => None,
         })
         .collect();
@@ -1949,7 +1994,7 @@ fn scroll_holders(
             }
         }
     }
-    (holders, contents, frames, moving, riding)
+    (holders, contents, turned, frames, moving, riding)
 }
 /// How far `id`'s box as sent is from where it shows, in physical pixels:
 /// the offsets of the holders over it (`Walk::frames`), each its content's.
@@ -5026,6 +5071,11 @@ mod block_break_tests {
         let line = |index| document.line_range_from_index(index).unwrap().text();
         assert_eq!(line(0), "Hello world\n");
         assert_eq!(line(1), "Second line\n");
+        // One ending in a span of its own look: its break is that run's, and
+        // the region's length is counted (macOS's AXNumberOfCharacters).
+        let end = document.document_range().end();
+        assert_eq!(end.to_global_utf16_index(), 12 + 12 + 9);
+        assert_eq!(line(2), "Third ok\n");
         assert_eq!(document.text_selection().unwrap().text(), "world");
         // And where it shows: one box, on the first label's line, right of
         // its start.
@@ -5071,11 +5121,6 @@ mod block_break_tests {
 }
 
 #[cfg(test)]
-        // One ending in a span of its own look: its break is that run's, and
-        // the region's length is counted (macOS's AXNumberOfCharacters).
-        let end = document.document_range().end();
-        assert_eq!(end.to_global_utf16_index(), 12 + 12 + 9);
-        assert_eq!(line(2), "Third ok\n");
 mod document_role_tests {
     use super::*;
     use zgx::{compose::prelude::*, semantics::Role, widgets::Ui};
@@ -5213,21 +5258,32 @@ mod vocabulary_tests {
         let inner = ui.signal(0_f32);
         let rows: Vec<String> = (0..200).map(|i| format!("row {i}")).collect();
         let nested: Vec<String> = (0..60).map(|i| format!("nested {i}")).collect();
-        ui.mount(
-            scroll(outer.clone()).w_full().h_full().child(
-                column()
-                    .w_full()
-                    .children(rows.iter().take(20).map(|row| text(row.as_str())))
-                    .child(
-                        scroll(inner.clone()).w(300.).h(120.).child(
-                            column()
-                                .w_full()
-                                .children(nested.iter().map(|row| text(row.as_str()))),
-                        ),
-                    )
-                    .children(rows.iter().skip(20).map(|row| text(row.as_str()))),
-            ),
+        let view = ui.mount(
+            div()
+                .w_full()
+                .h_full()
+                .child(
+                    scroll(outer.clone()).w_full().h_full().child(
+                        column()
+                            .w_full()
+                            .children(rows.iter().take(20).map(|row| text(row.as_str())))
+                            .child(
+                                scroll(inner.clone()).w(300.).h(120.).child(
+                                    column()
+                                        .w_full()
+                                        .children(nested.iter().map(|row| text(row.as_str()))),
+                                ),
+                            )
+                            .children(rows.iter().skip(20).map(|row| text(row.as_str()))),
+                    ),
+                )
+                .child(div().absolute().child(text("Turning"))),
         );
+        let (list, mark) = {
+            let scene = ui.scene.borrow();
+            let children = scene.children(view.node());
+            (children[0], children[1])
+        };
         let mut adapter = AccessibilityTree::new();
         let first = frame(&mut ui, &mut adapter, None);
         let mut client = accesskit_consumer::Tree::new(first, true);
@@ -5286,6 +5342,45 @@ mod vocabulary_tests {
         }
         // Resting: nothing sent.
         assert_eq!(check(&mut ui, &mut adapter, &mut client, "at rest"), 0);
+        // A mark turned, slid and faded beside the list, which scrolls as
+        // ever: what it holds is all that is looked at.
+        let turn = |ui: &Ui, node, rotate| {
+            let turned = zgx::scene::LocalTransform {
+                rotate,
+                ..Default::default()
+            };
+            ui.scene.borrow_mut().set_local_transform(node, turned);
+        };
+        for step in 1..5 {
+            turn(&ui, mark, step as f32 * 0.4);
+            let x = step as f32 * 9.;
+            let slid = zgx::scene::Transform { x, y: 5. };
+            ui.scene.borrow_mut().set_transform(mark, slid);
+            let mut effects = ui.scene.borrow().effects(mark);
+            effects.opacity = 1. - step as f32 * 0.2;
+            ui.scene.borrow_mut().set_effects(mark, effects);
+            outer.update(|o| *o += 11.);
+            let sent = check(&mut ui, &mut adapter, &mut client, "turning");
+            #[cfg(debug_assertions)]
+            assert!(adapter.looked_at_changes, "turning: looked only at it");
+            assert!(sent <= 12, "turning: sent {sent} nodes");
+        }
+        // Gone at no opacity, and back.
+        for (opacity, shown) in [(0., false), (1., true)] {
+            let mut effects = ui.scene.borrow().effects(mark);
+            effects.opacity = opacity;
+            ui.scene.borrow_mut().set_effects(mark, effects);
+            check(&mut ui, &mut adapter, &mut client, "faded");
+            let label = ui.scene.borrow().children(mark)[0];
+            assert_eq!(adapter.ids.contains_key(&label), shown);
+        }
+        // The list itself turned, scrolled so, and set straight.
+        for rotate in [0.1, 0.] {
+            turn(&ui, list, rotate);
+            check(&mut ui, &mut adapter, &mut client, "list turned");
+            outer.update(|o| *o += 30.);
+            check(&mut ui, &mut adapter, &mut client, "turned list scrolled");
+        }
     }
 
     struct NoChanges;

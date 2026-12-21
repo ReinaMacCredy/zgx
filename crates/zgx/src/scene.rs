@@ -5734,7 +5734,7 @@ impl Scene {
     /// `transformed_bounds`, read by the scene's and the frame's own work:
     /// noted by no mount.
     pub(crate) fn transformed_world_bounds(&self, id: NodeId) -> Rect {
-        if self.transformed == 0 {
+        if !self.transformed_around(id) {
             return self.world_bounds(id);
         }
         let (bounds, _, placement) = self.placed(id);
@@ -7221,10 +7221,29 @@ impl Scene {
     pub fn effects(&self, id: NodeId) -> Effects {
         self.node(id).effects
     }
-    /// Whether any node is scaled, turned or zoomed: what a box's place
-    /// is then isn't its ancestors' translations added up.
-    pub fn any_transformed(&self) -> bool {
-        self.transformed > 0
+    /// Whether `id` or a node around it is scaled, turned or zoomed: where
+    /// its box shows is then not its ancestors' translations added up.
+    pub fn transformed_around(&self, id: NodeId) -> bool {
+        if self.transformed == 0 {
+            return false;
+        }
+        let mut node = self.node(id);
+        while !node.transformed() {
+            match node.parent {
+                Some(parent) => node = self.tree_node(parent),
+                None => return false,
+            }
+        }
+        true
+    }
+    /// Whether `id` is mounted and neither it nor a node around it is
+    /// hidden or at no opacity.
+    pub fn shows(&self, id: NodeId) -> bool {
+        self.contains(id)
+            && std::iter::once(id).chain(self.ancestors(id)).all(|id| {
+                let node = self.node(id);
+                own_visible(&node.style) && node.effects.opacity > 0.
+            })
     }
     /// `id`'s own translation.
     pub fn transform(&self, id: NodeId) -> Transform {
@@ -20833,6 +20852,20 @@ impl Scene {
                 .shared();
             }
         }
+    }
+    /// Every node in `paint_items`' order, and whether it shows (`shows`):
+    /// nothing of how it paints is worked out.
+    pub fn nodes_shown(&self) -> impl Iterator<Item = (NodeId, bool)> + '_ {
+        self.settle_children();
+        let mut stack = vec![(self.root, true)];
+        std::iter::from_fn(move || {
+            let (id, above) = stack.pop()?;
+            let node = self.node(id);
+            let shown = above && own_visible(&node.style) && node.effects.opacity > 0.;
+            let children = self.children_raw(node);
+            stack.extend(children.iter().rev().map(|child| (*child, shown)));
+            Some((id, shown))
+        })
     }
     /// Every paint item, in document order from the root: paint order but
     /// for raised nodes (`set_z`), which `layer_items` puts where they paint.

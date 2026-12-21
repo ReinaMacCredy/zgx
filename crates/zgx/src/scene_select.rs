@@ -286,7 +286,7 @@ impl TextShadow {
 #[derive(Default)]
 pub(super) struct Selectable {
     /// `Scene::set_user_select`'s settings.
-    user_select: HashMap<NodeId, bool>,
+    user_select: rustc_hash::FxHashMap<NodeId, bool>,
     /// How many of them allow selection: none keeps cursors as they were.
     allowed: usize,
     highlights: HashMap<NodeId, TextHighlight>,
