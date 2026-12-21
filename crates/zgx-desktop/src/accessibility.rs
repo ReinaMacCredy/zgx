@@ -2140,10 +2140,11 @@ fn cut_runs(
 /// its wrap if they end it.
 fn run_piece(run: &TextRunData, chars: std::ops::Range<usize>) -> TextRunData {
     let (start, i) = (chars.start, chars.end);
-    let (from, to) = (
-        run.offsets[start] - run.offsets[0],
-        run.offsets[i] - run.offsets[0],
-    );
+    // By its characters' lengths, not their offsets: a block's break takes a
+    // byte here and none in the text.
+    let bytes = |chars: &[u8]| chars.iter().copied().map(usize::from).sum::<usize>();
+    let from = bytes(&run.lengths[..start]);
+    let to = from + bytes(&run.lengths[start..i]);
     let geometry = run.geometry.as_ref().map(|g| {
         let (first, last) = (g.positions[start], g.positions[i - 1] + g.widths[i - 1]);
         let (x0, x1) = if g.rtl {
@@ -4995,9 +4996,14 @@ mod block_break_tests {
         let mut ui = Ui::new(400., 200.);
         let view = ui.mount(
             column().w(300.).children([
-                column()
-                    .selectable(true)
-                    .children([text("Hello world"), text("Second line")]),
+                column().selectable(true).children([
+                    text("Hello world"),
+                    text("Second line"),
+                    rich_text()
+                        .child(text_span("Third "))
+                        .child(text_span("ok").font_bold())
+                        .into(),
+                ]),
                 text("Plain"),
             ]),
         );
@@ -5065,6 +5071,11 @@ mod block_break_tests {
 }
 
 #[cfg(test)]
+        // One ending in a span of its own look: its break is that run's, and
+        // the region's length is counted (macOS's AXNumberOfCharacters).
+        let end = document.document_range().end();
+        assert_eq!(end.to_global_utf16_index(), 12 + 12 + 9);
+        assert_eq!(line(2), "Third ok\n");
 mod document_role_tests {
     use super::*;
     use zgx::{compose::prelude::*, semantics::Role, widgets::Ui};
