@@ -6852,7 +6852,13 @@ impl Ui {
         // moved again (a scrolled list's rows mounting).
         let mut hover_due = false;
         for _ in 0..passes {
-            self.scene.borrow_mut().prepare_layout();
+            {
+                let mut scene = self.scene.borrow_mut();
+                scene.prepare_layout();
+                if !AHEAD {
+                    scene.settle_sticky();
+                }
+            }
             self.input.validate_drag(&self.scene);
             let (layout_revision, geometry_revision) = {
                 let scene = self.scene.borrow();

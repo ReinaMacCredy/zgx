@@ -10887,6 +10887,18 @@ impl Scene {
             self.node(id).ink.set(ink);
         }
     }
+    /// `place_sticky`, where anything sticks: at the flush, and before a
+    /// frame tells what observes geometry, which is told where a node holds
+    /// in this frame, not in the last.
+    pub(crate) fn settle_sticky(&mut self) {
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|cold| !cold.sticky.is_empty())
+        {
+            self.place_sticky();
+        }
+    }
     /// Move each sticky node to where its scroll view's position puts it,
     /// now that layout has placed everything. After the content's own
     /// move: the node's old place is damaged where a copy of the content
@@ -10922,8 +10934,13 @@ impl Scene {
         let Some(content) = self.ancestors(id).find(|node| self.node(*node).scroll_copy) else {
             return 0.;
         };
-        // A `contents` parent has no box: the block is the one it lays out in.
-        let Some(block) = self.ancestors(id).find(|node| !self.node(*node).contents()) else {
+        // A `contents` parent has no box, nor one laid out in its place
+        // (`set_display_contents`, as where scripts may add beside an
+        // element): the block is the one it lays out in.
+        let Some(block) = self
+            .ancestors(id)
+            .find(|node| !self.node(*node).contents() && !self.is_display_contents(*node))
+        else {
             return 0.;
         };
         let (own, inside) = (self.node(id).bounds, self.node(block).bounds);
@@ -10933,7 +10950,13 @@ impl Scene {
             .map_or(block_style.padding, |edges| edges.bottom);
         let room = inside.y + inside.height - padding - own.y - own.height - style.margin.bottom;
         let scrolled = -self.node(content).transform.y;
-        let natural = own.y - self.node(content).bounds.y;
+        // What stands between them may be moved: a list places its rows so.
+        let moved: f32 = self
+            .ancestors(id)
+            .take_while(|node| *node != content)
+            .map(|node| self.node(node).transform.y)
+            .sum();
+        let natural = own.y + moved - self.node(content).bounds.y;
         let content_style = self.style(content);
         let inside_padding = content_style
             .padding_edges
@@ -18483,13 +18506,7 @@ impl Scene {
         }
         self.prepare_layout();
         debug_assert_eq!(self.pending_children.get(), u32::MAX);
-        if self
-            .cold
-            .as_ref()
-            .is_some_and(|cold| !cold.sticky.is_empty())
-        {
-            self.place_sticky();
-        }
+        self.settle_sticky();
         if self
             .cold
             .as_ref()
