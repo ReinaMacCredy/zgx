@@ -433,6 +433,21 @@ fn loops_that_look_alike_share_a_sheet() {
     window.scene.remove(twin);
     window.show();
     assert_eq!(window.gpu.debug_loop_sheets(), sheets[..1]);
+    // The last of them gone, one that looks the same finds its sheet.
+    window.scene.remove(window.node);
+    window.show();
+    assert!(!window.played());
+    let again = window
+        .scene
+        .append(window.scene.root(), NodeKind::Rect(RED), fixed(20., 20.));
+    window
+        .scene
+        .set_transform(again, Transform { x: 60., y: 40. });
+    let frames = (0..30).map(|at| (1. - at as f32 / 60., 0.)).collect();
+    let baked = BakedLoop::new(frames, 30., Box::new(|| {}));
+    window.scene.set_baked_loop(again, Some(Rc::new(baked)));
+    window.show();
+    assert_eq!(window.gpu.debug_loop_sheets(), sheets[..1], "kept");
 }
 
 /// A frame drawn twice stays one frame to a loop: a layer whose content grows

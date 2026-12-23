@@ -29,6 +29,8 @@ use zgx::scene::{BakedLoop, NodeId, NodeKind, PaintItem, Rect, Scene};
 const MOST_BYTES: u64 = 4 << 20;
 /// The most bytes a window's sheets take together.
 const MOST_TOTAL: u64 = 32 << 20;
+/// The most bytes of sheets kept past their loops.
+const MOST_KEPT: u64 = 8 << 20;
 
 /// A loop's frames, drawn.
 pub(crate) struct LoopSheet {
@@ -217,6 +219,12 @@ impl OverFrame {
 impl LoopSheet {
     fn key(&self) -> u64 {
         self.node.number() as u64
+    }
+    /// Whether its loop is still among `baked`, a layer's to play.
+    fn plays(&self, baked: &[(NodeId, Rc<BakedLoop>)]) -> bool {
+        baked.iter().any(|(node, loop_)| {
+            *node == self.node && Rc::ptr_eq(loop_, &self.baked) && !loop_.refused()
+        })
     }
     fn bytes(&self) -> u64 {
         let (width, height) = self.cell;
@@ -413,11 +421,7 @@ impl GpuRenderer {
             loop_.refuse();
             true
         });
-        self.loop_sheets.retain(|sheet| {
-            baked.iter().any(|(node, loop_)| {
-                *node == sheet.node && Rc::ptr_eq(loop_, &sheet.baked) && !loop_.refused()
-            })
-        });
+        self.shed_sheets(|sheet| !sheet.plays(baked));
         for (item, loop_) in placed {
             let bounds = item.bounds;
             let fraction = (part(bounds.x * scale), part(bounds.y * scale));
@@ -437,7 +441,7 @@ impl GpuRenderer {
                     || (!scroll_active && sheet.fraction != fraction && sheet.seen == bounds)
             });
             if !scroll_active && (at.is_none() || stale) {
-                self.loop_sheets.retain(|sheet| sheet.node != item.id);
+                self.shed_sheets(|sheet| sheet.node == item.id);
                 let Some(sheet) = self.bake_loop(scene, &item, &loop_, fraction) else {
                     loop_.refuse();
                     continue;
@@ -470,11 +474,7 @@ impl GpuRenderer {
         }
         // (Frames that return early never reached `place_loops`.)
         let baked = scene.baked_loops();
-        self.loop_sheets.retain(|sheet| {
-            baked.iter().any(|(node, loop_)| {
-                *node == sheet.node && Rc::ptr_eq(loop_, &sheet.baked) && !loop_.refused()
-            })
-        });
+        self.shed_sheets(|sheet| !sheet.plays(baked));
         let (scale, zoom) = (self.scale, self.zoom);
         self.loop_watch.placed = true;
         self.loop_watch.blur = scene.has_backdrop_blur();
@@ -684,6 +684,19 @@ impl GpuRenderer {
             }
         }
     }
+    /// Takes down the sheets `gone` tells, the latest of them kept for the
+    /// next loop that looks the same (`bake_loop`): a figure swapped for
+    /// another and back is drawn once.
+    fn shed_sheets(&mut self, gone: impl Fn(&LoopSheet) -> bool) {
+        for sheet in self.loop_sheets.extract_if(.., |sheet| gone(sheet)) {
+            self.kept_sheets
+                .retain(|kept| !Rc::ptr_eq(&kept.buffer, &sheet.buffer));
+            self.kept_sheets.push(sheet);
+        }
+        while self.kept_sheets.iter().map(LoopSheet::bytes).sum::<u64>() > MOST_KEPT {
+            self.kept_sheets.remove(0);
+        }
+    }
     /// Draws one period of `item`'s `loop_` into a new sheet; `None` for a
     /// loop past the byte limits, or one whose shader is still compiling.
     fn bake_loop(
@@ -711,15 +724,19 @@ impl GpuRenderer {
         let scale = self.scale;
         // Another loop that looks the same, frame for frame: its sheet.
         let params = scene.shader_uniforms(item.id).params;
-        let twin = self.loop_sheets.iter().find(|sheet| {
-            sheet.scale == scale
-                && sheet.fraction == fraction
-                && sheet.params == params
-                && sheet.kind == *item.kind
-                && sheet.size == (item.bounds.width, item.bounds.height)
-                && sheet.baked.fps == loop_.fps
-                && sheet.baked.frames == loop_.frames
-        });
+        let twin = self
+            .loop_sheets
+            .iter()
+            .chain(&self.kept_sheets)
+            .find(|sheet| {
+                sheet.scale == scale
+                    && sheet.fraction == fraction
+                    && sheet.params == params
+                    && sheet.kind == *item.kind
+                    && sheet.size == (item.bounds.width, item.bounds.height)
+                    && sheet.baked.fps == loop_.fps
+                    && sheet.baked.frames == loop_.frames
+            });
         if let Some(twin) = twin {
             return Some(LoopSheet {
                 node: item.id,
