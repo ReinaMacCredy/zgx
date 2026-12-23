@@ -59,6 +59,16 @@ fn a_box_needs_what_its_content_needs() {
     let word = word_width();
     let rects = squeezed(row().px(5.).child(text(WORD).text_wrap(false)));
     assert_eq!(rects[1].width, word + 10., "{rects:?}");
+    // What is hidden takes no width, nor a gap.
+    let hidden = || div().w(30.).hidden();
+    let rects = squeezed(
+        row()
+            .gap(4.)
+            .px(5.)
+            .children([hidden(), hidden()])
+            .child(text(WORD).text_wrap(false)),
+    );
+    assert_eq!(rects[1].width, word + 10., "{rects:?}");
 }
 
 #[test]

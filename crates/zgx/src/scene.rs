@@ -6606,7 +6606,12 @@ impl Scene {
             NodeKind::Container(layout) | NodeKind::Panel { layout, .. } => layout,
             _ => unreachable!(),
         };
-        let (gap, children) = (node.style.gap, self.children_raw(node).clone());
+        let gap = node.style.gap;
+        // As it lays them out (`measure_flat`).
+        let children = match self.has_flat_children(id) {
+            true => self.flatten(self.children_raw(node)),
+            false => self.children_raw(node).clone(),
+        };
         // Down a column, what it holds lays out at its own width (CSS's
         // content box), not the width its parent was asked: found once, for
         // the first child measured by what it holds.
@@ -6630,7 +6635,11 @@ impl Scene {
             let style = &self.node(child).style;
             let (absolute, width, height, margin) =
                 (style.absolute, style.width, style.height, style.margin);
-            if absolute {
+            let hidden = style
+                .layout_options
+                .as_deref()
+                .is_some_and(|o| o.display == Some(crate::layout::Display::None));
+            if absolute || hidden {
                 continue;
             }
             let own = if horizontal { width } else { height };

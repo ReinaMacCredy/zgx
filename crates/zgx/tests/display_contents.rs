@@ -230,6 +230,36 @@ fn in_a_column_or_row_the_children_lay_out_as_its_own() {
     }
 }
 
+/// What an item needs at the least, as a row shrinks it or taffy (which an
+/// absolute child asks for) sizes it, counts what a group holds as the item's
+/// own: an empty one takes no gap.
+#[test]
+fn an_items_least_width_counts_a_groups_children_as_its_own() {
+    let boxed = |id: &str| div().id(id).w(30.).h(10.);
+    for held in [&[][..], &["b", "c"][..]] {
+        for pinned in [false, true] {
+            let leaves: Vec<_> = ["item", "a", "rest"].iter().chain(held).copied().collect();
+            lays_out_as_written_flat(&leaves, |flat| {
+                let items = held.iter().map(|id| boxed(id)).collect();
+                let line = row()
+                    .w(60.)
+                    .child(
+                        row()
+                            .id("item")
+                            .gap(4.)
+                            .children(grouped(flat, items))
+                            .child(boxed("a")),
+                    )
+                    .child(div().id("rest").w(40.).h(10.));
+                match pinned {
+                    true => line.child(div().absolute().top(0.).left(0.).w(1.).h(1.)),
+                    false => line,
+                }
+            });
+        }
+    }
+}
+
 #[test]
 fn nested_groups_and_absolute_children_lay_out_as_its_own() {
     lays_out_as_written_flat(&["a", "b", "c", "pinned"], |flat| {
