@@ -362,6 +362,57 @@ fn a_large_loop_stays_in_the_frames() {
     assert_eq!(window.refused.get(), 1);
 }
 
+/// What rounding leaves of a box moved by whole pixels is no new place: its
+/// sheet stays.
+#[cfg(target_os = "macos")]
+fn a_loop_a_rounding_off_keeps_its_sheet() {
+    let mut window = Window::plain(40., 40.);
+    let first = window.gpu.debug_loop_sheets();
+    for x in [40.0001, 39.9999] {
+        window
+            .scene
+            .set_transform(window.node, Transform { x, y: 40. });
+        window.show();
+        window.show();
+        assert_eq!(window.gpu.debug_loop_sheets(), first, "at {x}");
+    }
+}
+
+/// A loop offered while its shader still compiles isn't drawn into a sheet
+/// yet: the sheet would hold the box without it, for as long as it plays.
+#[cfg(target_os = "macos")]
+fn a_loop_waits_for_its_shader() {
+    use std::sync::Arc;
+    use zgx::decoration::{Background, Decoration, FillShader};
+    let mut window = Window::plain(40., 40.);
+    let shader = FillShader::new(
+        "fn fill(input: FillInput) -> vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }",
+        None,
+    );
+    let kind = NodeKind::Quad(QuadStyle {
+        fill: Color(0, 0, 0, 0),
+        decoration: Some(Arc::new(Decoration {
+            background: Some(Background::Shader(shader)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    window.scene.set_baked_loop(window.node, None);
+    window.scene.set_kind(window.node, kind);
+    window.show();
+    assert!(!window.played());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !window.played() {
+        assert!(std::time::Instant::now() < deadline, "never compiled");
+        window.bake();
+        window.show();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (width, _, pixels) = window.gpu.shown_pixels().unwrap();
+    let at = (100 * width as usize + 100) * 4;
+    assert!(pixels[at + 2] > 120, "red {}", pixels[at + 2]);
+}
+
 #[cfg(target_os = "macos")]
 fn loops_that_look_alike_share_a_sheet() {
     let mut window = Window::plain(40., 40.);
@@ -1053,6 +1104,8 @@ fn main() {
         a_loop_moved_by_layout_above_it_moves_its_layer(false);
         a_loop_moved_by_layout_above_it_moves_its_layer(true);
         a_frame_drawn_again_for_a_shifted_layer_still_moves_a_loop();
+        a_loop_a_rounding_off_keeps_its_sheet();
+        a_loop_waits_for_its_shader();
         loops_that_look_alike_share_a_sheet();
         a_scroll_copies_past_a_loop_in_its_content();
         a_scroll_past_a_loop_reaching_past_its_box_or_stopped_otherwise();

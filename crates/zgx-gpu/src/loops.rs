@@ -17,9 +17,11 @@
 //! (`sync_loops`), whatever that frame's damage walked: where the node is,
 //! and whether it shows at all. A layer sits over the frames, out of reach of
 //! their clips, so nothing but this keeps it with the content around it.
+use crate::compile::Compiled;
 use crate::layer_present::{Buffer, LoopShown, LoopState};
 use crate::{GpuRenderer, Region};
 use std::rc::Rc;
+use zgx::decoration::Background;
 use zgx::scene::{BakedLoop, NodeId, NodeKind, PaintItem, Rect, Scene};
 
 /// The most bytes a loop's sheet takes: past it, it stays on Metal rather
@@ -418,8 +420,7 @@ impl GpuRenderer {
         });
         for (item, loop_) in placed {
             let bounds = item.bounds;
-            let (x, y) = (bounds.x * scale, bounds.y * scale);
-            let fraction = (x - x.floor(), y - y.floor());
+            let fraction = (part(bounds.x * scale), part(bounds.y * scale));
             let own = scene.effects(item.id).opacity;
             let opacity = if own > 0. {
                 item.effects.opacity / own
@@ -684,7 +685,7 @@ impl GpuRenderer {
         }
     }
     /// Draws one period of `item`'s `loop_` into a new sheet; `None` for a
-    /// loop past the byte limits.
+    /// loop past the byte limits, or one whose shader is still compiling.
     fn bake_loop(
         &mut self,
         scene: &Scene,
@@ -692,6 +693,21 @@ impl GpuRenderer {
         loop_: &Rc<BakedLoop>,
         fraction: (f32, f32),
     ) -> Option<LoopSheet> {
+        // Its shader still compiling: a sheet drawn now would play the box
+        // without it for good.
+        if let NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } = item.kind
+            && let Some(Background::Shader(shader)) = quad
+                .decoration
+                .as_deref()
+                .and_then(|d| d.background.as_ref())
+            && !self.prepare_fill(shader)
+            && matches!(
+                self.fill_pipelines.get(&shader.id()),
+                Some(Compiled::Pending(_))
+            )
+        {
+            return None;
+        }
         let scale = self.scale;
         // Another loop that looks the same, frame for frame: its sheet.
         let params = scene.shader_uniforms(item.id).params;
@@ -801,6 +817,12 @@ impl GpuRenderer {
             seen: Rect::default(),
         })
     }
+}
+
+/// How far into its pixel an edge at `at` starts, to a quarter: what rounding
+/// leaves of a box moved by whole pixels is no new place to draw a sheet for.
+fn part(at: f32) -> f32 {
+    ((at - at.floor()) * 4.).round() / 4. % 1.
 }
 
 /// Whether a layer over the frames shows what `item` would there: a lone
