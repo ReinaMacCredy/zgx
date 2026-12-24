@@ -169,7 +169,7 @@ fn app_key(key: &str) -> Value {
         }
         "scripts" => json!({
             "type": "object",
-            "description": "Scripts the app loads beside its own, by name, each in a VM of its own: a folder (its init.luau) or a file, or { path, limits }.",
+            "description": "Scripts the app loads beside its own, by name, each in a VM of its own: a folder (its init.luau) or a file, or { path, limits, overrides }.",
             "additionalProperties": {
                 "oneOf": [
                     { "type": "string" },
@@ -177,7 +177,12 @@ fn app_key(key: &str) -> Value {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
-                            "limits": limits_schema(None)
+                            "limits": limits_schema(None),
+                            "overrides": {
+                                "type": "array",
+                                "items": { "type": "string", "pattern": "^@app/" },
+                                "description": "The app's modules it may replace with ui.override; none left out."
+                            }
                         },
                         "required": ["path"],
                         "additionalProperties": false
