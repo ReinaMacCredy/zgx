@@ -17,9 +17,11 @@
 //! (`sync_loops`), whatever that frame's damage walked: where the node is,
 //! and whether it shows at all. A layer sits over the frames, out of reach of
 //! their clips, so nothing but this keeps it with the content around it.
+use crate::compile::Compiled;
 use crate::layer_present::{Buffer, LoopShown, LoopState};
 use crate::{GpuRenderer, Region};
 use std::rc::Rc;
+use zgx::decoration::Background;
 use zgx::scene::{BakedLoop, NodeId, NodeKind, PaintItem, Rect, Scene};
 
 /// The most bytes a loop's sheet takes: past it, it stays on Metal rather
@@ -27,6 +29,8 @@ use zgx::scene::{BakedLoop, NodeId, NodeKind, PaintItem, Rect, Scene};
 const MOST_BYTES: u64 = 4 << 20;
 /// The most bytes a window's sheets take together.
 const MOST_TOTAL: u64 = 32 << 20;
+/// The most bytes of sheets kept past their loops.
+const MOST_KEPT: u64 = 8 << 20;
 
 /// A loop's frames, drawn.
 pub(crate) struct LoopSheet {
@@ -215,6 +219,12 @@ impl OverFrame {
 impl LoopSheet {
     fn key(&self) -> u64 {
         self.node.number() as u64
+    }
+    /// Whether its loop is still among `baked`, a layer's to play.
+    fn plays(&self, baked: &[(NodeId, Rc<BakedLoop>)]) -> bool {
+        baked.iter().any(|(node, loop_)| {
+            *node == self.node && Rc::ptr_eq(loop_, &self.baked) && !loop_.refused()
+        })
     }
     fn bytes(&self) -> u64 {
         let (width, height) = self.cell;
@@ -411,15 +421,10 @@ impl GpuRenderer {
             loop_.refuse();
             true
         });
-        self.loop_sheets.retain(|sheet| {
-            baked.iter().any(|(node, loop_)| {
-                *node == sheet.node && Rc::ptr_eq(loop_, &sheet.baked) && !loop_.refused()
-            })
-        });
+        self.shed_sheets(|sheet| !sheet.plays(baked));
         for (item, loop_) in placed {
             let bounds = item.bounds;
-            let (x, y) = (bounds.x * scale, bounds.y * scale);
-            let fraction = (x - x.floor(), y - y.floor());
+            let fraction = (part(bounds.x * scale), part(bounds.y * scale));
             let own = scene.effects(item.id).opacity;
             let opacity = if own > 0. {
                 item.effects.opacity / own
@@ -436,7 +441,7 @@ impl GpuRenderer {
                     || (!scroll_active && sheet.fraction != fraction && sheet.seen == bounds)
             });
             if !scroll_active && (at.is_none() || stale) {
-                self.loop_sheets.retain(|sheet| sheet.node != item.id);
+                self.shed_sheets(|sheet| sheet.node == item.id);
                 let Some(sheet) = self.bake_loop(scene, &item, &loop_, fraction) else {
                     loop_.refuse();
                     continue;
@@ -469,11 +474,7 @@ impl GpuRenderer {
         }
         // (Frames that return early never reached `place_loops`.)
         let baked = scene.baked_loops();
-        self.loop_sheets.retain(|sheet| {
-            baked.iter().any(|(node, loop_)| {
-                *node == sheet.node && Rc::ptr_eq(loop_, &sheet.baked) && !loop_.refused()
-            })
-        });
+        self.shed_sheets(|sheet| !sheet.plays(baked));
         let (scale, zoom) = (self.scale, self.zoom);
         self.loop_watch.placed = true;
         self.loop_watch.blur = scene.has_backdrop_blur();
@@ -683,8 +684,21 @@ impl GpuRenderer {
             }
         }
     }
+    /// Takes down the sheets `gone` tells, the latest of them kept for the
+    /// next loop that looks the same (`bake_loop`): a figure swapped for
+    /// another and back is drawn once.
+    fn shed_sheets(&mut self, gone: impl Fn(&LoopSheet) -> bool) {
+        for sheet in self.loop_sheets.extract_if(.., |sheet| gone(sheet)) {
+            self.kept_sheets
+                .retain(|kept| !Rc::ptr_eq(&kept.buffer, &sheet.buffer));
+            self.kept_sheets.push(sheet);
+        }
+        while self.kept_sheets.iter().map(LoopSheet::bytes).sum::<u64>() > MOST_KEPT {
+            self.kept_sheets.remove(0);
+        }
+    }
     /// Draws one period of `item`'s `loop_` into a new sheet; `None` for a
-    /// loop past the byte limits.
+    /// loop past the byte limits, or one whose shader is still compiling.
     fn bake_loop(
         &mut self,
         scene: &Scene,
@@ -692,18 +706,37 @@ impl GpuRenderer {
         loop_: &Rc<BakedLoop>,
         fraction: (f32, f32),
     ) -> Option<LoopSheet> {
+        // Its shader still compiling: a sheet drawn now would play the box
+        // without it for good.
+        if let NodeKind::Quad(quad) | NodeKind::Panel { quad, .. } = item.kind
+            && let Some(Background::Shader(shader)) = quad
+                .decoration
+                .as_deref()
+                .and_then(|d| d.background.as_ref())
+            && !self.prepare_fill(shader)
+            && matches!(
+                self.fill_pipelines.get(&shader.id()),
+                Some(Compiled::Pending(_))
+            )
+        {
+            return None;
+        }
         let scale = self.scale;
         // Another loop that looks the same, frame for frame: its sheet.
         let params = scene.shader_uniforms(item.id).params;
-        let twin = self.loop_sheets.iter().find(|sheet| {
-            sheet.scale == scale
-                && sheet.fraction == fraction
-                && sheet.params == params
-                && sheet.kind == *item.kind
-                && sheet.size == (item.bounds.width, item.bounds.height)
-                && sheet.baked.fps == loop_.fps
-                && sheet.baked.frames == loop_.frames
-        });
+        let twin = self
+            .loop_sheets
+            .iter()
+            .chain(&self.kept_sheets)
+            .find(|sheet| {
+                sheet.scale == scale
+                    && sheet.fraction == fraction
+                    && sheet.params == params
+                    && sheet.kind == *item.kind
+                    && sheet.size == (item.bounds.width, item.bounds.height)
+                    && sheet.baked.fps == loop_.fps
+                    && sheet.baked.frames == loop_.frames
+            });
         if let Some(twin) = twin {
             return Some(LoopSheet {
                 node: item.id,
@@ -801,6 +834,12 @@ impl GpuRenderer {
             seen: Rect::default(),
         })
     }
+}
+
+/// How far into its pixel an edge at `at` starts, to a quarter: what rounding
+/// leaves of a box moved by whole pixels is no new place to draw a sheet for.
+fn part(at: f32) -> f32 {
+    ((at - at.floor()) * 4.).round() / 4. % 1.
 }
 
 /// Whether a layer over the frames shows what `item` would there: a lone

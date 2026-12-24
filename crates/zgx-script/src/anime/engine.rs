@@ -350,6 +350,11 @@ const RESTARTS: u32 = 20;
 /// The most frames a loop bakes.
 #[cfg(target_os = "macos")]
 const MOST_BAKED: usize = 300;
+/// How far into `baked`'s period `time` (ms) is.
+#[cfg(target_os = "macos")]
+fn into_period(baked: &zgx::scene::BakedLoop, time: f64) -> f64 {
+    time.max(0.) % (baked.frames.len() as f64 * 1000. / baked.fps as f64)
+}
 /// How long after the renderer refused a loop it is offered again (it may
 /// have scrolled out of a fade's band).
 #[cfg(target_os = "macos")]
@@ -609,7 +614,7 @@ impl Clip {
             return;
         };
         let engine = self.engine.clone();
-        let baked = Rc::new(zgx::scene::BakedLoop::new(
+        let mut baked = zgx::scene::BakedLoop::new(
             frames,
             fps as f32,
             Box::new(move || {
@@ -617,7 +622,12 @@ impl Clip {
                     engine.wake();
                 }
             }),
-        ));
+        );
+        // From where it has ticked to: its first frame would be a jump.
+        let into = into_period(&baked, self.state.borrow().time);
+        let into = std::time::Duration::from_secs_f64(into / 1000.);
+        baked.started = baked.started.checked_sub(into).unwrap_or(baked.started);
+        let baked = Rc::new(baked);
         element.set_bake(Some(baked.clone()));
         *self.baked.borrow_mut() = Some(baked);
         if let Some(engine) = self.engine() {
@@ -641,7 +651,8 @@ impl Clip {
         });
         {
             let mut s = self.state.borrow_mut();
-            s.time += baked.started.elapsed().as_secs_f64() * 1000.;
+            let into = into_period(&baked, s.time);
+            s.time += baked.started.elapsed().as_secs_f64() * 1000. - into;
         }
         let first = self.tracks.borrow().first().map(|t| t.target.clone());
         if let Some(Target::Element(element)) = first {
