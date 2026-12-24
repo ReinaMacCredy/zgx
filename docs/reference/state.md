@@ -789,9 +789,10 @@ A script targeting an `id` that is not a declared `hook` reaches the app's inter
 
 ### Module overrides
 
-`ui.override { module = "@app/<path>", with = "<path>" }`, from any script, replaces one of the app's modules: wherever the app requires `@app/<path>`, it gets the script's module instead.
+`ui.override { module = "@app/<path>", with = "<path>" }`, from a script its host lets do it, replaces one of the app's modules: wherever the app requires `@app/<path>`, it gets the script's module instead.
 
 - `module` is one of the app's `@app/…` modules (`@app` is the root script's directory; a relative require is never replaced). `with` is one of the script's own files, a directory as its `init.luau`.
+- The host says which modules a script may replace: `Script::file(…).overrides(["@app/<path>"])`, or `"overrides"` in zgx.json's `scripts`. Another is an error, and the script is left out.
 - The replacement runs in the app's VM as the app's own code. Of several scripts, the last one's wins.
 - The replacement may `require("@app-original/<path>")` for the module it replaces (to wrap it). Its own relative requires reach its script's directory.
 - A `.luaurc` defining an `app` or `app-original` alias is an error: they are zgx's own.

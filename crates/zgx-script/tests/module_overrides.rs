@@ -1,6 +1,7 @@
 //! A script replacing one of the root script's modules (`ui.override`):
-//! only the modules the root requires as `@app/…`, the replacement running
-//! in place of it and reaching the original as `@app-original/…`.
+//! only the modules the root requires as `@app/…` and the host lets it
+//! (`Script::overrides`), the replacement running in place of it and
+//! reaching the original as `@app-original/…`.
 mod common;
 use common::Harness;
 use std::path::{Path, PathBuf};
@@ -62,7 +63,7 @@ fn host(app: &Path, entry: PathBuf) -> Harness {
     let app = app.to_path_buf();
     Harness::new(move |runtime| {
         let host = ScriptHost::new(runtime, &app);
-        host.set_scripts(vec![Script::file("badges", entry)]);
+        host.set_scripts(vec![Script::file("badges", entry).overrides(["@app/card"])]);
         host
     })
 }
@@ -78,6 +79,62 @@ fn a_script_replaces_a_root_module() {
     assert!(h.find("wrapped").is_some());
     assert_eq!(h.text("badge"), "New");
     assert_eq!(h.text("card"), "Inbox");
+}
+
+/// A script replaces only the modules its host lets it, none unless it says
+/// so: a replacement runs as the root script, and is it to the host. Refused,
+/// the script is left out and the app's own module shows; the host letting it
+/// takes effect from the next reload, and taking it back too.
+#[test]
+fn a_script_replaces_only_what_its_host_lets_it() {
+    const ASKS: &str = r#"
+ui.override { module = "@app/card", with = "./card" }
+"#;
+    let (main, entry) = (app("lets"), script("lets", ASKS));
+    std::fs::write(
+        entry.with_file_name("card.luau"),
+        r#"return function() return ui.text { id = "badge", ui.call_sync("who") } end"#,
+    )
+    .unwrap();
+    let badges = Script::file("badges", entry);
+    let other = badges
+        .clone()
+        .overrides(["@app/other", "card", "@app-original/card"]);
+    let allowed = badges.clone().overrides(["@app/card"]);
+    let first = badges.clone();
+    let mut h = Harness::new(move |runtime| {
+        let host = ScriptHost::new(runtime, &main);
+        let asking = host.clone();
+        host.function("who", move |_| {
+            asking.calling_script().as_deref().unwrap_or("none").into()
+        });
+        host.set_scripts(vec![first]);
+        host
+    });
+    for (script, replaces) in [
+        (None, false),
+        (Some(other), false),
+        (Some(allowed), true),
+        (Some(badges), false),
+    ] {
+        if let Some(script) = script {
+            h.host.set_scripts(vec![script]);
+            h.host.reload().unwrap();
+        }
+        h.ui.prepare_frame();
+        assert_eq!(h.find("badge").is_some(), replaces);
+        if replaces {
+            assert_eq!(h.error(), None);
+            assert_eq!(h.text("badge"), "main.luau", "it runs as the root script");
+        } else {
+            assert_eq!(h.text("card"), "Inbox");
+            let error = h.error().unwrap_or_default();
+            assert!(
+                error.contains("doesn't let the script `badges` replace it"),
+                "{error}"
+            );
+        }
+    }
 }
 
 /// A relative require is the root script's own: no script replaces it.

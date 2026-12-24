@@ -3073,6 +3073,9 @@ pub(crate) struct Env {
 /// (`Entry::identity`), what it adds while the app shows goes under: app
 /// data of its VM, set only for such a script (the root's is its app's).
 pub(crate) struct Identity(pub Rc<str>);
+/// The root script's modules a script beside it may replace
+/// (`Script::overrides`): app data of its VM, set only where there are any.
+pub(crate) struct Overridable(pub Rc<[String]>);
 /// What a script adds to a slot: the slot, who added it (`ui.slot`'s
 /// `from`) and the node.
 pub(crate) type Contribution = (String, Rc<str>, Rc<Node>);
@@ -3734,7 +3737,7 @@ pub(crate) fn module_name(path: &str) -> String {
 /// root script's module replaced by the script's, which runs in place of it
 /// and may require the original as `@app-original/…`.
 #[cold]
-fn module_override(env: &Env, table: &Table) -> mlua::Result<(String, ModuleOverride)> {
+fn module_override(lua: &Lua, env: &Env, table: &Table) -> mlua::Result<(String, ModuleOverride)> {
     let module: String = table.get::<Option<String>>("module")?.ok_or_else(|| {
         mlua::Error::runtime("ui.override: `module` names the root script's module (\"@app/…\")")
     })?;
@@ -3744,6 +3747,19 @@ fn module_override(env: &Env, table: &Table) -> mlua::Result<(String, ModuleOver
              overridden"
         )));
     };
+    let replaced = module_name(rest);
+    let may = env.root
+        || lua.app_data_ref::<Overridable>().is_some_and(|modules| {
+            let mut named = modules.0.iter().filter_map(|m| m.strip_prefix("@app/"));
+            named.any(|module| module_name(module) == replaced)
+        });
+    if !may {
+        return Err(mlua::Error::runtime(format!(
+            "ui.override {{ module = \"{module}\" }}: the host doesn't let the script `{}` \
+             replace it (`Script::overrides`, zgx.json's `overrides`)",
+            env.owner
+        )));
+    }
     let with: String = table
         .get::<Option<String>>("with")?
         .ok_or_else(|| mlua::Error::runtime("ui.override: `with` names the script's module"))?;
@@ -3765,7 +3781,7 @@ fn module_override(env: &Env, table: &Table) -> mlua::Result<(String, ModuleOver
         )));
     }
     Ok((
-        module_name(rest),
+        replaced,
         ModuleOverride {
             with: path,
             dir,
@@ -6787,7 +6803,7 @@ pub(crate) fn install_composition(lua: &Lua, ui: &Table) -> mlua::Result<()> {
         "override",
         lua.create_function(|lua, table: Table| {
             let env = env(lua)?;
-            let replaced = module_override(&env, &table)?;
+            let replaced = module_override(lua, &env, &table)?;
             env.overrides.borrow_mut().push(replaced);
             drop(env);
             crate::reloads::per_load(lua, "ui.override");

@@ -1,6 +1,6 @@
 # Plugins: scripts that extend an app
 
-A zgx-script app can be extended by scripts that run beside it, each in a VM of its own, and add to the app, filter what it shows or replace parts of it. They can reach places the app never prepared, the way WordPress plugins reach into a theme. zgx has no idea of a plugin: every script is equal, and each reaches everything the app's own script does. What tells them apart is mechanism, not permission: each has its own VM, its own errors, its own limits, and reloads on its own. This guide walks through the example in `crates/zgx-script/examples/plugins` (run it with `cargo run --release -p zgx-script --example plugins`). The reference is [state.md](reference/state.md#plugins-and-slots), and the design is [design/plugin-hooks.md](design/plugin-hooks.md).
+A zgx-script app can be extended by scripts that run beside it, each in a VM of its own, and add to the app, filter what it shows or replace parts of it. They can reach places the app never prepared, the way WordPress plugins reach into a theme. zgx has no idea of a plugin: every script is equal, and each reaches everything the app's own script does. Taking the place of the app's own code is the one thing a host must say yes to: replacing one of its modules (`Script::overrides`, below). What else tells them apart is mechanism, not permission: each has its own VM, its own errors, its own limits, and reloads on its own. This guide walks through the example in `crates/zgx-script/examples/plugins` (run it with `cargo run --release -p zgx-script --example plugins`). The reference is [state.md](reference/state.md#plugins-and-slots), and the design is [design/plugin-hooks.md](design/plugin-hooks.md).
 
 ## The example
 
@@ -26,7 +26,8 @@ The script the host is made with is the root script: its view is the one that mo
 ```rust
 host.set_scripts(vec![
     Script::file("focus", plugins.join("focus/init.luau")),
-    Script::file("stamps", plugins.join("stamps/init.luau")),
+    Script::file("stamps", plugins.join("stamps/init.luau"))
+        .overrides(["@app/components/task_row"]),
 ]);
 ```
 
@@ -131,7 +132,7 @@ Each change builds only where it applies: an element with an id or a hook (every
 
 **From C and Odin** (zgx-c, ABI 5; `bindings/odin/README.md`): `zgx_owner_new`, `zgx_contribute` (`ZGX_BEFORE`, `ZGX_AFTER`, `ZGX_REPLACE`, `ZGX_PREPEND`, `ZGX_APPEND`, `ZGX_REMOVE` or `ZGX_WRAP`, whose tree holds the element at its node of kind `ORIGINAL`, Odin's `.Wrap` with a `proc(el: Node) -> Node`; a builder function, its data, and a `free` called once as the owner is taken back, the runtime ends, or the call is refused), `zgx_filter_text` (text, label, tooltip, class, a style written as text), `zgx_filter_bool`, `zgx_filter_number` (a style's number), `zgx_filter_handler` (whether a handler runs) and `zgx_retract` are these calls, each giving a code (0 done, −1 stale owner, −2 bad target, −3 bad prop, −4 a panic caught, nothing changed). A native tree's element marked `ZGX_NODE_NAMED` (the Odin bindings mark each with `ui.id`, `ui.class`, `ui.hook`, `ui.role` or `ui.label`) is a mount point: what native owners add at it applies at once, owners made after the tree mounted too. Built while the thread has no owner, a tree holding one costs its names nothing: it is kept, its texts copied, and builds once more as its runtime's first owner comes, its named elements then mount points, its lists' rows too. A tree naming no element is never kept, so a list whose rows name theirs is named itself (`ui.id` on the list) for them to follow an owner made later. It takes every contribution and every filter a script's element does, from any owner (a script's too), by one-part targets: `text` (a text of one literal), `label`, `hidden`, `disabled`, `tooltip`, `class` (read once as it is made: what selectors then find of it), `order` (its children moved, not made again), every style, each filter given the element's own value (C's number filter NaN, its text filter empty text, where it sets none), and all 17 handlers, each filter given the event's table as a script's handler is. `items` filters lists of values, which a native list (a count and a row function) isn't. C and Odin owners filter `order` as text: the children's keys, each its id or else its place from 1, apart by spaces, given back in the order they go. Rust views named by `id`, `class` or `hook` take the same. A native app composing links none of the script engine: what script owners' entries hold drops by the script side.
 
-**A module override** runs in the app's VM, as the app's own code, wherever the app requires the module—and therefore runs under the root VM's limits (top-level `limits` in `zgx.json` or `ScriptHost::limits`), not the overriding script's `scripts.<name>.limits`. That is why stamps' row can `require("@app-original/components/task_row")` (the module it replaces, to wrap it) and `require("@kit/badge")`. Of several scripts replacing one module, the last one's wins. `with` is one of the script's own files.
+**A module override** needs its host's yes: a script replaces only the modules `Script::overrides` names (zgx.json's `"overrides"`), none unless it is said, and `ui.override` of another is an error that leaves the script out. The replacement runs in the app's VM, as the app's own code, wherever the app requires the module: to `ScriptHost::calling_script()`, and so to any rule a host makes of it, it is the root script. It therefore runs under the root VM's limits (top-level `limits` in `zgx.json` or `ScriptHost::limits`), not the overriding script's `scripts.<name>.limits`. That is why stamps' row can `require("@app-original/components/task_row")` (the module it replaces, to wrap it) and `require("@kit/badge")`. Of several scripts replacing one module, the last one's wins. `with` is one of the script's own files.
 
 ## Reports
 
@@ -162,13 +163,17 @@ An app run with `zgx run` has no Rust of its own. Its `zgx.json` names the scrip
   "packages": { "kit": "../plugins_kit" },
   "scripts": {
     "focus": "plugins/focus",
-    "stamps": { "path": "plugins/stamps", "limits": { "memory_mb": 32, "call_ms": 50 } }
+    "stamps": {
+      "path": "plugins/stamps",
+      "limits": { "memory_mb": 32, "call_ms": 50 },
+      "overrides": ["@app/components/task_row"]
+    }
   }
 }
 ```
 
 - **`limits`** (optional) sets bounds for the app's own root script VM (and any module overrides it evaluates): `memory_mb`, `load_ms`, `call_ms`, `voices` and `count_state` (`true` or `false`); each left out is unbounded (`Limits::default()`).
-- **`scripts`** maps each script's name to its path from the app's directory: a folder with an `init.luau`, or a file. Or to `{ "path", "limits" }`, where `limits` takes `memory_mb`, `load_ms`, `call_ms`, `voices` and `count_state` (`true` or `false`); each left out has none. A missing path is an error as the app loads.
+- **`scripts`** maps each script's name to its path from the app's directory: a folder with an `init.luau`, or a file. Or to `{ "path", "limits", "overrides" }`, where `limits` takes `memory_mb`, `load_ms`, `call_ms`, `voices` and `count_state` (`true` or `false`), each left out having none, and `overrides` lists the app's modules it may replace (`["@app/components/task_row"]`), none left out. A missing path is an error as the app loads.
 - `plugins` and `expose`, from older zgx versions, are errors that say what replaced them.
 - **The app's script defines its actions** with `ui.actions`, as a Rust host defines its own. Every script calls them as it calls a Rust host's: `ui.invoke("complete", id)`, or `ui.action("complete", id)` as a handler.
 

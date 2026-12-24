@@ -1547,14 +1547,20 @@ enum Entry {
     File(PathBuf),
     /// From source held in memory.
     Inline { name: String, code: String },
-    /// From a file, named by the host (`set_scripts`).
-    Named { name: String, path: PathBuf },
+    /// From a file, named by the host (`set_scripts`), with the root
+    /// script's modules it may replace (`Script::overrides`).
+    Named {
+        name: String,
+        path: PathBuf,
+        overrides: Rc<[String]>,
+    },
 }
 
 /// A script a host loads beside its root script (`ScriptHost::set_scripts`),
 /// in a VM of its own: reloaded with the others, and its errors its own. It
-/// adds to the interface where it likes (`ui.contribute`, `ui.filter`,
-/// `ui.override`) and reaches everything the root script does.
+/// adds to the interface where it likes (`ui.contribute`, `ui.filter`) and
+/// reaches everything the root script does. It replaces the root script's
+/// modules (`ui.override`) only where its host lets it (`overrides`).
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Script {
@@ -1564,6 +1570,8 @@ pub struct Script {
     pub source: Source,
     /// What it may use (none of them limited unless set).
     pub limits: Limits,
+    /// The root script's modules it may replace (none unless set).
+    pub overrides: Vec<String>,
 }
 /// Where a script's code is.
 #[doc(hidden)]
@@ -1581,6 +1589,7 @@ impl Script {
             name: name.into(),
             source: Source::File(path.into()),
             limits: Limits::default(),
+            overrides: Vec::new(),
         }
     }
     /// A script from source, with no limits.
@@ -1589,17 +1598,29 @@ impl Script {
             name: name.into(),
             source: Source::Code(code.into()),
             limits: Limits::default(),
+            overrides: Vec::new(),
         }
     }
     /// The same, within `limits`.
     pub fn limits(self, limits: Limits) -> Self {
         Self { limits, ..self }
     }
+    /// The same, let to replace these of the root script's modules
+    /// (`"@app/components/card"`) with its own, by `ui.override`. A
+    /// replacement runs in the root script's VM, so it is the root script to
+    /// `ScriptHost::calling_script` and to every rule a host makes of it.
+    pub fn overrides(self, modules: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            overrides: modules.into_iter().map(Into::into).collect(),
+            ..self
+        }
+    }
     fn entry(self) -> (Entry, Limits) {
         let entry = match self.source {
             Source::File(path) => Entry::Named {
                 name: self.name,
                 path,
+                overrides: self.overrides.into(),
             },
             Source::Code(code) => Entry::Inline {
                 name: self.name,
@@ -5571,6 +5592,11 @@ impl ScriptHost {
             assets: self.0.assets.clone(),
             live: Cell::new(false),
         });
+        if let Entry::Named { overrides, .. } = script
+            && !overrides.is_empty()
+        {
+            lua.set_app_data(node::Overridable(overrides.clone()));
+        }
         // A script beside the root always loads again in full: nothing of it
         // recorded.
         if root && let Some(tracker) = tracking(&self.0) {

@@ -424,7 +424,7 @@ zgx enforces no rule between scripts. An app that wants one enforces it itself: 
 
 A script's files are source, always: Luau checks no bytecode it loads, so a script's (or a module's) bytecode is read as source and fails to parse, rather than run. Only an app's bundle carries bytecode, its build's.
 
-**Module overrides.** A script replaces one of the app's modules, as a WordPress plugin replaces a theme's template: `ui.override { module = "@app/components/card", with = "./card" }` loads the script's `card.luau` wherever the app requires `@app/components/card`, and the replacement may `require("@app-original/components/card")` to wrap the original. Only what the app requires as `@app/…` (the root script's directory, under zgx's `app` alias) can be replaced; a relative require stays the app's. The replacement runs in the app's VM, as the app's own code. A `.luaurc` cannot define `app` or `app-original`.
+**Module overrides.** A script replaces one of the app's modules, as a WordPress plugin replaces a theme's template: `ui.override { module = "@app/components/card", with = "./card" }` loads the script's `card.luau` wherever the app requires `@app/components/card`, and the replacement may `require("@app-original/components/card")` to wrap the original. Only what the app requires as `@app/…` (the root script's directory, under zgx's `app` alias) can be replaced, and only the modules the host lets that script replace (`Script::file(…).overrides(["@app/components/card"])`, zgx.json's `"overrides"`): none unless it says so. A relative require stays the app's. The replacement runs in the app's VM, as the app's own code: `ScriptHost::calling_script()` names the root script for it. A `.luaurc` cannot define `app` or `app-original`.
 
 ### Localized text
 

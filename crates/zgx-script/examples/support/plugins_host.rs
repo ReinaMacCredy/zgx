@@ -97,7 +97,8 @@ pub fn host(runtime: &Runtime) -> ScriptHost {
         // Adds a button and filters the list.
         Script::file("focus", plugins.join("focus/init.luau")),
         // Replaces the empty state and the row module.
-        Script::file("stamps", plugins.join("stamps/init.luau")),
+        Script::file("stamps", plugins.join("stamps/init.luau"))
+            .overrides(["@app/components/task_row"]),
     ]);
     host
 }
