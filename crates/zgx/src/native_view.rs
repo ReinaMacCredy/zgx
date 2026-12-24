@@ -231,6 +231,13 @@ impl NativeViews {
     pub fn is_empty(&self) -> bool {
         self.0.entries.borrow().is_empty()
     }
+    /// Whether a mounted page runs on unseen (`WebView::keep_awake`): its
+    /// window lays out though it shows no frame.
+    pub fn kept_awake(&self) -> bool {
+        self.0.entries.borrow().iter().any(|entry| {
+            matches!(&entry.content, NativeContent::Web(web) if web.kept_awake() && !web.is_closed())
+        })
+    }
     /// Changes whenever a native node mounts or unmounts.
     pub fn revision(&self) -> u64 {
         self.0.revision.get()

@@ -1906,6 +1906,38 @@ impl WebViewBackend for MacWebView {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+    fn keep_awake(&self, awake: bool) {
+        // No published setting does this: `inactiveSchedulingPolicy` is for
+        // a view in no window, and an `NSProcessInfo` activity leaves WebKit's
+        // processes asleep.
+        // SAFETY: the unpublished setters each take a BOOL and are sent, on
+        // the main thread, only where the object responds to them.
+        unsafe {
+            let occlusion = sel!(_setWindowOcclusionDetectionEnabled:);
+            let has: bool = msg_send![&*self.view, respondsToSelector: occlusion];
+            if has {
+                let _: () = msg_send![&*self.view, _setWindowOcclusionDetectionEnabled: !awake];
+            }
+            // About half a minute after a window last changed, WebKit counts
+            // its pages idle, seen or not: their timers slow and their
+            // process naps.
+            let preferences = self.view.configuration().preferences();
+            let timers = sel!(_setHiddenPageDOMTimerThrottlingEnabled:);
+            let has: bool = msg_send![&*preferences, respondsToSelector: timers];
+            if has {
+                let _: () =
+                    msg_send![&*preferences, _setHiddenPageDOMTimerThrottlingEnabled: !awake];
+            }
+            let naps = sel!(_setPageVisibilityBasedProcessSuppressionEnabled:);
+            let has: bool = msg_send![&*preferences, respondsToSelector: naps];
+            if has {
+                let _: () = msg_send![&*preferences, _setPageVisibilityBasedProcessSuppressionEnabled: !awake];
+            }
+        }
+        // WebKit only keeps the first setting: it looks at the window again
+        // when told its view shows, which a window covered all along never does.
+        self.view.viewDidUnhide();
+    }
     fn print(&self) {
         print_page(&self.view);
     }

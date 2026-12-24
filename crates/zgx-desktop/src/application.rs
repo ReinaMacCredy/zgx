@@ -2393,7 +2393,8 @@ struct Host {
     /// The next frame repaints the whole window, and its popups.
     force: bool,
     /// Damage the scene reported while the window waited for a frame
-    /// (Wayland, `frame_paced`): painted with the next frame's.
+    /// (Wayland, `frame_paced`), or laid out showing none (macOS, a page
+    /// kept awake): painted with the next frame's.
     held_damage: FrameDamage,
     presentation: Presentation,
     native_occluded: bool,
@@ -3690,14 +3691,23 @@ impl Host {
         } else {
             window.is_minimized()
         };
-        if !self.presentation.render_allowed(
+        let shows = self.presentation.render_allowed(
             (size.width, size.height),
             visible,
             minimized,
             self.native_occluded,
-        ) {
+        );
+        if !shows {
             self.context.ui.cancel_interactions();
-            return Ok(());
+            // A page kept awake is made, and keeps its place, though no frame
+            // shows (`WebView::keep_awake`).
+            if size.width == 0
+                || size.height == 0
+                || !cfg!(target_os = "macos")
+                || !self.native.natives.kept_awake()
+            {
+                return Ok(());
+            }
         }
         // The caret is Core Animation's where frames show through the
         // renderer's layer and no native view splits them into planes.
@@ -3804,7 +3814,7 @@ impl Host {
         };
         // What a hold kept back shows with this frame, unless it too waits
         // for one to be granted.
-        if damage.is_empty() || !self.frame_paced || self.present_ready {
+        if shows && (damage.is_empty() || !self.frame_paced || self.present_ready) {
             self.context.ui.held_frame_drawn();
         }
         // Native views: split this frame's paint into the planes under and
@@ -3828,6 +3838,20 @@ impl Host {
             extended = [damage, &planned[..]].concat();
             &extended[..]
         };
+        if !shows {
+            if !damage.is_empty() {
+                hold_frame(&mut self.held_damage, damage, &scene);
+                if let Some((at, stage)) =
+                    armed_trim(self.trim_at, self.trim_stage, std::time::Instant::now())
+                {
+                    self.trim_at = Some(at);
+                    self.trim_stage = stage;
+                }
+            }
+            drop(scene);
+            self.native.flush();
+            return Ok(());
+        }
         // Panics contained in this frame's pieces (`contain::run`), and
         // whether the window's own frame was left undrawn by one.
         let mut faults: Vec<String> = Vec::new();

@@ -837,6 +837,26 @@ fn a_script_names_the_scrolls_its_page_hands_on() {
 }
 
 #[test]
+fn a_script_keeps_its_page_awake_while_its_work_lasts() {
+    let mut h = Harness::inline(
+        r##"local web = ui.web("k1", { profile = "ephemeral" })
+        local working = ui.state("working", false)
+        ui.effect(function() web:keep_awake(working:get()) end)
+        return ui.column {
+            ui.webview { web = web, w = 200, h = 100 },
+            ui.button { id = "work", w = 20, h = 20, on_click = function() working:toggle() end },
+        }"##,
+    );
+    let web = page(&mut h);
+    assert!(!web.kept_awake());
+    h.click("work");
+    assert!(web.kept_awake() && h.natives.kept_awake());
+    h.click("work");
+    assert!(!web.kept_awake() && !h.natives.kept_awake());
+    assert_eq!(h.error(), None);
+}
+
+#[test]
 fn a_page_can_keep_the_apps_scripts_in_a_world_of_their_own() {
     use zgx::web_view::UserScript;
     let mut h = Harness::inline(

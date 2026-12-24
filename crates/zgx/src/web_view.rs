@@ -990,6 +990,12 @@ pub trait WebViewBackend {
     }
     /// Stop finding: no match stays selected (see [`WebView::clear_find`]).
     fn clear_find(&self) {}
+    /// Run the page on though its window is covered, or stop doing so (see
+    /// [`WebView::keep_awake`]).
+    #[doc(hidden)]
+    fn keep_awake(&self, awake: bool) {
+        let _ = awake;
+    }
     /// Remove what the page's profile keeps for `url`'s site (see
     /// `WebView::clear_site_data`), calling `done` once, on the UI thread.
     /// One that can't says so.
@@ -1101,6 +1107,7 @@ struct Inner {
     /// Hosts' answers the app's handlers hold: cancelled as the page goes.
     waiting: RefCell<Vec<Weak<dyn Waiting>>>,
     chain: Cell<ScrollChain>,
+    awake: Cell<bool>,
     certificates: RefCell<Option<CertificateHandler>>,
     auth: RefCell<Option<AuthHandler>>,
 }
@@ -1257,6 +1264,7 @@ impl WebView {
             files: RefCell::new(None),
             waiting: RefCell::new(Vec::new()),
             chain: Cell::new(ScrollChain::default()),
+            awake: Cell::new(false),
         }))
     }
     /// Files for the page's file input (`<input type=file>`), chosen by the
@@ -1772,6 +1780,30 @@ impl WebView {
     pub fn scroll_chain(&self) -> ScrollChain {
         self.0.chain.get()
     }
+    /// Keep the page running while no one can see it (macOS; elsewhere
+    /// nothing changes): its timers and frames go on though its window is
+    /// covered or nothing in the window moves, and a page mounted in a
+    /// covered window is made and loads. For work someone asked for and isn't
+    /// watching, and only while it lasts: it costs what a page on screen
+    /// costs. Off (the default), WebKit slows such a page to about a timer a
+    /// second and no frames, then lets it sleep, and a covered window makes no
+    /// page until it shows. A minimized window's or a hidden app's pages are
+    /// made, and slowed all the same.
+    pub fn keep_awake(&self, awake: bool) {
+        if self.0.awake.replace(awake) == awake {
+            return;
+        }
+        let backend = self.0.backend.borrow().clone();
+        if let Some(backend) = backend {
+            backend.keep_awake(awake);
+        }
+        // A covered window lays out from here on, or no longer does.
+        crate::native_view::wake();
+    }
+    /// Whether the page runs on unseen (see [`WebView::keep_awake`]).
+    pub fn kept_awake(&self) -> bool {
+        self.0.awake.get()
+    }
     /// Decide each navigation before it starts: `false` cancels it. Called on
     /// the UI thread from inside the platform's callback, so it must answer
     /// at once and not call back into this controller.
@@ -1806,6 +1838,9 @@ impl WebView {
             return;
         }
         *self.0.backend.borrow_mut() = Some(backend.clone());
+        if self.0.awake.get() {
+            backend.keep_awake(true);
+        }
         let queued = std::mem::take(&mut *self.0.queued.borrow_mut());
         for command in queued {
             backend.run(command);
@@ -2109,6 +2144,38 @@ mod tests {
         assert_eq!(chain.passes(0., 0.), None, "nothing moved");
         assert_eq!(ScrollChain::default().passes(0., -12.), Some(false));
         assert_eq!(ScrollChain::ALL.passes(0., 12.), Some(true));
+    }
+
+    #[test]
+    fn a_page_kept_awake_is_so_from_its_first_moment_and_told_once() {
+        struct Told(Rc<RefCell<Vec<bool>>>);
+        impl WebViewBackend for Told {
+            fn run(&self, _: WebViewCommand) {}
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn keep_awake(&self, awake: bool) {
+                self.0.borrow_mut().push(awake);
+            }
+        }
+        let runtime = crate::reactive::Runtime::new();
+        let web = WebView::new(&runtime, WebViewOptions::default());
+        let views = crate::native_view::NativeViews::new();
+        let node = crate::scene::Scene::new(10., 10.).root();
+        let mounted = views.register(node, crate::native_view::NativeContent::Web(web.clone()));
+        assert!(!views.kept_awake());
+        web.keep_awake(true);
+        assert!(views.kept_awake(), "before its platform page is made");
+        let told = Rc::new(RefCell::new(Vec::new()));
+        web.attach(Rc::new(Told(told.clone())));
+        web.keep_awake(true);
+        web.keep_awake(false);
+        assert_eq!(*told.borrow(), [true, false]);
+        assert!(!views.kept_awake());
+        web.keep_awake(true);
+        web.close();
+        assert!(!views.kept_awake(), "a closed page keeps no window awake");
+        drop(mounted);
     }
 
     #[test]

@@ -33,6 +33,7 @@ Term.selection                                        luau-only: the Zeron fork'
 Web.decide_navigation                                 luau-only: the Zeron fork's own, for its Luau app
 Web.eval_in                                           luau-only: the Zeron fork's own, for its Luau app
 Web.isolated                                          luau-only: the Zeron fork's own, for its Luau app
+Web.keep_awake                                        luau-only: the Zeron fork's own, for its Luau app
 Web.scroll_chain                                      luau-only: the Zeron fork's own, for its Luau app
 Web.snapshot_png                                      luau-only: the Zeron fork's own, for its Luau app
 WebOptions.isolated                                   luau-only: the Zeron fork's own, for its Luau app
@@ -64,6 +65,8 @@ rust:zgx::web_view::WebView::clear_file_chooser       not-for-apps: the Zeron fo
 rust:zgx::web_view::WebView::dialog                   not-for-apps: the Zeron fork's own, for its Luau app and its host
 rust:zgx::web_view::WebView::evaluate_js_in_frame     not-for-apps: the Zeron fork's own, for its Luau app and its host
 rust:zgx::web_view::WebView::isolated                 not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::keep_awake               not-for-apps: the Zeron fork's own, for its Luau app and its host
+rust:zgx::web_view::WebView::kept_awake               not-for-apps: the Zeron fork's own, for its Luau app and its host
 rust:zgx::web_view::WebView::scroll_chain             not-for-apps: the Zeron fork's own, for its Luau app and its host
 rust:zgx::web_view::WebView::set_dialog_handler       not-for-apps: the Zeron fork's own, for its Luau app and its host
 rust:zgx::web_view::WebView::set_file_chooser         not-for-apps: the Zeron fork's own, for its Luau app and its host

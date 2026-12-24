@@ -1513,6 +1513,19 @@ longer gesture scrolls it to its bottom and then the view on, and then one back
 up scrolls the page (left mid-gesture by the last). Passed on
 macOS 26 (M5), 2026-11-13.
 
+## macOS pages kept awake in a covered window
+
+`scripts/macos_covered_page_probe.py` runs the covered_page_probe example and
+lays an opaque window of its own over the probe's. Covered, a page runs about
+a timer a second and no frames, and one mounted then isn't made. Kept awake
+(`WebView::keep_awake`) it runs 19 of its 20 timers a second and 60 frames,
+and after a minute in which nothing in the window changed (WebKit counts its
+pages idle from about the 40th second, seen or not) still 19, at 30 frames; the
+other page is made. Let go, still covered, it is back at one, and the next
+page mounted waits until the window shows. Passed on macOS 27.3, 2026-12-24.
+Not covered: a minimized window or a hidden app, where WebKit slows a page
+kept awake all the same.
+
 ## macOS window deactivation and return
 
 `scripts/macos_deactivation_probe.py` (the `deactivation_probe` example, run

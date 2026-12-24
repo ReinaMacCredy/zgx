@@ -516,6 +516,10 @@ impl UserData for WebUd {
             });
             Ok(())
         });
+        methods.add_method("keep_awake", |_, w, awake: bool| {
+            w.0.keep_awake(awake);
+            Ok(())
+        });
         methods.add_method("run", |_, w, js: String| {
             w.0.run_js(js);
             Ok(())
