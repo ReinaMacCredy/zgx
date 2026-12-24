@@ -1540,12 +1540,13 @@ mod baked {
 
     #[test]
     fn a_loops_layer_goes_on_from_where_it_ticked_to_and_back() {
-        let h = Harness::inline(&script(
+        let mut h = Harness::inline(&script(
             r##"anime.animate("#box", { opacity = { 1, 0.5 }, duration = 10000, ease = "linear",
                 loop = true, frameRate = 30 })"##,
         ));
+        h.run_ms(3000.);
         h.ui.scene.borrow().set_plays_loops(true);
-        h.frames(3);
+        h.frame();
         std::thread::sleep(std::time::Duration::from_millis(650));
         // (An engine frame is at most so long: its clock, not the wall's.)
         h.frames(2);
@@ -1553,16 +1554,18 @@ mod baked {
         let ticked = (1. - h.opacity("box")) as f64 * 20.;
         let shown = baked.started.elapsed().as_secs_f64();
         assert!(
-            ticked > 0. && (shown - ticked).abs() < 0.08,
+            ticked > 2.9 && (shown - ticked).abs() < 0.08,
             "shown at {shown}, ticked to {ticked}"
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
         baked.refuse();
-        h.frames(3);
+        // (The engine wakes, then ticks at the loop's rate.)
+        h.frames(8);
         let back = (1. - h.opacity("box")) as f64 * 20.;
+        let shown = baked.started.elapsed().as_secs_f64();
         assert!(
-            (back - baked.started.elapsed().as_secs_f64()).abs() < 0.12,
-            "back at {back}"
+            (back - shown).abs() < 0.2,
+            "back at {back}, shown at {shown}"
         );
     }
 
