@@ -52,7 +52,7 @@ Before, after and replace work in the parent's children, as the parent lowers th
 
 ## Separation
 
-Each script's nodes run in its own VM, against its own state, the shared state and what the app provides where they land (a state there is the same state, written as the app writes it). That is so a script reloads, fails and is limited on its own (`Limits`), not to keep it from anything: every script reaches every host action, shared state and element. An app that wants a rule enforces it in its own host (`ScriptHost::calling_script`, `Body::script`). Such a rule holds only while no script can pass for the root: so a script replaces a module of the root's, which runs in the root's VM, only where its host lets it (`Script::overrides`).
+Each script's nodes run in its own VM, against its own state, the shared state and what the app provides where they land (a state there is the same state, written as the app writes it). That is so a script reloads, fails and is limited on its own (`Limits`), not to keep it from anything: every script reaches every host action, shared state and element. An app that wants a rule enforces it in its own host (`ScriptHost::calling_script`, `Body::script`). Such a rule holds only while no script can pass for the root: so a script replaces a module of the root's, which runs in the root's VM, only where its host lets it (`Script::overrides`), and never an action its host registers.
 
 ## Cost
 

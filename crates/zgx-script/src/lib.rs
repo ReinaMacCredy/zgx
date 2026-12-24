@@ -274,6 +274,8 @@ impl Limits {
 }
 
 pub(crate) type Actions = Rc<RefCell<HashMap<String, Rc<dyn Fn(Value)>>>>;
+/// Which of the host's actions its scripts defined (`ui.actions`).
+pub(crate) type ScriptActions = Rc<RefCell<HashSet<String>>>;
 /// Host functions scripts call for a value now (`ui.call_sync`).
 pub(crate) type Functions = Rc<RefCell<HashMap<String, Rc<dyn Fn(Value) -> Value>>>>;
 
@@ -2466,6 +2468,7 @@ struct Inner {
     /// The scripts' catalog of messages (`ui.i18n`), kept across reloads.
     locales: Rc<i18n::Locales>,
     actions: Actions,
+    script_actions: ScriptActions,
     functions: Functions,
     /// Its modules' line highlighters (`ui.highlighter`), by name: freed
     /// with it, once no textarea or script holds one.
@@ -2709,6 +2712,7 @@ impl ScriptHost {
             hold: RefCell::default(),
             window_state: RefCell::default(),
             actions: Actions::default(),
+            script_actions: ScriptActions::default(),
             functions: Functions::default(),
             highlighters: Default::default(),
             current: RefCell::default(),
@@ -3325,6 +3329,7 @@ impl ScriptHost {
             false,
         );
         let at = std::panic::Location::caller();
+        self.0.script_actions.borrow_mut().remove(&name);
         self.0.actions.borrow_mut().insert(
             name,
             Rc::new(move |arg| zgx::callback_site::run(HOST_ACTION, at, || action(arg))),
@@ -3344,6 +3349,7 @@ impl ScriptHost {
             true,
         );
         let at = std::panic::Location::caller();
+        self.0.script_actions.borrow_mut().remove(&name);
         self.0.actions.borrow_mut().insert(
             name,
             Rc::new(move |arg| zgx::callback_site::run(HOST_ACTION, at, || action(arg))),
@@ -5705,8 +5711,9 @@ impl ScriptHost {
         lazy.ui(&["router"], router::install);
         lazy.ui(&["async", "optimistic"], handlers::install);
         let app_actions = self.0.actions.clone();
+        let script_actions = self.0.script_actions.clone();
         lazy.ui(&["actions"], move |lua, ui| {
-            actions::install(lua, ui, app_actions)
+            actions::install(lua, ui, app_actions, script_actions)
         });
         lazy.ui(
             &["contribute", "filter", "override"],
