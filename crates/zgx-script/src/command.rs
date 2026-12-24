@@ -135,6 +135,8 @@ pub(crate) struct Commands {
     /// The shortcuts of the commands declared `reserved`: the app's whatever
     /// has the keyboard (`ScriptHost::reserved_keys`).
     pub reserved: Signal<Vec<String>>,
+    /// `ScriptHost::keep_passwords`.
+    pub keep_passwords: std::cell::Cell<bool>,
 }
 impl Commands {
     pub fn new(runtime: &Runtime) -> Self {
@@ -149,6 +151,7 @@ impl Commands {
             dropped: RefCell::default(),
             list: runtime.signal(Vec::new()),
             reserved: runtime.signal(Vec::new()),
+            keep_passwords: Default::default(),
         }
     }
     /// A load begins: what it declares replaces what is published.
@@ -176,7 +179,8 @@ impl Commands {
         self.pending_reserved.borrow_mut().truncate(reserved);
     }
     /// The load succeeded: publish what it declared, and again whenever a
-    /// shortcut that follows a state changes.
+    /// shortcut that follows a state changes, or a password field kept to
+    /// its script takes the keyboard while other scripts have shortcuts.
     pub fn publish(self: &Rc<Self>) {
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         let mut dynamic = std::mem::take(&mut *self.pending_keys.borrow_mut());
@@ -209,7 +213,13 @@ impl Commands {
         *self.runners.borrow_mut() = runners;
         // The last load's following, if any, is done with.
         drop(self.following.borrow_mut().take());
-        if declared.keys.is_empty() && declared.hidden.iter().all(|(_, source)| source.is_none()) {
+        let yields = self.keep_passwords.get()
+            && (declared.commands.iter())
+                .any(|(command, script)| script.is_some() && command.key.is_some());
+        if !yields
+            && declared.keys.is_empty()
+            && declared.hidden.iter().all(|(_, source)| source.is_none())
+        {
             // Published once, as declared.
             let hidden: Vec<usize> = declared.hidden.iter().map(|(at, _)| *at).collect();
             let pending = declared
@@ -269,6 +279,16 @@ impl Commands {
         };
         if *self.dropped.borrow() != dropped {
             *self.dropped.borrow_mut() = dropped;
+        }
+        // The root's stay: they are the app's menus.
+        if self.keep_passwords.get()
+            && let Some(typing) = crate::passwords::Passwords::of(&self.runtime).typing()
+        {
+            for (command, _, script) in &mut pending {
+                if script.is_some() && *script != typing {
+                    command.key = None;
+                }
+            }
         }
         let list: Vec<Command> = pending.into_iter().map(|(command, _, _)| command).collect();
         let reserved: Vec<String> = list

@@ -68,7 +68,9 @@ fn controls(lua: &Lua, options: Option<Table>) -> mlua::Result<Table> {
     let Some(ui) = control_window(lua, "ui.controls")? else {
         return Ok(out);
     };
-    let listed = crate::driver::controls_where(&ui, limit, |_, _| true, |_| false);
+    let kept = passwords_of_others(lua, &ui)?;
+    let listed =
+        crate::driver::controls_where(&ui, limit, |_, _| true, |node| kept.contains(&node));
     for (i, control) in listed.into_iter().enumerate() {
         let item = lua.create_table()?;
         item.set("role", control.role)?;
@@ -131,7 +133,17 @@ fn text_of(lua: &Lua, (handle, cap): (f64, Option<f64>)) -> mlua::Result<String>
     let cap = cap
         .filter(|c| c.is_finite() && *c >= 0.)
         .map_or(400, |c| c as usize);
-    Ok(crate::driver::subtree_text_where(&ui, handle as u64, cap, |_| false).unwrap_or_default())
+    let kept = passwords_of_others(lua, &ui)?;
+    Ok(
+        crate::driver::subtree_text_where(&ui, handle as u64, cap, |node| kept.contains(&node))
+            .unwrap_or_default(),
+    )
+}
+/// The password fields in `ui` that aren't the calling script's, where its
+/// host keeps them (`ScriptHost::keep_passwords`).
+fn passwords_of_others(lua: &Lua, ui: &Ui) -> mlua::Result<Vec<zgx::scene::NodeId>> {
+    let script = crate::passwords::who(&crate::node::env(lua)?.vm);
+    Ok(crate::passwords::fields(ui, Some(script)))
 }
 
 /// `ui.find_in_page`: the window's find bar (Command-F, Control-F
@@ -195,9 +207,17 @@ pub(crate) fn install_find(lua: &Lua, ui: &Table) -> mlua::Result<()> {
     find.set(
         "status",
         lua.create_function(|lua, ()| {
-            let status = control_window(lua, "ui.find_in_page.status")?
-                .map(|ui| ui.find_status())
-                .unwrap_or_default();
+            let mut status = zgx::find::FindStatus::default();
+            if let Some(ui) = control_window(lua, "ui.find_in_page.status")? {
+                status = ui.find_status();
+                // How often a query is in a password that shows spells it out.
+                let shows = |node: &zgx::scene::NodeId| {
+                    ui.editor(*node).is_some_and(|editor| !editor.is_secure())
+                };
+                if passwords_of_others(lua, &ui)?.iter().any(shows) {
+                    (status.count, status.current) = (0, None);
+                }
+            }
             let out = lua.create_table()?;
             out.set("open", status.open)?;
             out.set("query", status.query)?;

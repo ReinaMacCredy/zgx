@@ -1805,6 +1805,9 @@ pub(crate) struct InputRare {
     /// `drop_caret = false` (internal): text dragged over a textarea leaves
     /// its caret where it is (`View::drop_caret`).
     pub(crate) no_drop_caret: bool,
+    /// `secure = state` (or a function): a password field throughout, masked
+    /// while it is true.
+    pub(crate) masked: Option<Source>,
 }
 
 /// What a component node's function builds (`Kind::Component`): a
@@ -1916,7 +1919,8 @@ pub(crate) enum Kind {
         line_numbers: bool,
         /// What a code editor adds to a textarea (`highlight`, …).
         code: Option<Rc<CodeProps>>,
-        /// `secure = true`: a password field (masked, never copied).
+        /// `secure`: a password field, masked and never copied (while
+        /// `InputRare::masked` says so, if it is there).
         secure: bool,
         /// `inputmode = "email"` (HTML's): what kind of text it takes, a
         /// hint to touch keyboards and input methods.
@@ -3077,6 +3081,9 @@ pub(crate) struct Env {
 /// (`Entry::identity`), what it adds while the app shows goes under: app
 /// data of its VM, set only for such a script (the root's is its app's).
 pub(crate) struct Identity(pub Rc<str>);
+/// The root script's modules a script beside it may replace
+/// (`Script::overrides`): app data of its VM, set only where there are any.
+pub(crate) struct Overridable(pub Rc<[String]>);
 /// What a script adds to a slot: the slot, who added it (`ui.slot`'s
 /// `from`) and the node.
 pub(crate) type Contribution = (String, Rc<str>, Rc<Node>);
@@ -3116,6 +3123,12 @@ pub(crate) struct HookContribution {
     /// The script line that added it (`app.luau:12`), which an error about
     /// it, found as the interface builds, names.
     pub site: Option<String>,
+}
+impl HookContribution {
+    /// Whether a script added it, not native code.
+    pub(crate) fn is_scripts(&self) -> bool {
+        matches!(self.by, Some(crate::registry::OwnerKey::Script { .. }))
+    }
 }
 /// A contribution's live state: the elements it applies at, mounted now,
 /// and its latest error.
@@ -3738,7 +3751,7 @@ pub(crate) fn module_name(path: &str) -> String {
 /// root script's module replaced by the script's, which runs in place of it
 /// and may require the original as `@app-original/…`.
 #[cold]
-fn module_override(env: &Env, table: &Table) -> mlua::Result<(String, ModuleOverride)> {
+fn module_override(lua: &Lua, env: &Env, table: &Table) -> mlua::Result<(String, ModuleOverride)> {
     let module: String = table.get::<Option<String>>("module")?.ok_or_else(|| {
         mlua::Error::runtime("ui.override: `module` names the root script's module (\"@app/…\")")
     })?;
@@ -3748,6 +3761,19 @@ fn module_override(env: &Env, table: &Table) -> mlua::Result<(String, ModuleOver
              overridden"
         )));
     };
+    let replaced = module_name(rest);
+    let may = env.root
+        || lua.app_data_ref::<Overridable>().is_some_and(|modules| {
+            let mut named = modules.0.iter().filter_map(|m| m.strip_prefix("@app/"));
+            named.any(|module| module_name(module) == replaced)
+        });
+    if !may {
+        return Err(mlua::Error::runtime(format!(
+            "ui.override {{ module = \"{module}\" }}: the host doesn't let the script `{}` \
+             replace it (`Script::overrides`, zgx.json's `overrides`)",
+            env.owner
+        )));
+    }
     let with: String = table
         .get::<Option<String>>("with")?
         .ok_or_else(|| mlua::Error::runtime("ui.override: `with` names the script's module"))?;
@@ -3769,7 +3795,7 @@ fn module_override(env: &Env, table: &Table) -> mlua::Result<(String, ModuleOver
         )));
     }
     Ok((
-        module_name(rest),
+        replaced,
         ModuleOverride {
             with: path,
             dir,
@@ -6791,7 +6817,7 @@ pub(crate) fn install_composition(lua: &Lua, ui: &Table) -> mlua::Result<()> {
         "override",
         lua.create_function(|lua, table: Table| {
             let env = env(lua)?;
-            let replaced = module_override(&env, &table)?;
+            let replaced = module_override(lua, &env, &table)?;
             env.overrides.borrow_mut().push(replaced);
             drop(env);
             crate::reloads::per_load(lua, "ui.override");
@@ -7254,6 +7280,12 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                         value => source(lua, ty, key, value).map(Some),
                     }
                 };
+                let (secure, masked) = match table.get::<mlua::Value>("secure")? {
+                    v if v.is_function() || state_of(&v).is_some() => {
+                        (true, Some(source(lua, Ty::Bool, "secure", v)?))
+                    }
+                    v => (lua.unpack::<Option<bool>>(v)?.unwrap_or(false), None),
+                };
                 let kind = Kind::Input {
                     label,
                     value,
@@ -7266,15 +7298,18 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                         let rare = InputRare {
                             placeholder_color: optional("placeholder_color", Ty::Color)?,
                             spellcheck: optional("spellcheck", Ty::Bool)?,
+                            masked,
                             ..InputRare::default()
                         };
-                        (rare.placeholder_color.is_some() || rare.spellcheck.is_some())
-                            .then(|| Box::new(rare))
+                        (rare.placeholder_color.is_some()
+                            || rare.spellcheck.is_some()
+                            || rare.masked.is_some())
+                        .then(|| Box::new(rare))
                     },
                     select_on_focus: table
                         .get::<Option<bool>>("select_on_focus")?
                         .unwrap_or(false),
-                    secure: table.get::<Option<bool>>("secure")?.unwrap_or(false),
+                    secure,
                     input_mode: match table.get::<Option<String>>("inputmode")?.as_deref() {
                         None | Some("text") => zgx::text_edit::InputMode::Text,
                         Some("decimal") => zgx::text_edit::InputMode::Decimal,

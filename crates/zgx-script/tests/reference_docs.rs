@@ -135,7 +135,9 @@ fn scripts(dir: &Path) -> Vec<Script> {
             let name = path.file_stem()?.to_string_lossy().into_owned();
             if path.is_dir() {
                 let entry = path.join("init.luau");
-                return entry.is_file().then(|| Script::file(name, entry));
+                // The module the overrides' example replaces.
+                let script = |entry| Script::file(name, entry).overrides(["@app/components/card"]);
+                return entry.is_file().then(|| script(entry));
             }
             (path.extension()? == "luau").then(|| Script::file(name, path))
         })

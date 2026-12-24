@@ -1,0 +1,5 @@
+---
+section: added
+---
+- **A host can keep each password field to the script that made it** (zgx-script, zgx-run): `ScriptHost::new(…).keep_passwords(true)`, or `"keep_passwords": true` in zgx.json. For another script no target matches an `input` with `secure` (`ui.contribute`, `ui.filter`, an `anime` selector); while the field has the keyboard, no other script's `on_key` or `on_key_up` around it, `ui.modifiers` or shortcut has its keys (the root script's shortcuts stay); and `ui.text_of`, `ui.find_in_page`'s counts and `zgx inspect`'s tree don't tell its text, shown or not. Off by default: every script is equal, and an app that wants the rule says so. No host could hold it alone, as no action or request says that one script reads what is typed into another's field ([docs/plugins.md](docs/plugins.md#rules-are-the-apps)).
+- **`secure` follows a state or a function** (zgx-script): `ui.input { secure = function() return not shown:get() end }` is a password field throughout, its text shown while it is false, for a "Show password" button. Two inputs swapped lost the caret and undo, and the one that showed was no password field.

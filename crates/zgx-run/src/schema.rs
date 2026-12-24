@@ -158,6 +158,9 @@ fn app_key(key: &str) -> Value {
         "packages" => names_and_paths(
             "Module folders outside the app it may require, by name: { \"kit\": \"../shared/kit\" }.",
         ),
+        "keep_passwords" => {
+            json!({ "type": "boolean", "description": "Keep each password field (an input's `secure`) to the script that made it: no other targets it, hears what is typed into it or reads it." })
+        }
         "modules" => json!({
             "type": "object",
             "propertyNames": { "pattern": "^[A-Za-z0-9_]+$" },
@@ -169,7 +172,7 @@ fn app_key(key: &str) -> Value {
         }
         "scripts" => json!({
             "type": "object",
-            "description": "Scripts the app loads beside its own, by name, each in a VM of its own: a folder (its init.luau) or a file, or { path, limits }.",
+            "description": "Scripts the app loads beside its own, by name, each in a VM of its own: a folder (its init.luau) or a file, or { path, limits, overrides }.",
             "additionalProperties": {
                 "oneOf": [
                     { "type": "string" },
@@ -177,7 +180,12 @@ fn app_key(key: &str) -> Value {
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
-                            "limits": limits_schema(None)
+                            "limits": limits_schema(None),
+                            "overrides": {
+                                "type": "array",
+                                "items": { "type": "string", "pattern": "^@app/" },
+                                "description": "The app's modules it may replace with ui.override; none left out."
+                            }
                         },
                         "required": ["path"],
                         "additionalProperties": false

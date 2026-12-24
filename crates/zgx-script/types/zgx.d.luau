@@ -10309,8 +10309,9 @@ export type InputProps = {
 	-- Focusing it selects all its text (an address bar).
 	select_on_focus: boolean?,
 	-- A password field: its text shows as a bullet per character, and
-	-- copying or cutting it gives nothing.
-	secure: boolean?,
+	-- copying or cutting it gives nothing. A state or a function: a password
+	-- field throughout, its text shown while it is false ("Show password").
+	secure: (boolean | Readable<boolean> | (() -> boolean))?,
 	-- What kind of text it takes (HTML's `inputmode`): a hint to touch
 	-- keyboards and input methods, never a check of what is typed. "none"
 	-- shows no virtual keyboard (a field with its own keypad).

@@ -8,19 +8,26 @@
 //! {
 //!   "limits": { "load_ms": 500, "call_ms": 50 },
 //!   "packages": { "kit": "../shared/kit" },
+//!   "keep_passwords": true,
 //!   "scripts": {
 //!     "focus": "scripts/focus",
-//!     "stamps": { "path": "scripts/stamps", "limits": { "memory_mb": 32, "call_ms": 50 } }
+//!     "stamps": {
+//!       "path": "scripts/stamps",
+//!       "limits": { "memory_mb": 32, "call_ms": 50 },
+//!       "overrides": ["@app/components/task_row"]
+//!     }
 //!   }
 //! }
 //! ```
 //!
 //! Each script is a folder with an `init.luau`, or a file. It runs in a VM of
-//! its own and reaches everything the app's script does. Top-level `limits`
+//! its own and reaches everything the app's script does. It replaces only the
+//! app's modules its `overrides` lists (`ui.override`). Top-level `limits`
 //! configures the app's root VM (and any module overrides it evaluates);
 //! `scripts.<name>.limits` configures that script's VM. Both accept
 //! `memory_mb`, `load_ms`, `call_ms`, `voices` and `count_state`; each left
-//! out has none.
+//! out has none. `keep_passwords` keeps each password field to the script
+//! that made it (`ScriptHost::keep_passwords`).
 use crate::{Limits, Script, ScriptHost};
 use serde_json::{Map, Value};
 use std::{
@@ -32,7 +39,14 @@ use std::{
 /// window's) accepts these. (`plugins` and `expose` are read to say what
 /// replaced them.)
 pub const KEYS: &[&str] = &[
-    "limits", "packages", "scripts", "modules", "version", "plugins", "expose",
+    "limits",
+    "packages",
+    "keep_passwords",
+    "scripts",
+    "modules",
+    "version",
+    "plugins",
+    "expose",
 ];
 
 /// What `zgx.json` says of an app's host (`read`), to give it (`apply`).
@@ -45,6 +59,8 @@ pub struct AppHost {
     pub limits: Option<Limits>,
     /// Module folders outside the app it may require, by name.
     pub packages: Vec<(String, PathBuf)>,
+    /// `ScriptHost::keep_passwords`.
+    pub keep_passwords: bool,
     /// The scripts it loads beside its own, in order.
     scripts: Vec<Script>,
 }
@@ -84,6 +100,11 @@ pub fn from_object(dir: &Path, object: &Map<String, Value>) -> Result<AppHost, S
     if let Some(limits) = object.get("limits") {
         app.limits = Some(read_limits("limits", limits)?);
     }
+    if let Some(keep) = object.get("keep_passwords") {
+        app.keep_passwords = keep
+            .as_bool()
+            .ok_or("`keep_passwords` is not `true` or `false`")?;
+    }
     if let Some(listed) = object.get("packages") {
         let listed = listed
             .as_object()
@@ -106,17 +127,17 @@ pub fn from_object(dir: &Path, object: &Map<String, Value>) -> Result<AppHost, S
         }
     }
     if let Some(scripts) = object.get("scripts") {
-        let scripts = scripts
-            .as_object()
-            .ok_or("`scripts` is not an object of names and paths (or { path, limits })")?;
+        let scripts = scripts.as_object().ok_or(
+            "`scripts` is not an object of names and paths (or { path, limits, overrides })",
+        )?;
         for (name, script) in scripts {
-            let (path, limits) = match script {
-                Value::String(path) => (path.as_str(), Limits::default()),
+            let (path, limits, overrides) = match script {
+                Value::String(path) => (path.as_str(), Limits::default(), Vec::new()),
                 Value::Object(script) => {
                     for key in script.keys() {
-                        if !["path", "limits"].contains(&key.as_str()) {
+                        if !["path", "limits", "overrides"].contains(&key.as_str()) {
                             return Err(format!(
-                                "unknown key `scripts.{name}.{key}` (path or limits)"
+                                "unknown key `scripts.{name}.{key}` (path, limits or overrides)"
                             ));
                         }
                     }
@@ -128,11 +149,15 @@ pub fn from_object(dir: &Path, object: &Map<String, Value>) -> Result<AppHost, S
                         None => Limits::default(),
                         Some(limits) => read_limits(&format!("scripts.{name}.limits"), limits)?,
                     };
-                    (path, limits)
+                    let overrides = match script.get("overrides") {
+                        None => Vec::new(),
+                        Some(modules) => read_overrides(name, modules)?,
+                    };
+                    (path, limits, overrides)
                 }
                 _ => {
                     return Err(format!(
-                        "script `{name}` is not a path, nor {{ path, limits }}"
+                        "script `{name}` is not a path, nor {{ path, limits, overrides }}"
                     ));
                 }
             };
@@ -148,11 +173,28 @@ pub fn from_object(dir: &Path, object: &Map<String, Value>) -> Result<AppHost, S
                     path.display()
                 ));
             }
-            app.scripts
-                .push(Script::file(name.clone(), entry).limits(limits));
+            app.scripts.push(
+                Script::file(name.clone(), entry)
+                    .limits(limits)
+                    .overrides(overrides),
+            );
         }
     }
     Ok(app)
+}
+
+/// `scripts.<name>.overrides`: the app's `@app/…` modules it may replace.
+fn read_overrides(name: &str, modules: &Value) -> Result<Vec<String>, String> {
+    let module = |module: &Value| {
+        let module = module.as_str().filter(|m| m.starts_with("@app/"))?;
+        Some(module.to_owned())
+    };
+    modules
+        .as_array()
+        .and_then(|modules| modules.iter().map(module).collect())
+        .ok_or_else(|| {
+            format!("`scripts.{name}.overrides` is not a list of the app's modules (\"@app/…\")")
+        })
 }
 
 /// `limits` or `scripts.<name>.limits`: `memory_mb`, `load_ms`, `call_ms` and
@@ -261,12 +303,16 @@ impl AppHost {
     pub fn has_scripts(&self) -> bool {
         !self.scripts.is_empty()
     }
-    /// `host` given its root limits (when present in `zgx.json`), its packages
-    /// and its scripts: call it before the host first loads.
+    /// `host` given its root limits (when present in `zgx.json`), its packages,
+    /// whether it keeps password fields and its scripts: call it before the host first loads.
     pub fn apply(&self, host: ScriptHost) -> ScriptHost {
         let host = match self.limits {
             Some(limits) => host.limits(limits),
             None => host,
+        };
+        let host = match self.keep_passwords {
+            true => host.keep_passwords(true),
+            false => host,
         };
         let host = self
             .packages
@@ -283,7 +329,8 @@ impl AppHost {
 mod tests {
     use super::*;
 
-    /// A script is a path, or a path and its limits; `plugins` and `expose`
+    /// A script is a path, or a path, its limits and the app's modules it
+    /// may replace; `plugins` and `expose`
     /// say what replaced them.
     #[test]
     fn scripts_read_with_their_limits() {
@@ -295,10 +342,21 @@ mod tests {
             from_object(&dir, object.as_object().unwrap())
         };
         let app = read(
-            r#"{ "scripts": { "a": ".", "b": { "path": ".", "limits": { "memory_mb": 2, "call_ms": 50, "voices": 3, "count_state": true } } } }"#,
+            r#"{ "keep_passwords": true, "scripts": { "a": ".", "b": { "path": ".", "limits": { "memory_mb": 2, "call_ms": 50, "voices": 3, "count_state": true }, "overrides": ["@app/card"] } } }"#,
         )
         .unwrap();
+        assert!(app.keep_passwords && !read("{}").unwrap().keep_passwords);
+        assert!(read(r#"{ "keep_passwords": 1 }"#).is_err());
         assert_eq!(app.scripts[0].limits, Limits::default());
+        assert!(app.scripts[0].overrides.is_empty());
+        assert_eq!(app.scripts[1].overrides, ["@app/card"]);
+        for not_modules in [r#""@app/card""#, r#"["./card"]"#] {
+            let error = read(&format!(
+                r#"{{ "scripts": {{ "b": {{ "path": ".", "overrides": {not_modules} }} }} }}"#
+            ))
+            .unwrap_err();
+            assert!(error.contains("`scripts.b.overrides`"), "{error}");
+        }
         let limits = app.scripts[1].limits;
         assert_eq!(limits.memory, Some(2 << 20));
         assert_eq!(limits.call, Some(Duration::from_millis(50)));
@@ -403,7 +461,7 @@ mod tests {
             dir.join("zgx.json"),
             r#"{
                 "limits": { "memory_mb": 32, "load_ms": 25, "call_ms": 15, "voices": 4, "count_state": true },
-                "scripts": { "ext": "ext" }
+                "scripts": { "ext": { "path": "ext", "overrides": ["@app/mod"] } }
             }"#,
         )
         .unwrap();

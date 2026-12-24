@@ -168,6 +168,7 @@ mod motion;
 mod node;
 mod opens;
 mod paged;
+mod passwords;
 mod persist;
 mod real_paths;
 mod reloads;
@@ -274,6 +275,8 @@ impl Limits {
 }
 
 pub(crate) type Actions = Rc<RefCell<HashMap<String, Rc<dyn Fn(Value)>>>>;
+/// Which of the host's actions its scripts defined (`ui.actions`).
+pub(crate) type ScriptActions = Rc<RefCell<HashSet<String>>>;
 /// Host functions scripts call for a value now (`ui.call_sync`).
 pub(crate) type Functions = Rc<RefCell<HashMap<String, Rc<dyn Fn(Value) -> Value>>>>;
 
@@ -1547,14 +1550,20 @@ enum Entry {
     File(PathBuf),
     /// From source held in memory.
     Inline { name: String, code: String },
-    /// From a file, named by the host (`set_scripts`).
-    Named { name: String, path: PathBuf },
+    /// From a file, named by the host (`set_scripts`), with the root
+    /// script's modules it may replace (`Script::overrides`).
+    Named {
+        name: String,
+        path: PathBuf,
+        overrides: Rc<[String]>,
+    },
 }
 
 /// A script a host loads beside its root script (`ScriptHost::set_scripts`),
 /// in a VM of its own: reloaded with the others, and its errors its own. It
-/// adds to the interface where it likes (`ui.contribute`, `ui.filter`,
-/// `ui.override`) and reaches everything the root script does.
+/// adds to the interface where it likes (`ui.contribute`, `ui.filter`) and
+/// reaches everything the root script does. It replaces the root script's
+/// modules (`ui.override`) only where its host lets it (`overrides`).
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Script {
@@ -1564,6 +1573,8 @@ pub struct Script {
     pub source: Source,
     /// What it may use (none of them limited unless set).
     pub limits: Limits,
+    /// The root script's modules it may replace (none unless set).
+    pub overrides: Vec<String>,
 }
 /// Where a script's code is.
 #[doc(hidden)]
@@ -1581,6 +1592,7 @@ impl Script {
             name: name.into(),
             source: Source::File(path.into()),
             limits: Limits::default(),
+            overrides: Vec::new(),
         }
     }
     /// A script from source, with no limits.
@@ -1589,17 +1601,29 @@ impl Script {
             name: name.into(),
             source: Source::Code(code.into()),
             limits: Limits::default(),
+            overrides: Vec::new(),
         }
     }
     /// The same, within `limits`.
     pub fn limits(self, limits: Limits) -> Self {
         Self { limits, ..self }
     }
+    /// The same, let to replace these of the root script's modules
+    /// (`"@app/components/card"`) with its own, by `ui.override`. A
+    /// replacement runs in the root script's VM, so it is the root script to
+    /// `ScriptHost::calling_script` and to every rule a host makes of it.
+    pub fn overrides(self, modules: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            overrides: modules.into_iter().map(Into::into).collect(),
+            ..self
+        }
+    }
     fn entry(self) -> (Entry, Limits) {
         let entry = match self.source {
             Source::File(path) => Entry::Named {
                 name: self.name,
                 path,
+                overrides: self.overrides.into(),
             },
             Source::Code(code) => Entry::Inline {
                 name: self.name,
@@ -2420,6 +2444,8 @@ struct Inner {
     /// The collector's goal for a large heap (`ScriptHost::large_heap_goal`),
     /// in percent: none, Luau's own at every size.
     large_heap_goal: Option<u16>,
+    /// `keep_passwords`.
+    keep_passwords: bool,
     stores: RefCell<HashMap<String, Rc<Store>>>,
     shared: Rc<Store>,
     /// Keeps `ui.window.titlebar_area` and `controls` as the window's
@@ -2445,6 +2471,7 @@ struct Inner {
     /// The scripts' catalog of messages (`ui.i18n`), kept across reloads.
     locales: Rc<i18n::Locales>,
     actions: Actions,
+    script_actions: ScriptActions,
     functions: Functions,
     /// Its modules' line highlighters (`ui.highlighter`), by name: freed
     /// with it, once no textarea or script holds one.
@@ -2664,6 +2691,7 @@ impl ScriptHost {
             packages: Vec::new(),
             limits: Limits::default(),
             large_heap_goal: None,
+            keep_passwords: false,
             stores: RefCell::default(),
             elements: elements.clone(),
             engine: {
@@ -2688,6 +2716,7 @@ impl ScriptHost {
             hold: RefCell::default(),
             window_state: RefCell::default(),
             actions: Actions::default(),
+            script_actions: ScriptActions::default(),
             functions: Functions::default(),
             highlighters: Default::default(),
             current: RefCell::default(),
@@ -3240,6 +3269,23 @@ impl ScriptHost {
     pub fn large_heap_goal(self, percent: u16) -> Self {
         self.configure(|inner| inner.large_heap_goal = Some(percent))
     }
+    /// Keeps each password field (an input's `secure`) to the script that
+    /// made it. No other script's target matches it (`ui.filter`,
+    /// `ui.contribute`, an `anime` selector); while it has the keyboard no
+    /// other script's handler, `ui.modifiers` or shortcut has its keys (the
+    /// root script's shortcuts stay: they are the app's menus); and its text
+    /// is in nothing another script, or `zgx inspect`'s tree, reads of the
+    /// window (`zgx inspect state` shows the state it is bound to, as any). Off
+    /// by default: every script reaches every element, and who may do what is
+    /// the app's to say. Native code's owners (`composition`) reach it either
+    /// way.
+    ///
+    /// It keeps a field, not the place it stands in: a script may still put
+    /// its own interface where an element that would have held one was.
+    pub fn keep_passwords(self, keep: bool) -> Self {
+        self.0.commands.keep_passwords.set(keep);
+        self.configure(|inner| inner.keep_passwords = keep)
+    }
     /// Names the application: `ui.persist` saves under its data directory
     /// ([`app_data_dir`]), in `script-state`.
     pub fn app_id(self, id: &str) -> Self {
@@ -3304,6 +3350,7 @@ impl ScriptHost {
             false,
         );
         let at = std::panic::Location::caller();
+        self.0.script_actions.borrow_mut().remove(&name);
         self.0.actions.borrow_mut().insert(
             name,
             Rc::new(move |arg| zgx::callback_site::run(HOST_ACTION, at, || action(arg))),
@@ -3323,6 +3370,7 @@ impl ScriptHost {
             true,
         );
         let at = std::panic::Location::caller();
+        self.0.script_actions.borrow_mut().remove(&name);
         self.0.actions.borrow_mut().insert(
             name,
             Rc::new(move |arg| zgx::callback_site::run(HOST_ACTION, at, || action(arg))),
@@ -4761,8 +4809,13 @@ impl ScriptHost {
             None if index.is_empty() => {}
             _ => {
                 let low = &loaded.lowering;
-                let hooks = (!index.is_empty())
-                    .then(|| Rc::new(lower::Hooks::new(index, loaded._vms.last())));
+                let hooks = (!index.is_empty()).then(|| {
+                    Rc::new(lower::Hooks::new(
+                        index,
+                        loaded._vms.last(),
+                        low.keep_passwords,
+                    ))
+                });
                 let lowering = Rc::new(lower::Lowering {
                     slots: lower::held_slots(slots),
                     hooks,
@@ -4773,6 +4826,7 @@ impl ScriptHost {
                     assets: low.assets.clone(),
                     inspector: low.inspector.clone(),
                     depth: Default::default(),
+                    keep_passwords: low.keep_passwords,
                     #[cfg(feature = "components")]
                     commands: low.commands.clone(),
                 });
@@ -5216,8 +5270,8 @@ impl ScriptHost {
                     registry.register(self.0.id, owner.as_str().into(), contributions, added);
                 }
                 let (slots, index) = registry.snapshot(self.0.id);
-                let hooks =
-                    (!index.is_empty()).then(|| Rc::new(lower::Hooks::new(index, vms.last())));
+                let hooks = (!index.is_empty())
+                    .then(|| Rc::new(lower::Hooks::new(index, vms.last(), self.0.keep_passwords)));
                 (slots, hooks)
             }
         };
@@ -5243,6 +5297,7 @@ impl ScriptHost {
             assets: self.0.assets.clone(),
             inspector: self.0.inspector.clone(),
             depth: Default::default(),
+            keep_passwords: self.0.keep_passwords,
             #[cfg(feature = "components")]
             commands: self.0.commands.clone(),
         });
@@ -5571,6 +5626,11 @@ impl ScriptHost {
             assets: self.0.assets.clone(),
             live: Cell::new(false),
         });
+        if let Entry::Named { overrides, .. } = script
+            && !overrides.is_empty()
+        {
+            lua.set_app_data(node::Overridable(overrides.clone()));
+        }
         // A script beside the root always loads again in full: nothing of it
         // recorded.
         if root && let Some(tracker) = tracking(&self.0) {
@@ -5679,8 +5739,9 @@ impl ScriptHost {
         lazy.ui(&["router"], router::install);
         lazy.ui(&["async", "optimistic"], handlers::install);
         let app_actions = self.0.actions.clone();
+        let script_actions = self.0.script_actions.clone();
         lazy.ui(&["actions"], move |lua, ui| {
-            actions::install(lua, ui, app_actions)
+            actions::install(lua, ui, app_actions, script_actions)
         });
         lazy.ui(
             &["contribute", "filter", "override"],

@@ -680,7 +680,7 @@ Back and forward come from the platform's own input as well: the mouse's back an
 
 ## Plugins and slots
 
-A host loads scripts beside its root script (`ScriptHost::set_scripts`, `scripts_in`, or zgx.json's `scripts`), each in a VM of its own ([plugins](../plugins.md)). Every script is equal: each reaches every host action, shared state and element the root does. One beside the root returns nothing; it adds nodes to the root's slots with `ui.contribute(name, node)`. `ui.slot(name, props)` (deprecated: a named element is a slot already, `ui.column { id = "sidebar" }` taking `ui.contribute { target = "#sidebar", append = node }`, and what else owners do there) is a column holding every contribution to `name`, by script (a file script by its path from the app's folder, one given as code by its name), then in the order each script made them (never load order); `props` style it. Scripts share the `ui.shared` state; each one's `ui.state` is its own.
+A host loads scripts beside its root script (`ScriptHost::set_scripts`, `scripts_in`, or zgx.json's `scripts`), each in a VM of its own ([plugins](../plugins.md)). Every script is equal: each reaches every host action, shared state and element the root does (but another's password field, where the host keeps them: `ScriptHost::keep_passwords`). One beside the root returns nothing; it adds nodes to the root's slots with `ui.contribute(name, node)`. `ui.slot(name, props)` (deprecated: a named element is a slot already, `ui.column { id = "sidebar" }` taking `ui.contribute { target = "#sidebar", append = node }`, and what else owners do there) is a column holding every contribution to `name`, by script (a file script by its path from the app's folder, one given as code by its name), then in the order each script made them (never load order); `props` style it. Scripts share the `ui.shared` state; each one's `ui.state` is its own.
 
 ```lua
 -- file: app.luau
@@ -789,9 +789,10 @@ A script targeting an `id` that is not a declared `hook` reaches the app's inter
 
 ### Module overrides
 
-`ui.override { module = "@app/<path>", with = "<path>" }`, from any script, replaces one of the app's modules: wherever the app requires `@app/<path>`, it gets the script's module instead.
+`ui.override { module = "@app/<path>", with = "<path>" }`, from a script its host lets do it, replaces one of the app's modules: wherever the app requires `@app/<path>`, it gets the script's module instead.
 
 - `module` is one of the app's `@app/…` modules (`@app` is the root script's directory; a relative require is never replaced). `with` is one of the script's own files, a directory as its `init.luau`.
+- The host says which modules a script may replace: `Script::file(…).overrides(["@app/<path>"])`, or `"overrides"` in zgx.json's `scripts`. Another is an error, and the script is left out.
 - The replacement runs in the app's VM as the app's own code. Of several scripts, the last one's wins.
 - The replacement may `require("@app-original/<path>")` for the module it replaces (to wrap it). Its own relative requires reach its script's directory.
 - A `.luaurc` defining an `app` or `app-original` alias is an error: they are zgx's own.

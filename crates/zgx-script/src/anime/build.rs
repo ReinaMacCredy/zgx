@@ -20,6 +20,22 @@ pub(crate) struct Ctx {
     pub script: Option<Rc<dyn super::script::ScriptVm>>,
     pub engine: Rc<Engine>,
 }
+impl Ctx {
+    /// The elements `selector` names, without the password fields another
+    /// script keeps.
+    pub(crate) fn select(&self, selector: &str) -> Vec<Rc<crate::element::Element>> {
+        let mut found = self.engine.elements.select(selector);
+        if let Some(script) = &self.script {
+            let vm = script.vm();
+            found.retain(|element| {
+                !element.node_handle().is_some_and(|handle| {
+                    crate::passwords::elsewhere(&vm.runtime, handle, std::ptr::from_ref(vm).cast())
+                })
+            });
+        }
+        found
+    }
+}
 
 /// Parameters with timeline defaults behind them.
 pub(crate) struct Params<'a> {
@@ -904,13 +920,7 @@ pub(crate) fn stagger(v: &P, params: &Tbl) -> Result<Stagger, String> {
 pub(crate) fn targets(ctx: &Ctx, targets: &Targets) -> Result<Vec<Target>, String> {
     match targets {
         Targets::Lua(v) => v.resolve(ctx),
-        Targets::Selectors(s) => Ok(ctx
-            .engine
-            .elements
-            .select(s)
-            .into_iter()
-            .map(Target::Element)
-            .collect()),
+        Targets::Selectors(s) => Ok(ctx.select(s).into_iter().map(Target::Element).collect()),
         #[cfg(feature = "native")]
         Targets::Nums(nums) => Ok(nums.targets()),
     }

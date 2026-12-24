@@ -33,6 +33,8 @@ mod host_registration;
 mod io;
 #[path = "../json_data.rs"]
 mod json_data;
+#[path = "../kept_passwords.rs"]
+mod kept_passwords;
 #[path = "../large_data.rs"]
 mod large_data;
 #[path = "../load_font.rs"]

@@ -318,6 +318,10 @@
     "height": {
       "$ref": "#/$defs/height"
     },
+    "keep_passwords": {
+      "description": "Keep each password field (an input's `secure`) to the script that made it: no other targets it, hears what is typed into it or reads it.",
+      "type": "boolean"
+    },
     "level": {
       "$ref": "#/$defs/level"
     },
@@ -432,6 +436,14 @@
                 },
                 "type": "object"
               },
+              "overrides": {
+                "description": "The app's modules it may replace with ui.override; none left out.",
+                "items": {
+                  "pattern": "^@app/",
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "path": {
                 "type": "string"
               }
@@ -443,7 +455,7 @@
           }
         ]
       },
-      "description": "Scripts the app loads beside its own, by name, each in a VM of its own: a folder (its init.luau) or a file, or { path, limits }.",
+      "description": "Scripts the app loads beside its own, by name, each in a VM of its own: a folder (its init.luau) or a file, or { path, limits, overrides }.",
       "type": "object"
     },
     "shadow": {

@@ -1455,3 +1455,45 @@ return ui.text { id = "said", "{said}" }
     );
     assert_eq!(h.error(), None);
 }
+
+/// A script beside the root can't define an action its host registers, before
+/// or after: what the app calls stays the host's. The root script can.
+#[test]
+fn a_script_beside_the_root_cant_take_the_hosts_actions() {
+    let heard: std::rc::Rc<std::cell::RefCell<Vec<&str>>> = Default::default();
+    let log = heard.clone();
+    let mut h = Harness::new(move |runtime| {
+        let host = ScriptHost::inline(
+            runtime,
+            "app",
+            r#"ui.actions { mine = function() ui.invoke("said") end }
+            return ui.column {
+                ui.button { id = "stop", w = 40, h = 20, "s", on_click = ui.action("stop") },
+                ui.button { id = "mine", w = 40, h = 20, "m", on_click = ui.action("mine") },
+                ui.button { id = "theirs", w = 40, h = 20, "t", on_click = ui.action("theirs") },
+            }"#,
+        );
+        for name in ["stop", "mine", "said"] {
+            let log = log.clone();
+            host.action(name, move |_| log.borrow_mut().push(name));
+        }
+        host.set_scripts(vec![
+            Script::code("taker", "ui.actions { stop = function() end }"),
+            Script::code(
+                "other",
+                r#"ui.actions { theirs = function() ui.invoke("said") end }"#,
+            ),
+        ]);
+        host
+    });
+    let error = h.error().unwrap_or_default();
+    assert!(error.contains("`stop` is the host's own action"), "{error}");
+    // Loaded again, a script defines its own again.
+    h.host.reload().unwrap();
+    h.ui.prepare_frame();
+    for id in ["stop", "mine", "theirs"] {
+        h.click(id);
+        h.settle();
+    }
+    assert_eq!(*heard.borrow(), ["stop", "said", "said"]);
+}

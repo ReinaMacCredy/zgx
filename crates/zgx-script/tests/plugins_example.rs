@@ -98,7 +98,8 @@ fn a_script_reaches_every_element_state_and_action() {
         let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/plugins");
         host.set_scripts(vec![
             Script::file("focus", plugins.join("focus/init.luau")),
-            Script::file("stamps", plugins.join("stamps/init.luau")),
+            Script::file("stamps", plugins.join("stamps/init.luau"))
+                .overrides(["@app/components/task_row"]),
             Script::code(
                 "extra",
                 r##"
