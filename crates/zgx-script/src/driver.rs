@@ -274,7 +274,33 @@ pub fn own_text(scene: &Scene, node: NodeId) -> Option<String> {
 /// the node is gone.
 #[doc(hidden)]
 pub fn subtree_text(ui: &Ui, handle: u64, cap: usize) -> Option<String> {
-    subtree_text_where(ui, handle, cap, |_| false)
+    let kept = Kept::of(ui);
+    subtree_text_where(ui, handle, cap, |node| kept.0.contains(&node))
+}
+/// The password fields of a window kept to their scripts
+/// (`ScriptHost::keep_passwords`), which read as masked ones do while they
+/// show too.
+struct Kept(Vec<NodeId>);
+impl Kept {
+    fn of(ui: &Ui) -> Self {
+        Kept(crate::passwords::fields(ui, None))
+    }
+    /// `text`, read at `node`: a field, or in one.
+    fn told(&self, scene: &Scene, node: NodeId, text: String) -> String {
+        let mut within = std::iter::once(node).chain(scene.ancestors(node));
+        match !self.0.is_empty() && within.any(|node| self.0.contains(&node)) {
+            true => "\u{2022}".repeat(text.chars().count()),
+            false => text,
+        }
+    }
+    fn own_text(&self, scene: &Scene, node: NodeId) -> Option<String> {
+        own_text(scene, node).map(|text| self.told(scene, node, text))
+    }
+}
+/// `first_text`, as the window's own reading tells it (`Kept`).
+pub(crate) fn first_text_told(ui: &Ui, node: NodeId) -> Option<String> {
+    let (scene, kept) = (ui.scene.borrow(), Kept::of(ui));
+    first_text_where(&scene, node, |_| false, |node| kept.own_text(&scene, node))
 }
 /// `subtree_text`, without what `foreign` says isn't to be read.
 pub(crate) fn subtree_text_where(
@@ -313,20 +339,21 @@ pub(crate) fn subtree_text_where(
 }
 /// The first text inside `node` (itself included), depth first.
 pub fn first_text(scene: &Scene, node: NodeId) -> Option<String> {
-    first_text_where(scene, node, |_| false)
+    first_text_where(scene, node, |_| false, |node| own_text(scene, node))
 }
 /// `first_text`, without what `foreign` says isn't to be read.
 fn first_text_where(
     scene: &Scene,
     node: NodeId,
     foreign: impl Fn(NodeId) -> bool,
+    own_text: impl Fn(NodeId) -> Option<String>,
 ) -> Option<String> {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
         if foreign(n) {
             continue;
         }
-        if let Some(text) = own_text(scene, n) {
+        if let Some(text) = own_text(n) {
             return Some(text);
         }
         stack.extend(scene.children(n).iter().rev());
@@ -348,7 +375,7 @@ pub fn first_value(ui: &Ui, node: NodeId) -> Option<String> {
             .filter(|s| s.role != Role::Label)
             .and_then(|s| s.value.clone())
         {
-            return Some(value);
+            return Some(Kept::of(ui).told(&scene, n, value));
         }
         stack.extend(scene.children(n).iter().rev());
     }
@@ -431,7 +458,7 @@ pub(crate) fn describe(ui: &Ui, node: NodeId) -> String {
         if !s.label.is_empty() {
             let _ = write!(out, " {:?}", clip(&s.label, 40));
         }
-    } else if let Some(text) = own_text(&scene, node) {
+    } else if let Some(text) = Kept::of(ui).own_text(&scene, node) {
         let _ = write!(out, " {:?}", clip(&text, 40));
     }
     let b = scene.bounds(node);
@@ -456,6 +483,7 @@ pub fn find_all(ui: &Ui, handle: &ViewHandle, target: &Target) -> Result<Vec<Nod
     let scene = ui.scene.borrow();
     let semantics = ui.semantics.borrow();
     let logical = Logical::new(ui, &scene);
+    let kept = Kept::of(ui);
     let mut scopes = vec![handle.node()];
     for (i, part) in target.0.iter().enumerate() {
         let mut found: Vec<NodeId> = Vec::new();
@@ -501,14 +529,16 @@ pub fn find_all(ui: &Ui, handle: &ViewHandle, target: &Target) -> Result<Vec<Nod
                 }
                 if let Some(text) = &part.text {
                     let labelled = semantics.get(node).is_some_and(|s| &s.label == text);
-                    let reads = own_text(&scene, node).is_some_and(|t| &t == text);
+                    let reads = kept.own_text(&scene, node).is_some_and(|t| &t == text);
                     if !labelled && !reads {
                         continue;
                     }
                 }
                 if let Some(part) = &part.holding {
                     let labelled = semantics.get(node).is_some_and(|s| s.label.contains(part));
-                    let reads = own_text(&scene, node).is_some_and(|t| t.contains(part));
+                    let reads = kept
+                        .own_text(&scene, node)
+                        .is_some_and(|t| t.contains(part));
                     if !labelled && !reads {
                         continue;
                     }
@@ -1030,6 +1060,7 @@ pub fn tree_lines(
     let logical = Logical::new(ui, &scene);
     let root = from.unwrap_or_else(|| handle.node());
     let ids: std::collections::HashMap<NodeId, String> = handle.ids().into_iter().collect();
+    let kept = Kept::of(ui);
     let mut lines = Vec::new();
     let mut hidden = 0;
     let mut stack = vec![(root, 0_usize)];
@@ -1041,7 +1072,7 @@ pub fn tree_lines(
         let label = s
             .map(|s| s.label.as_str().to_owned())
             .filter(|l| !l.is_empty());
-        let text = label.or_else(|| own_text(&scene, node));
+        let text = label.or_else(|| kept.own_text(&scene, node));
         let id = ids.get(&node).cloned();
         let shown = options.all || id.is_some() || role.is_some() || text.is_some();
         let next = if shown { depth + 1 } else { depth };
@@ -1057,7 +1088,8 @@ pub fn tree_lines(
                         // A text's value is its text again.
                         value: s
                             .filter(|s| s.role != Role::Label)
-                            .and_then(|s| s.value.clone()),
+                            .and_then(|s| s.value.clone())
+                            .map(|value| kept.told(&scene, node, value)),
                         bounds: scene.bounds(node),
                         focused: focused == Some(node),
                         disabled: s.is_some_and(|s| s.disabled),
@@ -1231,9 +1263,17 @@ pub fn node(
 ) -> Vec<(String, String)> {
     let scene = ui.scene.borrow();
     let semantics = ui.semantics.borrow();
+    let kept = Kept::of(ui);
+    let kind = match (scene.kind(node), kept.own_text(&scene, node)) {
+        // A password's, as it is told anywhere else.
+        (NodeKind::Text { text, .. }, Some(told)) if **text != *told => {
+            format!("text {:?}", clip(&told, 32))
+        }
+        _ => zgx::inspect::kind_name(&scene, node),
+    };
     let mut out = vec![
         ("node".to_string(), format!("@{}", number(node))),
-        ("kind".to_string(), zgx::inspect::kind_name(&scene, node)),
+        ("kind".to_string(), kind),
     ];
     if let Some(label) = inspector.and_then(|i| i.label_of(node)) {
         out.push(("made".into(), label.name.to_string()));
@@ -1247,7 +1287,8 @@ pub fn node(
             out.push(("name".into(), s.label.as_str().to_owned()));
         }
         if let Some(value) = &s.value {
-            out.push(("value".into(), clip(value, 200)));
+            let told = kept.told(&scene, node, value.clone());
+            out.push(("value".into(), clip(&told, 200)));
             // A paragraph with controls inline in it (a citation): what a
             // reader hears, which the value alone doesn't say.
             let controls = semantics.inline_controls(node);
@@ -1306,7 +1347,7 @@ pub fn node(
         out.push(("hit box".into(), rect(at)));
     }
     // Its own text, else the first inside (a text's box).
-    if let Some(text) = first_text(&scene, node) {
+    if let Some(text) = first_text_told(ui, node) {
         out.push(("text".into(), clip(&text, 400)));
     }
     out.push(("children".into(), scene.children(node).len().to_string()));
@@ -1467,7 +1508,7 @@ pub(crate) fn controls_where(
         };
         let name = Some(s.label.as_str().to_owned())
             .filter(|label| !label.is_empty())
-            .or_else(|| first_text_where(&scene, node, &foreign))
+            .or_else(|| first_text_where(&scene, node, &foreign, |node| own_text(&scene, node)))
             .unwrap_or_default();
         out.push(Control {
             role,

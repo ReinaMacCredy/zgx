@@ -227,6 +227,12 @@ fn props_filtered(element: View, entries: &Entries, own: Own) -> View {
     // and one none of whose handlers is filtered runs at once.
     let here: Rc<std::cell::RefCell<Here>> = Rc::new(std::cell::RefCell::new((0, Rc::from([]))));
     let mut watching: Option<zgx::reactive::Effect> = None;
+    // The window it is in, once mounted: whose nodes an event's target names.
+    let window: Rc<std::cell::OnceCell<zgx::compose::NodeHandle>> = Rc::default();
+    let mounted = window.clone();
+    let element = element.on_mount(move |handle| {
+        let _ = mounted.set(handle);
+    });
     let element = element.filter_events(move |cx, run| {
         let names = heard.names(cx);
         if names.is_empty() {
@@ -249,6 +255,10 @@ fn props_filtered(element: View, entries: &Entries, own: Own) -> View {
             }
             here.1.clone()
         };
+        let _typed = runtime.upgrade().and_then(|runtime| {
+            let scene = || window.get().and_then(|handle| handle.scene());
+            crate::passwords::Typed::of(cx, &runtime, scene)
+        });
         let args = vec![event_value(cx)];
         if !gated {
             if handled(&entries, names, args) {

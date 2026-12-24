@@ -158,6 +158,9 @@ fn app_key(key: &str) -> Value {
         "packages" => names_and_paths(
             "Module folders outside the app it may require, by name: { \"kit\": \"../shared/kit\" }.",
         ),
+        "keep_passwords" => {
+            json!({ "type": "boolean", "description": "Keep each password field (an input's `secure`) to the script that made it: no other targets it, hears what is typed into it or reads it." })
+        }
         "modules" => json!({
             "type": "object",
             "propertyNames": { "pattern": "^[A-Za-z0-9_]+$" },

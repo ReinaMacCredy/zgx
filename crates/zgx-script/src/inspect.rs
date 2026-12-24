@@ -2507,7 +2507,7 @@ impl Session {
                     None => true,
                     // What it says, or what a field in it holds.
                     Some(text) => {
-                        let shown = driver::first_text(&ui.scene.borrow(), *node);
+                        let shown = driver::first_text_told(&ui, *node);
                         shown.is_some_and(|t| t.contains(text.as_str()))
                             || driver::first_value(&ui, *node)
                                 .is_some_and(|v| v.contains(text.as_str()))
@@ -2531,7 +2531,7 @@ impl Session {
             if Instant::now() >= deadline {
                 let why = match found {
                     Ok(node) => {
-                        let shown = driver::first_text(&ui.scene.borrow(), node);
+                        let shown = driver::first_text_told(&ui, node);
                         match driver::first_value(&ui, node) {
                             Some(value) => format!(
                                 "still there: {}, holding {value:?}",

@@ -99,7 +99,7 @@ fn collect(
     match v {
         mlua::Value::Nil => {}
         mlua::Value::String(s) => {
-            for e in ctx.engine.elements.select(&s.to_string_lossy()) {
+            for e in ctx.select(&s.to_string_lossy()) {
                 push(Target::Element(e));
             }
         }

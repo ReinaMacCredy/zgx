@@ -8,6 +8,7 @@
 //! {
 //!   "limits": { "load_ms": 500, "call_ms": 50 },
 //!   "packages": { "kit": "../shared/kit" },
+//!   "keep_passwords": true,
 //!   "scripts": {
 //!     "focus": "scripts/focus",
 //!     "stamps": {
@@ -25,7 +26,8 @@
 //! configures the app's root VM (and any module overrides it evaluates);
 //! `scripts.<name>.limits` configures that script's VM. Both accept
 //! `memory_mb`, `load_ms`, `call_ms`, `voices` and `count_state`; each left
-//! out has none.
+//! out has none. `keep_passwords` keeps each password field to the script
+//! that made it (`ScriptHost::keep_passwords`).
 use crate::{Limits, Script, ScriptHost};
 use serde_json::{Map, Value};
 use std::{
@@ -37,7 +39,14 @@ use std::{
 /// window's) accepts these. (`plugins` and `expose` are read to say what
 /// replaced them.)
 pub const KEYS: &[&str] = &[
-    "limits", "packages", "scripts", "modules", "version", "plugins", "expose",
+    "limits",
+    "packages",
+    "keep_passwords",
+    "scripts",
+    "modules",
+    "version",
+    "plugins",
+    "expose",
 ];
 
 /// What `zgx.json` says of an app's host (`read`), to give it (`apply`).
@@ -50,6 +59,8 @@ pub struct AppHost {
     pub limits: Option<Limits>,
     /// Module folders outside the app it may require, by name.
     pub packages: Vec<(String, PathBuf)>,
+    /// `ScriptHost::keep_passwords`.
+    pub keep_passwords: bool,
     /// The scripts it loads beside its own, in order.
     scripts: Vec<Script>,
 }
@@ -88,6 +99,11 @@ pub fn from_object(dir: &Path, object: &Map<String, Value>) -> Result<AppHost, S
     let mut app = AppHost::default();
     if let Some(limits) = object.get("limits") {
         app.limits = Some(read_limits("limits", limits)?);
+    }
+    if let Some(keep) = object.get("keep_passwords") {
+        app.keep_passwords = keep
+            .as_bool()
+            .ok_or("`keep_passwords` is not `true` or `false`")?;
     }
     if let Some(listed) = object.get("packages") {
         let listed = listed
@@ -287,12 +303,16 @@ impl AppHost {
     pub fn has_scripts(&self) -> bool {
         !self.scripts.is_empty()
     }
-    /// `host` given its root limits (when present in `zgx.json`), its packages
-    /// and its scripts: call it before the host first loads.
+    /// `host` given its root limits (when present in `zgx.json`), its packages,
+    /// whether it keeps password fields and its scripts: call it before the host first loads.
     pub fn apply(&self, host: ScriptHost) -> ScriptHost {
         let host = match self.limits {
             Some(limits) => host.limits(limits),
             None => host,
+        };
+        let host = match self.keep_passwords {
+            true => host.keep_passwords(true),
+            false => host,
         };
         let host = self
             .packages
@@ -322,9 +342,11 @@ mod tests {
             from_object(&dir, object.as_object().unwrap())
         };
         let app = read(
-            r#"{ "scripts": { "a": ".", "b": { "path": ".", "limits": { "memory_mb": 2, "call_ms": 50, "voices": 3, "count_state": true }, "overrides": ["@app/card"] } } }"#,
+            r#"{ "keep_passwords": true, "scripts": { "a": ".", "b": { "path": ".", "limits": { "memory_mb": 2, "call_ms": 50, "voices": 3, "count_state": true }, "overrides": ["@app/card"] } } }"#,
         )
         .unwrap();
+        assert!(app.keep_passwords && !read("{}").unwrap().keep_passwords);
+        assert!(read(r#"{ "keep_passwords": 1 }"#).is_err());
         assert_eq!(app.scripts[0].limits, Limits::default());
         assert!(app.scripts[0].overrides.is_empty());
         assert_eq!(app.scripts[1].overrides, ["@app/card"]);

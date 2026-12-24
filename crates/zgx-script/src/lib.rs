@@ -168,6 +168,7 @@ mod motion;
 mod node;
 mod opens;
 mod paged;
+mod passwords;
 mod persist;
 mod real_paths;
 mod reloads;
@@ -2443,6 +2444,8 @@ struct Inner {
     /// The collector's goal for a large heap (`ScriptHost::large_heap_goal`),
     /// in percent: none, Luau's own at every size.
     large_heap_goal: Option<u16>,
+    /// `keep_passwords`.
+    keep_passwords: bool,
     stores: RefCell<HashMap<String, Rc<Store>>>,
     shared: Rc<Store>,
     /// Keeps `ui.window.titlebar_area` and `controls` as the window's
@@ -2688,6 +2691,7 @@ impl ScriptHost {
             packages: Vec::new(),
             limits: Limits::default(),
             large_heap_goal: None,
+            keep_passwords: false,
             stores: RefCell::default(),
             elements: elements.clone(),
             engine: {
@@ -3264,6 +3268,23 @@ impl ScriptHost {
     /// and the goal changes as that call ends.
     pub fn large_heap_goal(self, percent: u16) -> Self {
         self.configure(|inner| inner.large_heap_goal = Some(percent))
+    }
+    /// Keeps each password field (an input's `secure`) to the script that
+    /// made it. No other script's target matches it (`ui.filter`,
+    /// `ui.contribute`, an `anime` selector); while it has the keyboard no
+    /// other script's handler, `ui.modifiers` or shortcut has its keys (the
+    /// root script's shortcuts stay: they are the app's menus); and its text
+    /// is in nothing another script, or `zgx inspect`'s tree, reads of the
+    /// window (`zgx inspect state` shows the state it is bound to, as any). Off
+    /// by default: every script reaches every element, and who may do what is
+    /// the app's to say. Native code's owners (`composition`) reach it either
+    /// way.
+    ///
+    /// It keeps a field, not the place it stands in: a script may still put
+    /// its own interface where an element that would have held one was.
+    pub fn keep_passwords(self, keep: bool) -> Self {
+        self.0.commands.keep_passwords.set(keep);
+        self.configure(|inner| inner.keep_passwords = keep)
     }
     /// Names the application: `ui.persist` saves under its data directory
     /// ([`app_data_dir`]), in `script-state`.
@@ -4788,8 +4809,13 @@ impl ScriptHost {
             None if index.is_empty() => {}
             _ => {
                 let low = &loaded.lowering;
-                let hooks = (!index.is_empty())
-                    .then(|| Rc::new(lower::Hooks::new(index, loaded._vms.last())));
+                let hooks = (!index.is_empty()).then(|| {
+                    Rc::new(lower::Hooks::new(
+                        index,
+                        loaded._vms.last(),
+                        low.keep_passwords,
+                    ))
+                });
                 let lowering = Rc::new(lower::Lowering {
                     slots: lower::held_slots(slots),
                     hooks,
@@ -4800,6 +4826,7 @@ impl ScriptHost {
                     assets: low.assets.clone(),
                     inspector: low.inspector.clone(),
                     depth: Default::default(),
+                    keep_passwords: low.keep_passwords,
                     #[cfg(feature = "components")]
                     commands: low.commands.clone(),
                 });
@@ -5243,8 +5270,8 @@ impl ScriptHost {
                     registry.register(self.0.id, owner.as_str().into(), contributions, added);
                 }
                 let (slots, index) = registry.snapshot(self.0.id);
-                let hooks =
-                    (!index.is_empty()).then(|| Rc::new(lower::Hooks::new(index, vms.last())));
+                let hooks = (!index.is_empty())
+                    .then(|| Rc::new(lower::Hooks::new(index, vms.last(), self.0.keep_passwords)));
                 (slots, hooks)
             }
         };
@@ -5270,6 +5297,7 @@ impl ScriptHost {
             assets: self.0.assets.clone(),
             inspector: self.0.inspector.clone(),
             depth: Default::default(),
+            keep_passwords: self.0.keep_passwords,
             #[cfg(feature = "components")]
             commands: self.0.commands.clone(),
         });

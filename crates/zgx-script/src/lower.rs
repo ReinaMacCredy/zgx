@@ -528,6 +528,8 @@ pub(crate) struct Hooks {
     /// Whether any wrapped an element as the interface was built: then each
     /// mount point's element moves between its wraps (`wrapped_element`).
     wraps_built: bool,
+    /// `ScriptHost::keep_passwords`.
+    keep_passwords: bool,
     /// What each mount point follows: one signal per id (`#id`) and per
     /// hook (`hook:name`) targets name, and one for the rest (`""`), made
     /// as a mount point first reads it and bumped as what targets it
@@ -599,11 +601,12 @@ pub(crate) fn signal_key(target: &crate::driver::Static) -> String {
     }
 }
 impl Hooks {
-    pub(crate) fn new(index: Index, app: Option<&Rc<Vm>>) -> Self {
+    pub(crate) fn new(index: Index, app: Option<&Rc<Vm>>, keep_passwords: bool) -> Self {
         Hooks {
             loose_built: !index.loose.is_empty(),
             inner_built: index.inner,
             wraps_built: index.wraps,
+            keep_passwords,
             index: std::cell::RefCell::new(Rc::new(index)),
             mounted: Default::default(),
             app: app.map(Rc::downgrade).unwrap_or_default(),
@@ -719,7 +722,8 @@ impl Hooks {
     /// What is added at `node`, on the path `applied`, in the registry's
     /// order: at any owner's element, but no hook at its own owner's, nor
     /// inside what it made (`Applied::lets`: a replacement matching its
-    /// own target would replace itself without end).
+    /// own target would replace itself without end), nor another script's
+    /// at a password field kept to its own.
     /// `by_name`: whether its name may match (not the text that names its
     /// parent, the button and its label being one thing).
     fn at(
@@ -743,11 +747,13 @@ impl Hooks {
         }
         found.extend_from_slice(&index.loose);
         found.sort_unstable();
+        let kept = self.keep_passwords && matches!(node.kind, Kind::Input { secure: true, .. });
         found
             .into_iter()
             .map(|at| &index.all[at])
             .filter(|hook| {
-                (by_name || hook.target.text.is_none())
+                !(kept && hook.is_scripts() && !std::rc::Weak::ptr_eq(&hook.vm, &node.owner))
+                    && (by_name || hook.target.text.is_none())
                     && targets(&hook.target, node)
                     && applied.is_none_or(|applied| applied.lets(hook))
             })
@@ -1526,6 +1532,9 @@ pub(crate) fn handled_by(
     let (crate::node::FilterFn::Lua(f), Some(vm)) = (f, hook.vm.upgrade()) else {
         return original(args);
     };
+    if crate::passwords::kept_from(&hook.vm) {
+        return original(args);
+    }
     let run = || -> mlua::Result<Value> {
         let original = vm
             .lua
@@ -1966,6 +1975,9 @@ fn filtered_handler(
                         one => call_original(vec![one]),
                     }
                 }
+                crate::node::FilterFn::Lua(_) if crate::passwords::kept_from(&filterer) => {
+                    call_raw(args)
+                }
                 crate::node::FilterFn::Lua(f) => match (filterer.upgrade(), &original_fn) {
                     (Some(vm), Some(original_fn)) => {
                         let mut given = Vec::with_capacity(args.len());
@@ -2083,6 +2095,8 @@ pub(crate) struct Lowering {
     pub inspector: Rc<std::cell::RefCell<Option<zgx::inspect::Inspector>>>,
     /// How deep the lowering running now is (`zgx::deep`).
     pub depth: std::cell::Cell<u32>,
+    /// `ScriptHost::keep_passwords`.
+    pub keep_passwords: bool,
     /// The app's commands, for a command palette listing them.
     #[cfg(feature = "components")]
     pub commands: Rc<crate::command::Commands>,
@@ -2101,6 +2115,7 @@ impl Lowering {
             assets: self.assets.clone(),
             inspector: self.inspector.clone(),
             depth: std::cell::Cell::new(self.depth.get()),
+            keep_passwords: self.keep_passwords,
             #[cfg(feature = "components")]
             commands: self.commands.clone(),
         })
@@ -4263,7 +4278,7 @@ fn kind_view(
                 view = view.input_mode(*input_mode);
             }
             if *secure {
-                view = view.secure(true);
+                view = password(view.secure(true), rare.as_deref(), vm, low);
             }
             match spellcheck {
                 None | Some(Source::Lit(Lit::Bool(false))) => {}
@@ -7072,6 +7087,12 @@ fn with_events(
         // A child's events reach this node going down and coming back up:
         // the handlers hear them once, as they bubble.
         if event.phase == EventPhase::Capture {
+            return;
+        }
+        let typed = crate::passwords::Typed::of(event, &vm.runtime, || {
+            handle.get().and_then(|h| h.scene())
+        });
+        if typed.as_ref().is_some_and(|typed| typed.elsewhere(&vm)) {
             return;
         }
         match &event.event {
@@ -12152,6 +12173,34 @@ fn cached_hex_matches_every_parsed_value_in_a_sequence() {
     assert_eq!(crate::node::parse_color("#\u{fffd}12"), None);
 }
 
+/// `view`, a password input's: masked while `secure` says so, where it
+/// follows a state, and its script's own where the host keeps them.
+#[cold]
+#[inline(never)]
+fn password(
+    mut view: View,
+    rare: Option<&crate::node::InputRare>,
+    vm: &Rc<Vm>,
+    low: &Lowering,
+) -> View {
+    if let Some(masked) = rare.and_then(|rare| rare.masked.as_ref()) {
+        let (masked, vm) = (resolve_owned(masked), vm.clone());
+        view = view.on_mount(move |handle| {
+            let Some(editor) = handle.editor() else {
+                return;
+            };
+            let runtime = vm.runtime.clone();
+            handle.retain(runtime.effect_now(move || {
+                let shown = resolve(&masked, Ty::Bool, None, &vm) == Some(Lit::Bool(false));
+                editor.set_secure(!shown);
+            }));
+        });
+    }
+    match low.keep_passwords {
+        true => crate::passwords::kept(view, vm),
+        false => view,
+    }
+}
 /// An input's `active_descendant`: the id it names, followed.
 #[inline(never)]
 /// `on_paste`: handed `{ text, files }`, a truthy return takes the paste.

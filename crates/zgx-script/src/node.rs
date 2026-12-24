@@ -1801,6 +1801,9 @@ pub(crate) struct InputRare {
     /// `drop_caret = false` (internal): text dragged over a textarea leaves
     /// its caret where it is (`View::drop_caret`).
     pub(crate) no_drop_caret: bool,
+    /// `secure = state` (or a function): a password field throughout, masked
+    /// while it is true.
+    pub(crate) masked: Option<Source>,
 }
 
 /// What a component node's function builds (`Kind::Component`): a
@@ -1912,7 +1915,8 @@ pub(crate) enum Kind {
         line_numbers: bool,
         /// What a code editor adds to a textarea (`highlight`, …).
         code: Option<Rc<CodeProps>>,
-        /// `secure = true`: a password field (masked, never copied).
+        /// `secure`: a password field, masked and never copied (while
+        /// `InputRare::masked` says so, if it is there).
         secure: bool,
         /// `inputmode = "email"` (HTML's): what kind of text it takes, a
         /// hint to touch keyboards and input methods.
@@ -3115,6 +3119,12 @@ pub(crate) struct HookContribution {
     /// The script line that added it (`app.luau:12`), which an error about
     /// it, found as the interface builds, names.
     pub site: Option<String>,
+}
+impl HookContribution {
+    /// Whether a script added it, not native code.
+    pub(crate) fn is_scripts(&self) -> bool {
+        matches!(self.by, Some(crate::registry::OwnerKey::Script { .. }))
+    }
 }
 /// A contribution's live state: the elements it applies at, mounted now,
 /// and its latest error.
@@ -7266,6 +7276,12 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                         value => source(lua, ty, key, value).map(Some),
                     }
                 };
+                let (secure, masked) = match table.get::<mlua::Value>("secure")? {
+                    v if v.is_function() || state_of(&v).is_some() => {
+                        (true, Some(source(lua, Ty::Bool, "secure", v)?))
+                    }
+                    v => (lua.unpack::<Option<bool>>(v)?.unwrap_or(false), None),
+                };
                 let kind = Kind::Input {
                     label,
                     value,
@@ -7278,15 +7294,18 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
                         let rare = InputRare {
                             placeholder_color: optional("placeholder_color", Ty::Color)?,
                             spellcheck: optional("spellcheck", Ty::Bool)?,
+                            masked,
                             ..InputRare::default()
                         };
-                        (rare.placeholder_color.is_some() || rare.spellcheck.is_some())
-                            .then(|| Box::new(rare))
+                        (rare.placeholder_color.is_some()
+                            || rare.spellcheck.is_some()
+                            || rare.masked.is_some())
+                        .then(|| Box::new(rare))
                     },
                     select_on_focus: table
                         .get::<Option<bool>>("select_on_focus")?
                         .unwrap_or(false),
-                    secure: table.get::<Option<bool>>("secure")?.unwrap_or(false),
+                    secure,
                     input_mode: match table.get::<Option<String>>("inputmode")?.as_deref() {
                         None | Some("text") => zgx::text_edit::InputMode::Text,
                         Some("decimal") => zgx::text_edit::InputMode::Decimal,
