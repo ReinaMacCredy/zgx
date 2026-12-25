@@ -17,26 +17,36 @@ pub(crate) fn shrink(
         return (width, height, straight_rgba(bytes, width, height, stride));
     }
     let (w, h) = ((width / factor).max(1), (height / factor).max(1));
-    let mut out = vec![0u8; w * h * 4];
+    let mut out = Vec::with_capacity(w * h * 4);
+    // Rows are summed column by column first, many bytes at a time, then each
+    // cell's columns: a window's picture is taken within a frame.
+    let mut columns = vec![0u16; w * factor * 4];
+    let mut sums = vec![[0u32; 4]; w];
     for y in 0..h {
-        for x in 0..w {
-            let mut sum = [0u32; 4];
-            let mut count = 0;
-            for sy in y * factor..((y + 1) * factor).min(height) {
-                let row = &bytes[sy * stride..];
-                for sx in x * factor..((x + 1) * factor).min(width) {
-                    let px = &row[sx * 4..sx * 4 + 4];
+        let (from, to) = (y * factor, ((y + 1) * factor).min(height));
+        sums.fill([0; 4]);
+        // (257 rows of 255 fit a column's 16 bits.)
+        for few in (from..to).step_by(257) {
+            columns.fill(0);
+            for sy in few..(few + 257).min(to) {
+                for (sum, v) in columns.iter_mut().zip(&bytes[sy * stride..]) {
+                    *sum += u16::from(*v);
+                }
+            }
+            for (sum, cell) in sums.iter_mut().zip(columns.chunks_exact(factor * 4)) {
+                for px in cell.as_chunks::<4>().0 {
                     for (s, v) in sum.iter_mut().zip(px) {
                         *s += u32::from(*v);
                     }
-                    count += 1;
                 }
             }
-            let [b, g, r, a] = sum.map(|s| s / count.max(1));
+        }
+        let count = ((to - from) * factor) as u32;
+        for sum in &sums {
+            let [b, g, r, a] = sum.map(|s| s / count);
             // Premultiplied to straight alpha.
             let straight = |c: u32| (c * 255).checked_div(a).map_or(0, |v| v.min(255) as u8);
-            let at = (y * w + x) * 4;
-            out[at..at + 4].copy_from_slice(&[straight(r), straight(g), straight(b), a as u8]);
+            out.extend_from_slice(&[straight(r), straight(g), straight(b), a as u8]);
         }
     }
     (w, h, out)
