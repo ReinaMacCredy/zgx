@@ -2014,6 +2014,11 @@ impl Latch {
     /// wait for the next.
     const KEEP: std::time::Duration = std::time::Duration::from_micros(1500);
     const RETURN: u8 = 8;
+    /// A frame ready this early at a fast refresh isn't near its point: the
+    /// later cadence gives way at once. Streaming a reply at 120 Hz, three of
+    /// four frames kept to every other refresh were ready 3 ms early or more,
+    /// each slip holding the seven or so after it.
+    const CLEAR: std::time::Duration = std::time::Duration::from_millis(3);
     /// How far frames the GPU held up move their successors (`ran`).
     const STEP: std::time::Duration = std::time::Duration::from_millis(2);
     /// Frames rendered at once after a held one missed its refresh.
@@ -2168,12 +2173,14 @@ impl Latch {
                 let cadence = at + period.mul_f64(refreshes);
                 cadence > first + period / 2 && cadence < first + period * 3 / 2
             });
-        let early = if late && first - ready >= Self::KEEP {
+        let room = first - ready;
+        let early = if late && room >= Self::KEEP {
             self.early + 1
         } else {
             0
         };
-        if late && early < Self::RETURN {
+        let clear = period < crate::scroll_resample::SLOW_REFRESH && room >= Self::CLEAR;
+        if late && !clear && early < Self::RETURN {
             (first + period, early, true)
         } else {
             (first, 0, false)
@@ -12661,11 +12668,11 @@ mod tests {
             last = at;
         }
         // Comfortably early again, frame after frame: back to the coming point.
-        let mut at = latch.decide(origin + period * 30 + ms(point - 3.), origin, period, false);
+        let mut at = latch.decide(origin + period * 30 + ms(point - 2.), origin, period, false);
         for i in 0..Latch::RETURN as u32 {
-            let ready = origin + period * (32 + 2 * i) + ms(point - 3.);
+            let ready = origin + period * (32 + 2 * i) + ms(point - 2.);
             at = latch.decide(ready, origin, period, false);
-            assert!(at - ready < ms(3.1) || i + 1 < Latch::RETURN as u32);
+            assert!(at - ready < ms(2.1) || i + 1 < Latch::RETURN as u32);
         }
         assert!((phase(at) - point).abs() < 0.01);
         // Never more than a refresh's wait, never in the past.
@@ -12809,11 +12816,23 @@ mod tests {
         // Comfortably early, frame after frame, it gives way: none kept.
         let mut kept = true;
         for i in 0..=Latch::RETURN as u32 {
-            let ready = origin + period * (14 + 2 * i) + ms(point - 3.);
+            let ready = origin + period * (14 + 2 * i) + ms(point - 2.);
             kept = latch.choose(ready, origin, period, false, Latch::LEAD).2;
             latch.decide(ready, origin, period, false);
         }
         assert!(!kept);
+        // Well ahead of its point at a fast refresh, one frame is enough; at
+        // 60 Hz it still takes several.
+        for (hz, kept) in [(120., false), (60., true)] {
+            let period = Duration::from_secs_f64(1. / hz);
+            let point = (period - Latch::LEAD).as_secs_f64() * 1e3;
+            let mut latch = Latch::default();
+            let slipped = origin + period * 10 + ms(point + 0.1);
+            latch.decide(slipped, origin, period, false);
+            let ready = origin + period * 12 + ms(point - 3.5);
+            let chosen = latch.choose(ready, origin, period, false, Latch::LEAD);
+            assert_eq!(chosen.2, kept, "{hz} Hz");
+        }
     }
     #[cfg(target_os = "macos")]
     #[test]
