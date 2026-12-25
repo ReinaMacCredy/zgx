@@ -1714,6 +1714,22 @@ const STEADY_GAP: std::time::Duration = std::time::Duration::from_millis(50);
 fn hands_over_live(live: bool, notched: bool) -> bool {
     live && !notched
 }
+/// Whether the display link runs on with nothing animating at its rate, the
+/// last such animation seen at `animated_at`. Between two frames of one
+/// (its tasks woken, not yet asking for the next) and between a reply's
+/// words, the link stopped and started again within a few milliseconds, and
+/// gives no tick for the refresh after it starts: each lost one.
+#[cfg(target_os = "macos")]
+fn lingers(
+    animated_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    animating: bool,
+    scrolling: bool,
+) -> bool {
+    !animating
+        && !scrolling
+        && animated_at.is_some_and(|at| now.saturating_duration_since(at) < STEADY_GAP)
+}
 /// How a frame keeps to the refresh grid (`Latch::decide_for`).
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2465,6 +2481,9 @@ struct Host {
     /// The display link paces frames at the display's full rate.
     #[cfg(target_os = "macos")]
     link_paced: bool,
+    /// When an animation last had the link pace frames (`lingers`).
+    #[cfg(target_os = "macos")]
+    animated_at: Option<std::time::Instant>,
     /// When a frame was last presented, and the cadence steady frames keep
     /// (see `Host::refresh_grid`).
     #[cfg(target_os = "macos")]
@@ -3005,6 +3024,8 @@ impl Host {
             vsync_paced: false,
             #[cfg(target_os = "macos")]
             link_paced: false,
+            #[cfg(target_os = "macos")]
+            animated_at: None,
             #[cfg(target_os = "macos")]
             presented_at: None,
             #[cfg(target_os = "macos")]
@@ -8571,6 +8592,11 @@ impl Host {
                 .as_ref()
                 .is_some_and(|renderer| renderer.drawables_showing() || renderer.wants_drawables());
             let animating = full_rate && (!scrolling || drawables);
+            if animating {
+                self.animated_at = Some(now);
+            }
+            let lingers = lingers(self.animated_at, now, animating, scrolling);
+            let animating = animating || lingers;
             self.link_paced = animating;
             // A GPU view's plane keeps to the window's clock: on the view's
             // link, skipping a tick when its drawables waited, its frames
@@ -8600,7 +8626,7 @@ impl Host {
             let stale = self
                 .vsync_synced
                 .is_none_or(|at| now.duration_since(at) >= crate::frame_source::VSYNC_RESYNC);
-            link.set_running((wanted && !synced) || ((wanted || steady) && stale));
+            link.set_running((wanted && !synced) || lingers || ((wanted || steady) && stale));
             if wanted {
                 if timed {
                     if self.frame_deadline.is_none() {
@@ -8619,9 +8645,11 @@ impl Host {
                         });
                     }
                 } else {
-                    link.set_preferred_rate(rate);
+                    link.set_preferred_rate(rate.filter(|_| !lingers));
                     self.arm_watchdog(now);
                 }
+            } else if lingers {
+                self.arm_watchdog(now);
             }
             return;
         }
@@ -12790,6 +12818,20 @@ mod tests {
         assert!(takes_grid(true, fast));
         assert!(!takes_grid(true, slow));
         assert!(takes_grid(false, fast) && takes_grid(false, slow));
+    }
+    /// The link runs on past the last frame an animation asked for, for as
+    /// long as frames count as a steady run, and not under a scroll or for
+    /// slower animations alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_link_runs_on_between_two_animations() {
+        use std::time::{Duration, Instant};
+        let (now, soon) = (Instant::now(), STEADY_GAP - Duration::from_millis(1));
+        assert!(lingers(Some(now), now + soon, false, false));
+        assert!(!lingers(Some(now), now + STEADY_GAP, false, false));
+        assert!(!lingers(Some(now), now + soon, true, false), "it paces");
+        assert!(!lingers(Some(now), now + soon, false, true), "a scroll's");
+        assert!(!lingers(None, now, false, false));
     }
     #[cfg(target_os = "macos")]
     #[test]
