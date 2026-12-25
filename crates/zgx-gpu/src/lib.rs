@@ -10544,6 +10544,12 @@ impl GpuRenderer {
                         .collect::<Vec<Rect>>()
                 })
             });
+        // Drawn into again below: kept as the layers in it, first, need room.
+        if partial.is_some()
+            && let Some(cache) = self.layers.get_mut(&id)
+        {
+            cache.used = frame;
+        }
         let mut items = scene.layer_items(Some(id));
         let banding = self.band_capable() && scene.take_painted_fades();
         self.plane_filter(&mut items);
@@ -10553,6 +10559,9 @@ impl GpuRenderer {
         // A layer nested in it drawn from another corner differs anywhere
         // in it, and so does it.
         let mut shifted = false;
+        // One that went without a picture: this one's texture has it so,
+        // and is drawn again with it.
+        let mut waits = false;
         // What of it shows, which is all its layers can show in: worked out
         // here when it was placed, else by a layer in it that reads it (one
         // further in may be magnified when it isn't).
@@ -10587,6 +10596,7 @@ impl GpuRenderer {
                     LAYER_ROOM,
                 )?;
                 shifted |= self.layer_shifted;
+                waits |= self.layers.get(&item.id).is_some_and(|l| l.incomplete);
             }
         }
         // Drawn from another corner (its content grew left or up): its
@@ -10628,7 +10638,7 @@ impl GpuRenderer {
                     transformed,
                     used: frame,
                     watched: window,
-                    incomplete: std::mem::take(&mut self.layer_incomplete),
+                    incomplete: std::mem::take(&mut self.layer_incomplete) | waits,
                     ..cache
                 },
             );
@@ -10680,9 +10690,17 @@ impl GpuRenderer {
         }
         // Past the budget or the texture limits: again, in the room left,
         // coarser. Once: a texture of one texel still takes its 64 by 64.
-        if (used - existing + bytes > budget || width > limit || height > limit) && room == budget {
+        // Not coarser than half as fine while a quarter more than the budget
+        // lasts: its content would be gone. A small one (a button's) is drawn
+        // as fine as ever there, coarser freeing next to nothing.
+        let spare = (budget + budget / 4).saturating_sub(used - existing);
+        let small = bytes <= spare.min(budget / 64);
+        let full = used - existing + bytes > budget && !small;
+        if (full || width > limit || height > limit) && room == budget {
             self.note_layer_coarser(id);
-            let room = budget.saturating_sub(used - existing).min(budget - 1);
+            let room = (budget.saturating_sub(used - existing))
+                .max(spare.min(bytes / 4))
+                .min(budget - 1);
             // Its layers' effect slots, planned above, are planned again
             // there. Left queued, the first of its layers drawn again (one
             // waiting on a picture) would take them, its own slot's among
@@ -10774,7 +10792,7 @@ impl GpuRenderer {
                 parked: false,
                 watched: window,
                 content,
-                incomplete: std::mem::take(&mut self.layer_incomplete),
+                incomplete: std::mem::take(&mut self.layer_incomplete) | waits,
             },
         );
         if found > glyphs && !self.redrawing_glyphs.contains(&id) {

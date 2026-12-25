@@ -118,10 +118,29 @@ fn a_layer_draws_again_as_a_picture_in_it_decodes() {
     image::RgbaImage::from_pixel(400, 400, image::Rgba([0, 0, 255, 255]))
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .unwrap();
+    // In the layer itself, then in a layer in it: the outer one's texture
+    // goes without the picture as the inner one's does.
+    for nested in [false, true] {
+        a_picture_decodes_in_a_layer(&png, &shader, nested);
+    }
+}
+fn a_picture_decodes_in_a_layer(png: &[u8], shader: &Arc<FillShader>, nested: bool) {
     let picture = zgx_gpu::assets::decode_image_kept(Arc::from(png)).unwrap();
     let mut gpu = GpuRenderer::new(SIZE, SIZE).unwrap();
     let mut scene = scene();
-    let id = layer(&mut scene, &shader);
+    let outer = layer(&mut scene, shader);
+    let id = match nested {
+        true => {
+            let id = scene.append(
+                outer,
+                NodeKind::Container(Layout::Overlay),
+                fixed(100., 100.),
+            );
+            scene.set_layer_shader(id, Some(shader.clone()));
+            id
+        }
+        false => outer,
+    };
     frame(&mut gpu, &mut scene, "first");
     scene.append(id, NodeKind::Image(picture), fixed(100., 100.));
     let damage = scene.flush().damage;
@@ -138,9 +157,59 @@ fn a_layer_draws_again_as_a_picture_in_it_decodes() {
         rounds += 1;
         assert!(rounds < 50, "drawn without its picture each time");
     }
-    eprintln!("rounds {rounds}");
+    eprintln!("nested {nested}, rounds {rounds}");
     let p = frame(&mut gpu, &mut scene, "its picture decoded");
     assert_eq!(at(&p, 50, 50), [0, 0, 255, 255]);
+}
+
+/// A layer drawn again in part keeps its texture while the layers in it are
+/// made ready: the oldest go as the budget (64 MB) runs out, and it is drawn
+/// after them (Zeron's split panes over a new picture lost a frame). What
+/// comes once the budget is full still shows (its Send button went).
+#[test]
+fn a_layer_drawn_in_part_outlives_a_full_budget() {
+    let _gpu = gpu_fixture();
+    let shader = FillShader::new(AS_PAINTED, None);
+    let mut gpu = GpuRenderer::new(SIZE, SIZE).unwrap();
+    let mut scene = scene();
+    let outer = scene.append(
+        scene.root(),
+        NodeKind::Container(Layout::Overlay),
+        Style {
+            clip: true,
+            ..fixed(100., 100.)
+        },
+    );
+    scene.set_effects(
+        outer,
+        Effects {
+            opacity: 0.5,
+            ..Default::default()
+        },
+    );
+    let mut add = |scene: &mut Scene, color: Color, side: f32| {
+        let id = scene.append(
+            outer,
+            NodeKind::Container(Layout::Overlay),
+            fixed(side, side),
+        );
+        scene.append(id, NodeKind::Rect(color), fixed(side, side));
+        scene.set_layer_shader(id, Some(shader.clone()));
+        let damage = scene.flush().damage;
+        gpu.render(scene, &damage).unwrap();
+        at(&gpu.readback().unwrap(), 20, 20)
+    };
+    // Four of 2,000 points fill the budget.
+    for _ in 0..3 {
+        let [r, _, b, _] = add(&mut scene, RED, 2000.);
+        assert!(r > b);
+    }
+    let [r, _, b, _] = add(&mut scene, BLUE, 2000.);
+    assert!(b > r, "the last to fit shows: {r} {b}");
+    let [r, _, b, _] = add(&mut scene, RED, 40.);
+    assert!(r > b, "a small one past the budget shows: {r} {b}");
+    let [r, _, b, _] = add(&mut scene, BLUE, 2000.);
+    assert!(b > r, "a wide one past the budget shows: {r} {b}");
 }
 
 /// So through views: a switch inside a view with a layer shader, its
