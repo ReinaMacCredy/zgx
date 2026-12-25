@@ -14,9 +14,10 @@ use objc2::{
 };
 use objc2_app_kit::{NSColor, NSView};
 use objc2_foundation::{
-    NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey,
-    NSKeyValueObservingOptions, NSNumber, NSObjectNSKeyValueObserverRegistration, NSRect, NSString,
-    NSURL, NSURLRequest, NSUUID,
+    NSActivityOptions, NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse,
+    NSKeyValueChangeKey, NSKeyValueObservingOptions, NSNumber,
+    NSObjectNSKeyValueObserverRegistration, NSProcessInfo, NSRect, NSString, NSURL, NSURLRequest,
+    NSUUID,
 };
 use objc2_web_kit::{
     WKContentWorld, WKDownload, WKDownloadDelegate, WKFrameInfo, WKMediaCaptureType, WKNavigation,
@@ -1503,6 +1504,28 @@ pub(crate) struct MacWebView {
     /// The app's zoom of the page (`WebView::set_zoom`) and the window's
     /// (`Ui::zoom`): the page shows at their product.
     zoom: Cell<(f64, f64)>,
+    /// Held while the page is kept awake (`WebView::keep_awake`).
+    activity: RefCell<Option<Activity>>,
+}
+/// Keeps this app out of App Nap while it lives: about 25 seconds after
+/// another app covers its windows its timers come late and its layers wait,
+/// and a page kept awake draws no frames and answers in half a minute.
+struct Activity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+impl Activity {
+    fn begin() -> Self {
+        Self(
+            NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+                &NSString::from_str("A page runs on unseen"),
+            ),
+        )
+    }
+}
+impl Drop for Activity {
+    fn drop(&mut self) {
+        // SAFETY: the token `begin` was given, ended once.
+        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) };
+    }
 }
 /// A page's HTML and its base URL.
 type Html = (Retained<NSString>, Option<Retained<NSURL>>);
@@ -1729,6 +1752,7 @@ impl MacWebView {
             transparent: options.transparent,
             html: RefCell::new(None),
             zoom: Cell::new((1., 1.)),
+            activity: RefCell::new(None),
         }
     }
     pub fn view(&self) -> &NSView {
@@ -1907,9 +1931,10 @@ impl WebViewBackend for MacWebView {
         self
     }
     fn keep_awake(&self, awake: bool) {
-        // No published setting does this: `inactiveSchedulingPolicy` is for
-        // a view in no window, and an `NSProcessInfo` activity leaves WebKit's
-        // processes asleep.
+        *self.activity.borrow_mut() = awake.then(Activity::begin);
+        // The activity is for this process alone, and no published setting
+        // wakes WebKit's: `inactiveSchedulingPolicy` is for a view in no
+        // window.
         // SAFETY: the unpublished setters each take a BOOL and are sent, on
         // the main thread, only where the object responds to them.
         unsafe {

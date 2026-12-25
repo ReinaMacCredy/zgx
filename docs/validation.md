@@ -1523,6 +1523,13 @@ and after a minute in which nothing in the window changed (WebKit counts its
 pages idle from about the 40th second, seen or not) still 19, at 30 frames; the
 other page is made. Let go, still covered, it is back at one, and the next
 page mounted waits until the window shows. Passed on macOS 27.3, 2026-12-24.
+App Nap needs another app's window over all of this one's, and an app that
+isn't the active one, so the probe doesn't show it. Run by hand that way
+(`ZGX_NO_ACTIVATE=1`, another process's window above), a minute on: with no
+`NSProcessInfo` activity the app's 20 ms timers came 254 ms late and the page
+drew 1.3 frames a second; with it, 14 ms and 30 frames. The activity ends with
+`keep_awake(false)`, and `pmset -g assertions` lists nothing of the app's
+meanwhile. macOS 27.3, 2026-12-25.
 Not covered: a minimized window or a hidden app, where WebKit slows a page
 kept awake all the same.
 
