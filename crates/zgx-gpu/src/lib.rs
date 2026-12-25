@@ -6638,8 +6638,8 @@ pub struct GpuRenderer {
     /// dxgi_present.rs).
     #[cfg(own_surfaces)]
     layer_present: Option<LayerPresent>,
-    /// Looping animations' sheets (loops.rs), and the shader time of the
-    /// frame being drawn into one.
+    /// Looping animations' sheets (loops.rs), and the cells of the one being
+    /// drawn.
     #[cfg(target_os = "macos")]
     loop_sheets: Vec<loops::LoopSheet>,
     #[cfg(target_os = "macos")]
@@ -6649,7 +6649,7 @@ pub struct GpuRenderer {
     #[cfg(target_os = "macos")]
     loop_watch: loops::LoopWatch,
     #[cfg(target_os = "macos")]
-    loop_time: Option<f32>,
+    loop_cells: Option<loops::LoopCells>,
     /// Pipelines for frames encoded with Metal directly (`render_direct`);
     /// `None` inside if they could not be built.
     #[cfg(target_os = "macos")]
@@ -7872,7 +7872,7 @@ impl GpuRenderer {
             #[cfg(target_os = "macos")]
             loop_watch: Default::default(),
             #[cfg(target_os = "macos")]
-            loop_time: None,
+            loop_cells: None,
             #[cfg(windows)]
             layer_present: own_chain.map(|chain| {
                 let mut present = LayerPresent::default();
@@ -13538,7 +13538,7 @@ impl GpuRenderer {
                             )
                         {
                             if let Some(old) = self.node_images.remove(&item.id) {
-                                self.images.remove(&old);
+                                self.drop_image(old);
                             }
                             self.canvases.forget(item.id);
                             for quad in drawn {
@@ -13783,7 +13783,7 @@ impl GpuRenderer {
                             });
                             if let Some(fill) = flat_fill {
                                 if let Some(old) = self.node_images.remove(&item.id) {
-                                    self.images.remove(&old);
+                                    self.drop_image(old);
                                 }
                                 push_panel(
                                     &mut quads,
@@ -13837,8 +13837,8 @@ impl GpuRenderer {
                                     #[allow(unused_mut)]
                                     let mut uniforms = scene.shader_uniforms(item.id);
                                     #[cfg(target_os = "macos")]
-                                    if let Some(time) = self.loop_time {
-                                        uniforms.time = time;
+                                    if let Some(cells) = &self.loop_cells {
+                                        uniforms.time = cells.time(bounds);
                                     }
                                     let uniforms = Region::uniforms(uniforms);
                                     let record = region_index(&mut clips, Some(uniforms));
@@ -13890,7 +13890,7 @@ impl GpuRenderer {
                                 // stretched over the box (its corners cut by the
                                 // quad shader), not a raster of the whole box.
                                 if let Some(old) = self.node_images.remove(&item.id) {
-                                    self.images.remove(&old);
+                                    self.drop_image(old);
                                 }
                                 // Dithered as Chrome's, computed per pixel (a
                                 // fill, `axis_fill`), where it can be; else
@@ -17893,8 +17893,19 @@ impl GpuRenderer {
         if let Some(old) = self.node_images.insert(node, id)
             && old != id
         {
-            self.images.remove(&old);
+            self.drop_image(old);
         }
+    }
+    /// Drops the texture of image `id`, which its node no longer draws. A
+    /// sheet's cells are one node's: those before may still sample it, so it
+    /// goes once the sheet is drawn (`bake_loop`).
+    fn drop_image(&mut self, id: u64) {
+        #[cfg(target_os = "macos")]
+        if let Some(cells) = &mut self.loop_cells {
+            cells.dropped.push(id);
+            return;
+        }
+        self.images.remove(&id);
     }
     /// What node `id`'s draw of `image` samples: the image, or, pixelated
     /// (`Scene::image_rendering`), its nearest texel (`Pixelated`), with a
@@ -18195,7 +18206,7 @@ impl GpuRenderer {
         if let Some(old) = self.node_images.remove(&item.id)
             && !self.canvases.stands_in(item.id, old)
         {
-            self.images.remove(&old);
+            self.drop_image(old);
         }
         let fonts = self.context.inner.canvas_fonts.clone();
         self.canvases.set_fonts(&fonts);
@@ -18320,7 +18331,8 @@ impl GpuRenderer {
                 atlas.free.push_back((self.image_frame, slot));
                 continue;
             }
-            if self.images.remove(&id).is_some() {
+            if self.images.contains_key(&id) {
+                self.drop_image(id);
                 self.image_drawn.remove(&id);
                 self.image_holders.remove(&id);
             }

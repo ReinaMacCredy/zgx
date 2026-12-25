@@ -62,6 +62,25 @@ pub(crate) struct LoopSheet {
     /// fraction only once they hold still, not through a slide.
     seen: Rect,
 }
+/// The cells of the sheet being drawn, and each one's shader time.
+pub(crate) struct LoopCells {
+    /// In points.
+    size: (f32, f32),
+    columns: u32,
+    times: Vec<f32>,
+    /// Images its node drew in earlier cells and no longer does
+    /// (`drop_image`).
+    pub(crate) dropped: Vec<u64>,
+}
+impl LoopCells {
+    /// The shader time of the cell holding `bounds`.
+    pub(crate) fn time(&self, bounds: Rect) -> f32 {
+        let along = |middle: f32, cell: f32| (middle / cell) as usize;
+        let column = along(bounds.x + bounds.width / 2., self.size.0);
+        let row = along(bounds.y + bounds.height / 2., self.size.1);
+        self.times[row * self.columns as usize + column]
+    }
+}
 /// What the last frame did, for a line about a layer that disagrees
 /// (`say_disagreement`).
 #[derive(Default)]
@@ -675,7 +694,7 @@ impl GpuRenderer {
     /// tick (`loop_sheets` leaves them when next placed).
     pub(crate) fn refuse_layered_loops(&self, scene: &Scene, items: &[PaintItem<'_>]) {
         let baked = scene.baked_loops();
-        if baked.is_empty() || self.loop_time.is_some() {
+        if baked.is_empty() || self.loop_cells.is_some() {
             return;
         }
         for item in items {
@@ -775,37 +794,38 @@ impl GpuRenderer {
         }
         let started = std::time::Instant::now();
         let buffer = Buffer::new(&self.device, size.0, size.1).ok()?;
-        let mut texture = buffer.texture.clone();
-        for (at, start) in starts.iter().enumerate() {
-            let (opacity, time) = loop_.frames[*start as usize];
+        // One pass for all its cells: a submission each has the CPU wait for
+        // the GPU whenever the upload ring is full, every few cells.
+        let points = |x: u32, y: u32| (x as f32 / scale, y as f32 / scale);
+        let drawn = (0..).zip(&starts).map(|(at, start)| {
+            let corner = points(at % columns * cell.0, at / columns * cell.1);
             let mut drawn = item.clone();
-            drawn.clip = None;
+            drawn.bounds.x = corner.0 + fraction.0 / scale;
+            drawn.bounds.y = corner.1 + fraction.1 / scale;
+            let (width, height) = points(cell.0, cell.1);
+            drawn.clip = Some(Rect::new(corner.0, corner.1, width, height));
             drawn.extras = None;
-            drawn.effects.opacity = opacity;
-            let at = at as u32;
-            let corner = (
-                (at % columns * cell.0) as f32,
-                (at / columns * cell.1) as f32,
-            );
-            let bounds = Rect::new(
-                item.bounds.x - (corner.0 + fraction.0) / scale,
-                item.bounds.y - (corner.1 + fraction.1) / scale,
-                size.0 as f32 / scale,
-                size.1 as f32 / scale,
-            );
-            let damage = [Rect::new(
-                corner.0 / scale,
-                corner.1 / scale,
-                cell.0 as f32 / scale,
-                cell.1 as f32 / scale,
-            )];
-            self.loop_time = Some(time);
-            let (back, result) =
-                self.paint_layer(scene, vec![drawn], bounds, texture, scale, &damage, false);
-            texture = back;
-            self.loop_time = None;
-            result.ok()?;
+            drawn.effects.opacity = loop_.frames[*start as usize].0;
+            drawn
+        });
+        let drawn = drawn.collect();
+        let whole = points(size.0, size.1);
+        let whole = Rect::new(0., 0., whole.0, whole.1);
+        self.loop_cells = Some(LoopCells {
+            size: points(cell.0, cell.1),
+            columns,
+            times: starts
+                .iter()
+                .map(|at| loop_.frames[*at as usize].1)
+                .collect(),
+            dropped: Vec::new(),
+        });
+        let texture = buffer.texture.clone();
+        let (_, result) = self.paint_layer(scene, drawn, whole, texture, scale, &[whole], false);
+        for image in self.loop_cells.take()?.dropped {
+            self.images.remove(&image);
         }
+        result.ok()?;
         crate::present_log::log(|| {
             format!(
                 "loop-bake {} cells {}x{} px in {:?}",

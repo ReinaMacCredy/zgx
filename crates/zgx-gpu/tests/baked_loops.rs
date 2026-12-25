@@ -413,6 +413,84 @@ fn a_loop_waits_for_its_shader() {
     assert!(pixels[at + 2] > 120, "red {}", pixels[at + 2]);
 }
 
+/// A sheet's cells are drawn in one pass, all of them one node's: each holds
+/// its own frame's opacity and shader time, a box drawn another way at full
+/// opacity (a canvas) or with an image a cell (a dithered gradient) too.
+#[cfg(target_os = "macos")]
+fn each_cell_of_a_sheet_holds_its_own_frame() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use zgx::canvas::{Brush, Canvas, GradientStop, Path, Point};
+    use zgx::decoration::{Background, Decoration, FillShader};
+    let filled = |background| {
+        NodeKind::Quad(QuadStyle {
+            fill: Color(0, 0, 0, 0),
+            decoration: Some(Arc::new(Decoration {
+                background: Some(background),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    };
+    let shader = FillShader::new(
+        "fn fill(input: FillInput) -> vec4<f32> { return vec4<f32>(input.time, 0.0, 0.0, 1.0); }",
+        None,
+    );
+    let mut canvas = Canvas::new();
+    canvas.fill(Path::rectangle(Rect::new(0., 0., 20., 20.)), RED);
+    let stop = |offset| GradientStop { offset, color: RED };
+    let across = Brush::Linear {
+        start: Point::new(0., 0.),
+        end: Point::new(20., 20.),
+        stops: Arc::from([stop(0.), stop(1.)]),
+    };
+    for (name, kind, timed) in [
+        ("shader", filled(Background::Shader(shader)), true),
+        ("canvas", NodeKind::Canvas(Arc::new(canvas)), false),
+        ("gradient", filled(Background::Brush(across)), false),
+    ] {
+        let mut window = Window::plain(40., 40.);
+        window.scene.set_baked_loop(window.node, None);
+        window.scene.set_kind(window.node, kind);
+        // Up to full opacity halfway, and down again.
+        let frame = |at: u32| (1. - (at as f32 - 15.).abs() / 30., at as f32 / 30.);
+        // Ten seconds a frame, five into frame `at`.
+        let show_at = |window: &mut Window, at: u32| {
+            let mut baked = BakedLoop::new((0..30).map(frame).collect(), 0.1, Box::new(|| {}));
+            let into = Duration::from_secs(at as u64 * 10 + 5);
+            baked.started = baked.started.checked_sub(into).unwrap();
+            window
+                .scene
+                .set_baked_loop(window.node, Some(Rc::new(baked)));
+            window.show();
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        show_at(&mut window, 0);
+        while !window.played() {
+            assert!(Instant::now() < deadline, "{name} never compiled");
+            std::thread::sleep(Duration::from_millis(5));
+            show_at(&mut window, 0);
+        }
+        let sheet = window.gpu.debug_loop_sheets();
+        for at in [0, 1, 5, 14, 15, 16, 29] {
+            show_at(&mut window, at);
+            assert_eq!(window.gpu.debug_loop_sheets(), sheet, "{name} drawn once");
+            let (opacity, time) = frame(at);
+            let red = if timed { time } else { 1. };
+            let (width, _, pixels) = window.gpu.shown_pixels().unwrap();
+            // Its middle, and pixels at its corners, of the box at 80 to 120.
+            for (x, y) in [(100, 100), (81, 81), (118, 81), (81, 118), (118, 118)] {
+                let pixel = &pixels[(y * width as usize + x) * 4..][..4];
+                let close = |byte: u8, to: f32| (byte as f32 - to * 255.).abs() <= 2.;
+                assert!(
+                    close(pixel[2], red * opacity) && close(pixel[0], 1. - opacity),
+                    "{name}, frame {at} at ({x}, {y}): {pixel:?}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn loops_that_look_alike_share_a_sheet() {
     let mut window = Window::plain(40., 40.);
@@ -1121,6 +1199,7 @@ fn main() {
         a_frame_drawn_again_for_a_shifted_layer_still_moves_a_loop();
         a_loop_a_rounding_off_keeps_its_sheet();
         a_loop_waits_for_its_shader();
+        each_cell_of_a_sheet_holds_its_own_frame();
         loops_that_look_alike_share_a_sheet();
         a_scroll_copies_past_a_loop_in_its_content();
         a_scroll_past_a_loop_reaching_past_its_box_or_stopped_otherwise();
