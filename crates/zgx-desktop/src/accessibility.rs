@@ -1979,18 +1979,44 @@ fn scroll_holders(
     let mut moving: HashMap<NodeId, Vec<NodeId>> = HashMap::default();
     let mut riding: HashMap<NodeId, Vec<NodeId>> = HashMap::default();
     for (holder, content) in &holders {
-        let (moves, rides) = (
-            moving.entry(*content).or_default(),
-            riding.entry(*content).or_default(),
-        );
-        moves.push(*holder);
-        for (id, _) in ordered {
-            let under = frames.get(id).is_some_and(|over| over.contains(holder));
-            let inside = scene.is_within(*id, *content);
-            match (under, inside) {
-                (true, true) if id != holder => rides.push(*id),
-                (true, false) | (false, true) if id != holder => moves.push(*id),
-                _ => {}
+        moving.entry(*content).or_default().push(*holder);
+        riding.entry(*content).or_default();
+    }
+    // The held contents each scroll content is in, its own included: a node
+    // looks no further up than the nearest, where asking of each content
+    // whether every node is in it took 50 ms with a hundred of them.
+    let mut around: HashMap<NodeId, Vec<NodeId>> = HashMap::default();
+    let nearest = |id: NodeId| {
+        std::iter::once(id)
+            .chain(scene.ancestors(id))
+            .find(|at| found.contains(at))
+    };
+    for content in &found {
+        let mut held = Vec::new();
+        let mut at = Some(*content);
+        while let Some(content) = at {
+            if contents.contains_key(&content) {
+                held.push(content);
+            }
+            at = scene.parent(content).and_then(nearest);
+        }
+        around.insert(*content, held);
+    }
+    for (id, _) in ordered {
+        let under = frames.get(id).map_or(&[][..], Vec::as_slice);
+        let inside = nearest(*id).map_or(&[][..], |content| around[&content].as_slice());
+        for holder in under.iter().filter(|holder| *holder != id) {
+            let content = holders[holder];
+            let list = match inside.contains(&content) {
+                true => &mut riding,
+                false => &mut moving,
+            };
+            list.entry(content).or_default().push(*id);
+        }
+        for content in inside {
+            let holder = contents[content];
+            if holder != *id && !under.contains(&holder) {
+                moving.entry(*content).or_default().push(*id);
             }
         }
     }
