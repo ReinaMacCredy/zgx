@@ -307,8 +307,8 @@ impl MappedRing {
                 // the buffer (on macOS, with `slot.metal`), `capacity` bytes,
                 // at least `len`, so every part fits from `at`; Rust holds no
                 // other reference into it. The slot is ready: no submission
-                // still reads it (`submitted`, or `completed` after a direct
-                // frame was waited for).
+                // still reads it (`submitted`, or a direct frame's completion,
+                // `take_remap`).
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         part.as_ptr(),
@@ -428,15 +428,6 @@ impl MappedRing {
             written.push(slot.mapped.clone());
         }
         written
-    }
-    /// The GPU has finished every frame written so far (one encoded with
-    /// Metal directly, waited for): their buffers are writable again.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn completed(&mut self) {
-        for slot in self.slots.iter_mut().filter(|slot| slot.remap) {
-            slot.remap = false;
-            slot.mapped.store(true, Ordering::Release);
-        }
     }
     #[cfg(target_os = "macos")]
     fn slot(&self, capacity: u64) -> Slot {
